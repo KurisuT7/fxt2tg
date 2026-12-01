@@ -1,0 +1,22 @@
+#define name 跳Bot私聊解析
+#define color purple
+#define from sharesheet
+#define inputs url, text
+
+#include 'actions/web'
+#include 'actions/text'
+#include 'actions/sharing'
+
+// 将下方 YourBot 改为你的解析 Bot 用户名（不带 @）
+@botUsername = "YourBot"
+
+@raw = ShortcutInput
+if !@raw {
+    @raw = getClipboard()
+}
+@urls = getURLs("{@raw}")
+@clean = replaceText("[?#].*$", "", "{@urls}", true, true)
+@step1 = replaceText("^https?://(?:www\\.|mobile\\.)?(?:x|twitter)\\.com/", "", "{@clean}", false, true)
+@shortRef = replaceText("^https?://(?:www\\.)?pixiv\\.net/(?:[a-z][a-z]/)?artworks/", "pixiv/", "{@step1}", false, true)
+@enc = urlEncode("{@shortRef}")
+openURL("tg://resolve?domain={@botUsername}&text={@enc}")

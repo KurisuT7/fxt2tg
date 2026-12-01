@@ -1,0 +1,20 @@
+FROM debian:bookworm AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates cmake g++ git gperf libssl-dev make zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG BOT_API_COMMIT=e3e9dd8e5b3d7ab8537cd5a10dc31d5ffa8f82d1
+RUN git init /src \
+    && git -C /src remote add origin https://github.com/tdlib/telegram-bot-api.git \
+    && git -C /src fetch --depth 1 origin "${BOT_API_COMMIT}" \
+    && git -C /src checkout --detach FETCH_HEAD \
+    && git -C /src submodule update --init --recursive --depth 1 \
+    && cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /build --target install -j 4
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libssl3 libstdc++6 zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /usr/local/bin/telegram-bot-api /usr/local/bin/telegram-bot-api

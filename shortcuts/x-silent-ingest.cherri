@@ -1,0 +1,26 @@
+#define name 静默存到Bot
+#define color blue
+#define from sharesheet
+#define inputs url, text
+
+#include 'actions/web'
+#include 'actions/text'
+#include 'actions/sharing'
+#include 'actions/documents'
+
+@tokFile = getFile("fxt2tg_token.txt", nil, false)
+if !@tokFile {
+    @asked = prompt("首次使用请粘贴后台入库密钥：")
+    saveFile("fxt2tg_token.txt", @asked, true)
+    @tokFile = @asked
+}
+@tok = replaceText("\\s+", "", "{@tokFile}", true, true)
+
+@raw = ShortcutInput
+if !@raw {
+    @raw = getClipboard()
+}
+@urls = getURLs("{@raw}")
+@clean = replaceText("[?#].*$", "", "{@urls}", true, true)
+// 将下方地址改为你的自建 Bot 后台接收接口
+@resp = jsonRequest("https://example.com/fxt2tg/ingest", "POST", {"url": "{@clean}"}, {"Authorization": "Bearer {@tok}"})

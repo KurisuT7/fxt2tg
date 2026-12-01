@@ -1,0 +1,17 @@
+#define name 复制纯干净链接
+#define color gray
+#define from sharesheet
+#define inputs url, text
+
+#include 'actions/web'
+#include 'actions/text'
+#include 'actions/sharing'
+
+@raw = ShortcutInput
+if !@raw {
+    @raw = getClipboard()
+}
+@urls = getURLs("{@raw}")
+@clean = replaceText("[?#].*$", "", "{@urls}", true, true)
+@norm = replaceText("^https?://(?:www\\.|mobile\\.)?twitter\\.com/", "https://x.com/", "{@clean}", false, true)
+setClipboard(@norm)

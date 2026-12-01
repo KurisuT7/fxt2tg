@@ -1,0 +1,23 @@
+#define name 选群@Bot无预览
+#define color green
+#define from sharesheet
+#define inputs url, text
+
+#include 'actions/web'
+#include 'actions/text'
+#include 'actions/sharing'
+
+// 将下方 @YourBot 改为你使用的解析 Bot 用户名
+@botMention = "@YourBot"
+
+@raw = ShortcutInput
+if !@raw {
+    @raw = getClipboard()
+}
+@urls = getURLs("{@raw}")
+@clean = replaceText("[?#].*$", "", "{@urls}", true, true)
+@step1 = replaceText("^https?://(?:www\\.|mobile\\.)?(?:x|twitter)\\.com/", "", "{@clean}", false, true)
+@shortRef = replaceText("^https?://(?:www\\.)?pixiv\\.net/(?:[a-z][a-z]/)?artworks/", "pixiv/", "{@step1}", false, true)
+@msg = "{@botMention}\n{@shortRef}"
+@enc = urlEncode("{@msg}")
+openURL("tg://msg?text={@enc}")
