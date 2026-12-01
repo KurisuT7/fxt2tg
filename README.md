@@ -184,7 +184,7 @@ Nginx) in front of `127.0.0.1:8082` when calling it from iOS Shortcuts over the 
 
 ```bash
 curl -X POST http://127.0.0.1:8082/fxt2tg/ingest \
-  -H "Authorization: Bearer YOUR_INGEST_TOKEN" \
+  --oauth2-bearer "$INGEST_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"url": "https://x.com/example/status/1000000000000000001?s=12"}'
 ```

@@ -13,7 +13,6 @@ from . import __version__
 from .models import MediaAsset, Post
 from .telegraph import TelegraphClient, TelegraphError, parse_article
 
-
 _STATUS_RE = re.compile(
     r"https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/(?:i/web/|[^\s/?#]+/)?status/(\d{2,20})(?:[^\s]*)?",
     re.IGNORECASE,

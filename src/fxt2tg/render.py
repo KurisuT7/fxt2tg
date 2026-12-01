@@ -6,7 +6,6 @@ from unicodedata import east_asian_width
 
 from .models import DraftMode, MediaAsset, Post
 
-
 CAPTION_LIMIT = 1024
 MESSAGE_LIMIT = 4096
 COLLAGE_LIMIT = 10

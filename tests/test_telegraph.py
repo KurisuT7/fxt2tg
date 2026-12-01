@@ -9,7 +9,6 @@ import httpx
 from fxt2tg.storage import Storage
 from fxt2tg.telegraph import TelegraphClient, parse_article
 
-
 _ALLOWED_TAGS = {
     "a",
     "aside",

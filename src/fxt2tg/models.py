@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
-
 MediaKind = Literal["photo", "video", "animation"]
 DraftMode = Literal["clean", "text"]
 
@@ -21,7 +20,7 @@ class MediaAsset:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> "MediaAsset":
+    def from_dict(cls, value: dict[str, Any]) -> MediaAsset:
         return cls(
             kind=value["kind"],
             url=value["url"],
@@ -46,7 +45,7 @@ class Post:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> "Post":
+    def from_dict(cls, value: dict[str, Any]) -> Post:
         return cls(
             status_id=value["status_id"],
             source_url=value["source_url"],

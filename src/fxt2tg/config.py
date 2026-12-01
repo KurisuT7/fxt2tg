@@ -17,7 +17,7 @@ class Config:
     ingest_token: str | None = None
 
     @classmethod
-    def from_env(cls) -> "Config":
+    def from_env(cls) -> Config:
         token = os.environ.get("BOT_TOKEN", "").strip()
         if not token:
             raise ValueError("BOT_TOKEN is required")

@@ -63,7 +63,6 @@ from .sender import SendError, send_draft
 from .storage import Storage
 from .telegraph import TelegraphClient
 
-
 LOGGER = logging.getLogger("fxt2tg")
 
 

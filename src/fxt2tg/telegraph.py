@@ -11,7 +11,6 @@ import httpx
 from . import __version__
 from .storage import Storage
 
-
 _ARTICLE_URL_RE = re.compile(
     r"https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/i/article/\d+[^\s]*",
     re.IGNORECASE,
@@ -365,7 +364,7 @@ def _render_inline(
         current_href = None
         link_children = []
 
-    for start, end in zip(points, points[1:]):
+    for start, end in zip(points, points[1:], strict=False):
         if start >= end:
             continue
         slice_text = text[start:end]

@@ -7,7 +7,14 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
-from telegram import Bot, InputFile, InputMediaPhoto, InputMediaVideo, LinkPreviewOptions, Message
+from telegram import (
+    Bot,
+    InputFile,
+    InputMediaPhoto,
+    InputMediaVideo,
+    LinkPreviewOptions,
+    Message,
+)
 from telegram.constants import ParseMode
 
 from . import __version__
@@ -21,7 +28,6 @@ from .render import (
     should_use_slideshow,
     text_messages,
 )
-
 
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 LOCAL_MAX_VIDEO_BYTES = 2_000_000_000

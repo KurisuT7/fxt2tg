@@ -1,0 +1,4 @@
+# Placeholder curl example and pinned upstream tdlib/telegram-bot-api commit SHA in initial commit.
+a682dfce0adf715092d3660d88da687957eb283c:README.zh-CN.md:curl-auth-header:142
+a682dfce0adf715092d3660d88da687957eb283c:README.md:curl-auth-header:186
+a682dfce0adf715092d3660d88da687957eb283c:deploy/Dockerfile.telegram-bot-api:generic-api-key:7
