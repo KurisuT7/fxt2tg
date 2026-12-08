@@ -309,6 +309,58 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(post.media, ())
         self.assertEqual(post.text, "Example Article Title\n\nMy thoughts example.com/ref")
 
+    def test_parse_post_article_without_url_falls_back_to_title_and_preview(self) -> None:
+        base_article = {
+            "id": "99",
+            "title": "Example Article Title",
+            "preview_text": "Concise preview summary of the article.",
+            "created_at": "2026-01-01T00:00:00.000Z",
+            "cover_media": {},
+            "media_entities": [],
+            "content": {
+                "entityMap": [],
+                "blocks": [{"type": "unstyled", "text": "Body", "inlineStyleRanges": [], "entityRanges": [], "data": {}}],
+            },
+        }
+        for raw_text in ("", "https://x.com/i/article/99"):
+            post = parse_post(
+                {
+                    "code": 200,
+                    "status": {
+                        "id": "1000000000000000031",
+                        "url": "https://twitter.com/author/status/1000000000000000031",
+                        "text": raw_text,
+                        "author": {"name": "Author", "screen_name": "author"},
+                        "media": {},
+                        "article": base_article,
+                    },
+                },
+                article_url=None,
+            )
+            self.assertIsNone(post.article_url)
+            self.assertEqual(post.source_url, "https://x.com/author/status/1000000000000000031")
+            self.assertEqual(
+                post.text,
+                "Example Article Title\n\nConcise preview summary of the article.",
+            )
+
+        post_with_commentary = parse_post(
+            {
+                "code": 200,
+                "status": {
+                    "id": "1000000000000000032",
+                    "url": "https://x.com/author/status/1000000000000000032",
+                    "text": "Author note https://x.com/i/article/99",
+                    "author": {"name": "Author", "screen_name": "author"},
+                    "media": {},
+                    "article": base_article,
+                },
+            },
+            article_url=None,
+        )
+        self.assertIsNone(post_with_commentary.article_url)
+        self.assertEqual(post_with_commentary.text, "Author note https://x.com/i/article/99")
+
 
 class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_fxtwitter_client_publishes_article_to_telegraph(self) -> None:
@@ -359,6 +411,68 @@ class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
                 await fx.close()
                 await telegraph.close()
                 storage.close()
+
+    async def test_fxtwitter_client_falls_back_when_telegraph_fails(self) -> None:
+        fx_payload = {
+            "code": 200,
+            "status": {
+                "id": "1000000000000000035",
+                "url": "https://twitter.com/author/status/1000000000000000035",
+                "text": "",
+                "author": {"name": "Author", "screen_name": "author"},
+                "media": {},
+                "article": {
+                    "id": "105",
+                    "title": "Outage Resilient Article",
+                    "preview_text": "Fallback preview text when Telegraph is down.",
+                    "created_at": "2026-01-01T00:00:00.000Z",
+                    "cover_media": {},
+                    "media_entities": [],
+                    "content": {
+                        "entityMap": [],
+                        "blocks": [{"type": "unstyled", "text": "Body", "inlineStyleRanges": [], "entityRanges": [], "data": {}}],
+                    },
+                },
+            },
+        }
+
+        async def fx_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=fx_payload)
+
+        async def network_error_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("telegraph unreachable", request=request)
+
+        async def api_error_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/createAccount":
+                return httpx.Response(200, json={"ok": True, "result": {"access_token": "tok"}})
+            return httpx.Response(200, json={"ok": False, "error": "FLOOD_WAIT_30"})
+
+        for name, tg_handler in (
+            ("network_error", network_error_handler),
+            ("api_error", api_error_handler),
+        ):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as temp_dir:
+                storage = Storage(Path(temp_dir) / "db.sqlite3")
+                telegraph = TelegraphClient(storage, transport=httpx.MockTransport(tg_handler))
+                fx = FxTwitterClient(
+                    "https://api.fxtwitter.com",
+                    telegraph=telegraph,
+                    transport=httpx.MockTransport(fx_handler),
+                )
+                try:
+                    with self.assertLogs("fxt2tg.extractor", level="WARNING") as logs:
+                        post = await fx.get_post("1000000000000000035")
+                    self.assertIsNone(post.article_url)
+                    self.assertEqual(post.source_url, "https://x.com/author/status/1000000000000000035")
+                    self.assertEqual(
+                        post.text,
+                        "Outage Resilient Article\n\nFallback preview text when Telegraph is down.",
+                    )
+                    self.assertTrue(any("Telegraph publish failed" in line for line in logs.output))
+                finally:
+                    await fx.close()
+                    await telegraph.close()
+                    storage.close()
 
 
 if __name__ == "__main__":

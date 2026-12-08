@@ -115,7 +115,7 @@ sudo systemctl status fxt2tg.service
 ### 排版与去重规则
 
 - 纯文本帖展示作者、正文与 `❙ Source`；手机端估算超过约 6 行的正文自动收进可展开引用块（`<blockquote expandable>`）。
-- X 长文（Article，通过原推 `/status/<id>` 链接解析）自动转换并缓存为 Telegraph 页面，在私聊预览、访客回复与频道发布中直接展示 Instant View 卡片；超长文章自动分页串联。
+- X 长文（Article，通过原推 `/status/<id>` 链接解析）自动转换并缓存为 Telegraph 页面，在私聊预览、访客回复与频道发布中直接展示 Instant View 卡片；超长文章自动分页串联；若 Telegraph 不可用，则自动回退为包含文章标题、摘要与原 X 链接的普通帖子预览。
 - X 的 GIF 按 Telegram 动画发送。不超过两行的照片与视频使用原生相册；超过两行或混有动画的多媒体自动转为 Bot API 10.3 富媒体消息（`slideshow` 翻页或 `collage`，单条最多 50 项，超出自动分条）。
 - 普通 `/publish` 按来源 ID 跨重启永久去重，手动删除频道消息不会清除记录；确需重发时请使用 `/republish`。
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -30,6 +31,7 @@ _SHORT_PIXIV_RE = re.compile(
     re.IGNORECASE,
 )
 _LIST_ITEM_LINK_RE = re.compile(r"(\d{1,2}\.)([A-Z][A-Za-z]*)")
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,10 +196,17 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
                     )
                 )
 
+    text = _typed_links(str(status.get("text") or ""), status.get("raw_text")).strip()
+    if article is not None and (not text or not article.extra_text):
+        if article.preview_text and article.preview_text != article.title:
+            text = f"{article.title}\n\n{article.preview_text}"
+        else:
+            text = article.title
+
     return Post(
         status_id=status_id,
         source_url=source_url.replace("https://twitter.com/", "https://x.com/"),
-        text=_typed_links(str(status.get("text") or ""), status.get("raw_text")).strip(),
+        text=text,
         author_name=str(author.get("name") or "").strip(),
         author_handle=str(author.get("screen_name") or "").strip(),
         media=tuple(media),
@@ -309,7 +318,11 @@ class FxTwitterClient:
                 try:
                     article_url = await self._telegraph.publish_article(article)
                 except TelegraphError as exc:
-                    raise ExtractError("Could not publish article to Telegraph") from exc
+                    logger.warning(
+                        "Telegraph publish failed for article %s; falling back to regular post preview: %s",
+                        article.article_id or status_id,
+                        exc,
+                    )
         return parse_post(payload, article_url=article_url)
 
 

@@ -153,7 +153,9 @@ Available to `OWNER_ID` only:
   lines are wrapped in an expandable quote (`<blockquote expandable>`).
 - X long-form Articles (accessed via `/status/<id>`) are converted into Telegraph pages and cached
   in SQLite so previews, guest replies, and channel posts render Instant View cards. Oversized
-  articles split across linked Telegraph pages automatically.
+  articles split across linked Telegraph pages automatically, and if Telegraph is unavailable the
+  bot falls back to a regular post preview with the article title, preview text, and original X
+  link.
 - X GIFs are sent as Telegram animations. Galleries fitting within two album rows use native media
   groups; galleries exceeding two rows or mixing animations use Bot API 10.3 rich messages
   (`slideshow` or `collage`, up to 50 items per message).

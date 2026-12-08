@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -16,6 +17,8 @@ _ARTICLE_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _SAFE_CONTENT_BYTES = 40_000
+RENDERER_VERSION = "v2"
+_SPLITTABLE_BLOCK_TAGS = {"p", "pre", "blockquote", "li"}
 _STYLE_ORDER = ("Bold", "Italic", "Underline", "Strikethrough", "Code")
 _STYLE_TAGS = {
     "Bold": "b",
@@ -45,6 +48,7 @@ class ParsedArticle:
     source_url: str
     extra_text: str
     nodes: tuple[dict[str, Any], ...]
+    preview_text: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,12 +202,29 @@ def _index_media_entities(raw_entities: object) -> dict[str, dict[str, Any]]:
     return by_id
 
 
+def _build_utf16_to_py_map(text: str) -> list[int]:
+    mapping: list[int] = []
+    for py_idx, ch in enumerate(text):
+        mapping.append(py_idx)
+        if ord(ch) > 0xFFFF:
+            mapping.append(py_idx)
+    mapping.append(len(text))
+    return mapping
+
+
+def _utf16_slice_bounds(utf16_to_py: list[int], start_u16: int, end_u16: int) -> tuple[int, int]:
+    max_u16 = len(utf16_to_py) - 1
+    start = utf16_to_py[max(0, min(start_u16, max_u16))]
+    end = utf16_to_py[max(0, min(end_u16, max_u16))]
+    return start, end
+
+
 def _overlaps(candidate: _LinkSpan, existing: list[_LinkSpan]) -> bool:
     return any(candidate.start < item.end and candidate.end > item.start for item in existing)
 
 
 def _collect_inline_links(
-    block: dict[str, Any], entity_map: dict[str, dict[str, Any]], text_len: int
+    block: dict[str, Any], entity_map: dict[str, dict[str, Any]], utf16_to_py: list[int]
 ) -> list[_LinkSpan]:
     links: list[_LinkSpan] = []
 
@@ -221,8 +242,7 @@ def _collect_inline_links(
                 continue
             if not isinstance(offset, int) or not isinstance(length, int) or length <= 0:
                 continue
-            start = max(0, min(offset, text_len))
-            end = max(0, min(offset + length, text_len))
+            start, end = _utf16_slice_bounds(utf16_to_py, offset, offset + length)
             if start >= end:
                 continue
             edata = entity.get("data") if isinstance(entity.get("data"), dict) else {}
@@ -273,8 +293,7 @@ def _collect_inline_links(
                 continue
             if not isinstance(from_idx, int) or not isinstance(to_idx, int):
                 continue
-            start = max(0, min(from_idx, text_len))
-            end = max(0, min(to_idx, text_len))
+            start, end = _utf16_slice_bounds(utf16_to_py, from_idx, to_idx)
             if start >= end:
                 continue
             href = build_href(item)
@@ -288,7 +307,7 @@ def _collect_inline_links(
 
 
 def _collect_style_spans(
-    block: dict[str, Any], text_len: int, *, allow_bold: bool
+    block: dict[str, Any], utf16_to_py: list[int], *, allow_bold: bool
 ) -> list[_StyleSpan]:
     spans: list[_StyleSpan] = []
     raw_ranges = block.get("inlineStyleRanges")
@@ -306,8 +325,7 @@ def _collect_style_spans(
             continue
         if not isinstance(offset, int) or not isinstance(length, int) or length <= 0:
             continue
-        start = max(0, min(offset, text_len))
-        end = max(0, min(offset + length, text_len))
+        start, end = _utf16_slice_bounds(utf16_to_py, offset, offset + length)
         if start < end:
             spans.append(_StyleSpan(start, end, style))
     return spans
@@ -408,6 +426,7 @@ def _entity_block_nodes(
     block: dict[str, Any],
     entity_map: dict[str, dict[str, Any]],
     media_by_id: dict[str, dict[str, Any]],
+    utf16_to_py: list[int],
 ) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
     nodes: list[dict[str, Any]] = []
     consumed_ranges: list[tuple[int, int]] = []
@@ -427,8 +446,15 @@ def _entity_block_nodes(
         edata = entity.get("data") if isinstance(entity.get("data"), dict) else {}
         offset = er.get("offset")
         length = er.get("length")
-        if isinstance(offset, int) and isinstance(length, int) and length > 0:
-            consumed = (offset, offset + length)
+        if (
+            not isinstance(offset, bool)
+            and not isinstance(length, bool)
+            and isinstance(offset, int)
+            and isinstance(length, int)
+            and length > 0
+        ):
+            start, end = _utf16_slice_bounds(utf16_to_py, offset, offset + length)
+            consumed = (start, end) if start < end else None
         else:
             consumed = None
 
@@ -510,7 +536,8 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
 
     article_id = str(article.get("id") or status.get("id") or "").strip()
     version = str(article.get("modified_at") or article.get("created_at") or "").strip()
-    cache_key = f"{article_id}:{version}" if version else article_id
+    base_key = f"{article_id}:{version}" if version else article_id
+    cache_key = f"{RENDERER_VERSION}:{base_key}" if base_key else RENDERER_VERSION
     title = raw_title or (preview_text[:100] if preview_text else f"{author_name} Article")
 
     entity_map = _normalize_entity_map(content.get("entityMap"))
@@ -535,8 +562,9 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
             continue
         block_type = str(raw_block.get("type") or "unstyled")
         block_text = str(raw_block.get("text") or "")
+        utf16_to_py = _build_utf16_to_py_map(block_text)
 
-        entity_nodes, consumed = _entity_block_nodes(raw_block, entity_map, media_by_id)
+        entity_nodes, consumed = _entity_block_nodes(raw_block, entity_map, media_by_id, utf16_to_py)
         if entity_nodes:
             flush_list()
             nodes.extend(entity_nodes)
@@ -552,7 +580,7 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
                 nodes.append({"tag": "pre", "children": [block_text]})
             continue
 
-        inline_links = _collect_inline_links(raw_block, entity_map, len(block_text))
+        inline_links = _collect_inline_links(raw_block, entity_map, utf16_to_py)
         if block_type in {"unstyled", ""} and block_text.strip() in _HR_TEXTS and not inline_links:
             flush_list()
             nodes.append({"tag": "hr"})
@@ -562,7 +590,7 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
             continue
 
         allow_bold = block_type not in {"header-one", "header-two", "header-three"}
-        style_spans = _collect_style_spans(raw_block, len(block_text), allow_bold=allow_bold)
+        style_spans = _collect_style_spans(raw_block, utf16_to_py, allow_bold=allow_bold)
         children = _render_inline(block_text, style_spans, inline_links)
         if not children:
             continue
@@ -600,6 +628,7 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
         source_url=source_url,
         extra_text=_clean_extra_text(status.get("text")),
         nodes=tuple(nodes),
+        preview_text=preview_text,
     )
 
 
@@ -607,26 +636,193 @@ def _encoded_size(nodes: list[dict[str, Any]]) -> int:
     return len(json.dumps(nodes, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
-def _continuation_nodes(next_url: str, label: str) -> list[dict[str, Any]]:
+def _footer_nodes(
+    *,
+    next_url: str | None = None,
+    next_label: str = "",
+    source_url: str | None = None,
+) -> list[dict[str, Any]]:
+    children: list[Any] = []
+    if next_url and next_label:
+        children.append({"tag": "a", "attrs": {"href": next_url}, "children": [next_label]})
+    normalized_source = _normalize_href(source_url)
+    if normalized_source:
+        if children:
+            children.append(" · ")
+        children.append(
+            {"tag": "a", "attrs": {"href": normalized_source}, "children": ["Original post on X"]}
+        )
+    if not children:
+        return []
     return [
         {"tag": "hr"},
-        {
-            "tag": "p",
-            "children": [{"tag": "a", "attrs": {"href": next_url}, "children": [label]}],
-        },
+        {"tag": "p", "children": children},
     ]
 
 
+def _make_node(template: dict[str, Any], children: list[Any]) -> dict[str, Any]:
+    node: dict[str, Any] = {"tag": template["tag"], "children": children}
+    if "attrs" in template:
+        node["attrs"] = dict(template["attrs"])
+    return node
+
+
+def _split_string_for_budget(text: str, fits: Callable[[str], bool]) -> list[str]:
+    if not text:
+        return []
+    if fits(text):
+        return [text]
+    parts: list[str] = []
+    remaining = text
+    while remaining:
+        if fits(remaining):
+            parts.append(remaining)
+            break
+        lo, hi = 1, len(remaining)
+        best = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if fits(remaining[:mid]):
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best == 0:
+            best = 1
+
+        if best < len(remaining) and remaining[best] == "\n":
+            part = remaining[:best]
+            remaining = remaining[best + 1 :]
+        elif best < len(remaining) and remaining[best] in (" ", "\t"):
+            part = remaining[:best]
+            remaining = remaining[best + 1 :]
+        else:
+            chunk = remaining[:best]
+            newline_pos = chunk.rfind("\n")
+            if newline_pos > 0:
+                part = remaining[:newline_pos]
+                remaining = remaining[newline_pos + 1 :]
+            else:
+                ws_pos = max(chunk.rfind(" "), chunk.rfind("\t"))
+                if ws_pos > 0:
+                    part = remaining[:ws_pos]
+                    remaining = remaining[ws_pos + 1 :]
+                else:
+                    part = remaining[:best]
+                    remaining = remaining[best:]
+        if part:
+            parts.append(part)
+    return parts
+
+
+def _split_container_node(node: dict[str, Any], max_bytes: int) -> list[dict[str, Any]]:
+    if _encoded_size([node]) <= max_bytes:
+        return [node]
+    children = node.get("children")
+    if not isinstance(children, list) or not children:
+        return [node]
+
+    expanded: list[Any] = []
+    wrapper_overhead = _encoded_size([_make_node(node, [])])
+    inner_budget = max(64, max_bytes - wrapper_overhead)
+
+    for child in children:
+        if _encoded_size([_make_node(node, [child])]) <= max_bytes:
+            expanded.append(child)
+        elif isinstance(child, str):
+            pieces = _split_string_for_budget(
+                child,
+                lambda s: _encoded_size([_make_node(node, [s])]) <= max_bytes,
+            )
+            expanded.extend(pieces)
+        elif isinstance(child, dict) and isinstance(child.get("children"), list):
+            expanded.extend(_split_container_node(child, inner_budget))
+        else:
+            expanded.append(child)
+
+    result: list[dict[str, Any]] = []
+    current: list[Any] = []
+    for child in expanded:
+        candidate = [*current, child]
+        if current and _encoded_size([_make_node(node, candidate)]) > max_bytes:
+            result.append(_make_node(node, current))
+            current = [child]
+        else:
+            current = candidate
+    if current:
+        result.append(_make_node(node, current))
+    return result or [node]
+
+
+def _split_oversized_node(node: dict[str, Any], max_bytes: int) -> list[dict[str, Any]]:
+    if _encoded_size([node]) <= max_bytes:
+        return [node]
+    tag = node.get("tag")
+    if tag in _SPLITTABLE_BLOCK_TAGS:
+        return _split_container_node(node, max_bytes)
+    if tag in {"ul", "ol"}:
+        children = node.get("children")
+        if not isinstance(children, list) or not children:
+            return [node]
+        list_overhead = _encoded_size([{"tag": tag, "children": []}])
+        li_budget = max(128, max_bytes - list_overhead)
+        expanded_items: list[dict[str, Any]] = []
+        for item in children:
+            if isinstance(item, dict) and item.get("tag") == "li":
+                expanded_items.extend(_split_container_node(item, li_budget))
+            else:
+                expanded_items.append(item)
+        result: list[dict[str, Any]] = []
+        current_items: list[dict[str, Any]] = []
+        for item in expanded_items:
+            candidate = [*current_items, item]
+            if current_items and _encoded_size([{"tag": tag, "children": candidate}]) > max_bytes:
+                result.append({"tag": tag, "children": current_items})
+                current_items = [item]
+            else:
+                current_items = candidate
+        if current_items:
+            result.append({"tag": tag, "children": current_items})
+        return result or [node]
+    return [node]
+
+
+def _split_single_node_for_bisect(node: dict[str, Any]) -> list[dict[str, Any]]:
+    tag = node.get("tag")
+    if tag not in _SPLITTABLE_BLOCK_TAGS and tag not in {"ul", "ol"}:
+        return [node]
+    size = _encoded_size([node])
+    target = max(64, size // 2)
+    parts = _split_oversized_node(node, target)
+    if len(parts) >= 2 and all(_encoded_size([part]) < size for part in parts):
+        return parts
+    children = node.get("children")
+    if isinstance(children, list) and len(children) >= 2:
+        mid = len(children) // 2
+        left = _make_node(node, children[:mid])
+        right = _make_node(node, children[mid:])
+        if _encoded_size([left]) < size and _encoded_size([right]) < size:
+            return [left, right]
+    return [node]
+
+
 def _split_nodes(nodes: list[dict[str, Any]], max_bytes: int = _SAFE_CONTENT_BYTES) -> list[list[dict[str, Any]]]:
-    if _encoded_size(nodes) <= max_bytes:
+    footer_reserve = 512
+    limit = max(1024, max_bytes - footer_reserve) if max_bytes > footer_reserve + 128 else max_bytes
+    if _encoded_size(nodes) <= limit:
         return [nodes]
 
-    footer_reserve = 256
-    limit = max(1024, max_bytes - footer_reserve)
+    expanded_nodes: list[dict[str, Any]] = []
+    for node in nodes:
+        if _encoded_size([node]) > limit:
+            expanded_nodes.extend(_split_oversized_node(node, limit))
+        else:
+            expanded_nodes.append(node)
+
     chunks: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
 
-    for node in nodes:
+    for node in expanded_nodes:
         candidate = [*current, node]
         if current and _encoded_size(candidate) > limit:
             chunks.append(current)
@@ -735,27 +931,40 @@ class TelegraphClient:
         author_url: str | None,
         *,
         footer: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+        source_url: str | None = None,
     ) -> str:
         payload_nodes = [*content_nodes, *footer]
         try:
             return await self._create_page(title, payload_nodes, author_name, author_url)
         except _ContentTooBigError:
-            if len(content_nodes) <= 1:
-                raise
-            mid = len(content_nodes) // 2
+            nodes_to_split = content_nodes
+            if len(nodes_to_split) <= 1:
+                if not nodes_to_split:
+                    raise
+                split_parts = _split_single_node_for_bisect(nodes_to_split[0])
+                if len(split_parts) <= 1:
+                    raise
+                nodes_to_split = split_parts
+            mid = len(nodes_to_split) // 2
             second_url = await self._create_page_with_bisect(
                 _clamp_text(title, 256, suffix=" (cont.)"),
-                content_nodes[mid:],
+                nodes_to_split[mid:],
                 author_name,
                 author_url,
                 footer=footer,
+                source_url=source_url,
             )
             return await self._create_page_with_bisect(
                 title,
-                content_nodes[:mid],
+                nodes_to_split[:mid],
                 author_name,
                 author_url,
-                footer=_continuation_nodes(second_url, "继续阅读 →"),
+                footer=_footer_nodes(
+                    next_url=second_url,
+                    next_label="Continue reading →",
+                    source_url=source_url,
+                ),
+                source_url=source_url,
             )
 
     async def publish_article(self, article: ParsedArticle) -> str:
@@ -767,10 +976,10 @@ class TelegraphClient:
         total = len(chunks)
         next_url: str | None = None
         for idx in range(total - 1, -1, -1):
-            footer = (
-                _continuation_nodes(next_url, f"继续阅读（{idx + 2}/{total}）→")
-                if next_url is not None
-                else ()
+            footer = _footer_nodes(
+                next_url=next_url,
+                next_label=f"Continue reading ({idx + 2}/{total}) →" if next_url is not None else "",
+                source_url=article.source_url,
             )
             page_title = (
                 article.title
@@ -783,6 +992,7 @@ class TelegraphClient:
                 article.author_name,
                 article.author_url,
                 footer=footer,
+                source_url=article.source_url,
             )
 
         assert next_url is not None
