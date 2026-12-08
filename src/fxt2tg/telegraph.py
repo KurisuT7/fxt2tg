@@ -25,6 +25,85 @@ _STYLE_TAGS = {
     "Code": "code",
 }
 _HR_TEXTS = {"---", "***", "___"}
+_UNDETERMINED_LANGS = frozenset({"und", "zxx", "qme", "qht", "qst", "qam", "art"})
+_HAN_RATIO_THRESHOLD = 0.3
+
+
+@dataclass(frozen=True, slots=True)
+class _TelegraphChrome:
+    default_title: str
+    author_title_template: str
+    cont_suffix: str
+    part_suffix_template: str
+    continue_label: str
+    continue_part_template: str
+
+
+_TELEGRAPH_CHROME: dict[str, _TelegraphChrome] = {
+    "en": _TelegraphChrome(
+        default_title="X Article",
+        author_title_template="{author} Article",
+        cont_suffix=" (cont.)",
+        part_suffix_template=" ({part}/{total})",
+        continue_label="Continue reading →",
+        continue_part_template="Continue reading ({part}/{total}) →",
+    ),
+    "zh": _TelegraphChrome(
+        default_title="X 文章",
+        author_title_template="{author}的文章",
+        cont_suffix="（续）",
+        part_suffix_template="（{part}/{total}）",
+        continue_label="继续阅读 →",
+        continue_part_template="继续阅读（{part}/{total}）→",
+    ),
+}
+
+
+def _chrome_for_language(language: str) -> _TelegraphChrome:
+    return _TELEGRAPH_CHROME.get(language, _TELEGRAPH_CHROME["en"])
+
+
+def _is_japanese_kana(char: str) -> bool:
+    code = ord(char)
+    return (
+        0x3040 <= code <= 0x309F
+        or 0x30A0 <= code <= 0x30FF
+        or 0x31F0 <= code <= 0x31FF
+        or 0xFF66 <= code <= 0xFF9F
+    )
+
+
+def _is_han(char: str) -> bool:
+    code = ord(char)
+    return (
+        0x4E00 <= code <= 0x9FFF
+        or 0x3400 <= code <= 0x4DBF
+        or 0xF900 <= code <= 0xFAFF
+        or 0x20000 <= code <= 0x2EBEF
+    )
+
+
+def _detect_article_language(status: dict[str, Any], *text_samples: str) -> str:
+    raw_lang = status.get("lang")
+    if isinstance(raw_lang, str):
+        primary = raw_lang.strip().lower().replace("_", "-").split("-", 1)[0]
+        if primary and primary not in _UNDETERMINED_LANGS:
+            return "zh" if primary == "zh" else "en"
+
+    alpha_count = 0
+    han_count = 0
+    for sample in text_samples:
+        for char in sample:
+            if _is_japanese_kana(char):
+                return "en"
+            if char.isalpha():
+                alpha_count += 1
+                if _is_han(char):
+                    han_count += 1
+
+    if alpha_count == 0:
+        return "en"
+    return "zh" if (han_count / alpha_count) >= _HAN_RATIO_THRESHOLD else "en"
 
 
 class TelegraphError(RuntimeError):
@@ -45,6 +124,7 @@ class ParsedArticle:
     source_url: str
     extra_text: str
     nodes: tuple[dict[str, Any], ...]
+    language: str = "en"
 
 
 @dataclass(frozen=True, slots=True)
@@ -511,7 +591,18 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
     article_id = str(article.get("id") or status.get("id") or "").strip()
     version = str(article.get("modified_at") or article.get("created_at") or "").strip()
     cache_key = f"{article_id}:{version}" if version else article_id
-    title = raw_title or (preview_text[:100] if preview_text else f"{author_name} Article")
+    block_texts = [
+        str(raw_block.get("text") or "")
+        for raw_block in blocks
+        if isinstance(raw_block, dict)
+    ]
+    language = _detect_article_language(status, raw_title, preview_text, *block_texts)
+    chrome = _chrome_for_language(language)
+    title = raw_title or (
+        preview_text[:100]
+        if preview_text
+        else chrome.author_title_template.format(author=author_name)
+    )
 
     entity_map = _normalize_entity_map(content.get("entityMap"))
     media_by_id = _index_media_entities(article.get("media_entities"))
@@ -600,6 +691,7 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
         source_url=source_url,
         extra_text=_clean_extra_text(status.get("text")),
         nodes=tuple(nodes),
+        language=language,
     )
 
 
@@ -695,11 +787,14 @@ class TelegraphClient:
         nodes: list[dict[str, Any]],
         author_name: str,
         author_url: str | None,
+        *,
+        language: str = "en",
     ) -> str:
         token = await self._ensure_token()
+        chrome = _chrome_for_language(language)
         content_json = json.dumps(nodes, ensure_ascii=False, separators=(",", ":"))
         base_data: dict[str, str] = {
-            "title": _clamp_text(title, 256) or "X Article",
+            "title": _clamp_text(title, 256) or chrome.default_title,
             "content": content_json,
             "return_content": "false",
         }
@@ -735,27 +830,37 @@ class TelegraphClient:
         author_url: str | None,
         *,
         footer: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+        language: str = "en",
     ) -> str:
+        chrome = _chrome_for_language(language)
         payload_nodes = [*content_nodes, *footer]
         try:
-            return await self._create_page(title, payload_nodes, author_name, author_url)
+            return await self._create_page(
+                title,
+                payload_nodes,
+                author_name,
+                author_url,
+                language=language,
+            )
         except _ContentTooBigError:
             if len(content_nodes) <= 1:
                 raise
             mid = len(content_nodes) // 2
             second_url = await self._create_page_with_bisect(
-                _clamp_text(title, 256, suffix=" (cont.)"),
+                _clamp_text(title, 256, suffix=chrome.cont_suffix),
                 content_nodes[mid:],
                 author_name,
                 author_url,
                 footer=footer,
+                language=language,
             )
             return await self._create_page_with_bisect(
                 title,
                 content_nodes[:mid],
                 author_name,
                 author_url,
-                footer=_continuation_nodes(second_url, "继续阅读 →"),
+                footer=_continuation_nodes(second_url, chrome.continue_label),
+                language=language,
             )
 
     async def publish_article(self, article: ParsedArticle) -> str:
@@ -763,19 +868,27 @@ class TelegraphClient:
         if cached:
             return cached
 
+        chrome = _chrome_for_language(article.language)
         chunks = _split_nodes(list(article.nodes))
         total = len(chunks)
         next_url: str | None = None
         for idx in range(total - 1, -1, -1):
             footer = (
-                _continuation_nodes(next_url, f"继续阅读（{idx + 2}/{total}）→")
+                _continuation_nodes(
+                    next_url,
+                    chrome.continue_part_template.format(part=idx + 2, total=total),
+                )
                 if next_url is not None
                 else ()
             )
             page_title = (
                 article.title
                 if idx == 0
-                else _clamp_text(article.title, 256, suffix=f" ({idx + 1}/{total})")
+                else _clamp_text(
+                    article.title,
+                    256,
+                    suffix=chrome.part_suffix_template.format(part=idx + 1, total=total),
+                )
             )
             next_url = await self._create_page_with_bisect(
                 page_title,
@@ -783,6 +896,7 @@ class TelegraphClient:
                 article.author_name,
                 article.author_url,
                 footer=footer,
+                language=article.language,
             )
 
         assert next_url is not None

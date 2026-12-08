@@ -7,7 +7,7 @@ from urllib.parse import parse_qs
 import httpx
 
 from fxt2tg.storage import Storage
-from fxt2tg.telegraph import TelegraphClient, parse_article
+from fxt2tg.telegraph import ParsedArticle, TelegraphClient, parse_article
 
 _ALLOWED_TAGS = {
     "a",
@@ -385,6 +385,119 @@ class ParseArticleTests(unittest.TestCase):
             {"tag": "figure", "children": [{"tag": "img", "attrs": {"src": "https://pbs.twimg.com/poster.jpg"}}]},
         )
 
+    def test_detects_language_from_status_lang_field(self) -> None:
+        def make_status(lang: object, title: str, text: str) -> dict:
+            status: dict = {
+                "id": "2",
+                "url": "https://x.com/a/status/2",
+                "text": "https://x.com/i/article/2",
+                "author": {"name": "Author", "screen_name": "author"},
+                "article": {
+                    "id": "2",
+                    "title": title,
+                    "content": {
+                        "entityMap": [],
+                        "blocks": [{"type": "unstyled", "text": text}],
+                    },
+                },
+            }
+            if lang is not None:
+                status["lang"] = lang
+            return status
+
+        for lang, expected in [
+            ("zh", "zh"),
+            ("zh-CN", "zh"),
+            ("zh_Hant", "zh"),
+            ("en", "en"),
+            ("en-US", "en"),
+            ("ja", "en"),
+            ("fr", "en"),
+        ]:
+            with self.subTest(lang=lang):
+                parsed = parse_article(make_status(lang, "漢字記事", "東京大学研究"))
+                assert parsed is not None
+                self.assertEqual(parsed.language, expected)
+
+        for undetermined in ("und", "zxx", "qme", "qht", ""):
+            with self.subTest(undetermined=undetermined):
+                parsed = parse_article(make_status(undetermined, "中文标题", "这是一篇关于系统设计的长文。"))
+                assert parsed is not None
+                self.assertEqual(parsed.language, "zh")
+
+    def test_detects_language_from_script_fallback(self) -> None:
+        cases = [
+            ("chinese", "技术总结", "今天分享一些架构实践和经验总结。", "zh"),
+            ("english", "Architecture Notes", "Today we share lessons learned in production.", "en"),
+            ("japanese_with_kana", "日本語の記事", "漢字が多くてもひらがなやカタカナがあれば日本語です。", "en"),
+            ("digits_and_symbols", "2026-12-08", "123456 --- !!!", "en"),
+        ]
+        for label, title, body, expected in cases:
+            with self.subTest(case=label):
+                parsed = parse_article(
+                    {
+                        "id": "3",
+                        "url": "https://x.com/a/status/3",
+                        "text": "https://x.com/i/article/3",
+                        "author": {"name": "Author", "screen_name": "author"},
+                        "article": {
+                            "id": "3",
+                            "title": title,
+                            "content": {
+                                "entityMap": [],
+                                "blocks": [{"type": "unstyled", "text": body}],
+                            },
+                        },
+                    }
+                )
+                assert parsed is not None
+                self.assertEqual(parsed.language, expected)
+
+    def test_untitled_fallback_title_matches_detected_language(self) -> None:
+        en_status = {
+            "id": "4",
+            "url": "https://x.com/alice/status/4",
+            "text": "https://x.com/i/article/4",
+            "author": {"name": "Alice", "screen_name": "alice"},
+            "lang": "en",
+            "article": {
+                "id": "4",
+                "title": "",
+                "cover_media": {
+                    "media_info": {
+                        "__typename": "ApiImage",
+                        "original_img_url": "https://pbs.twimg.com/media/cover.jpg",
+                    }
+                },
+                "content": {"blocks": [], "entityMap": []},
+            },
+        }
+        zh_status = {
+            "id": "5",
+            "url": "https://x.com/zhang/status/5",
+            "text": "https://x.com/i/article/5",
+            "author": {"name": "张三", "screen_name": "zhang"},
+            "lang": "zh-CN",
+            "article": {
+                "id": "5",
+                "title": "",
+                "cover_media": {
+                    "media_info": {
+                        "__typename": "ApiImage",
+                        "original_img_url": "https://pbs.twimg.com/media/cover.jpg",
+                    }
+                },
+                "content": {"blocks": [], "entityMap": []},
+            },
+        }
+        en_parsed = parse_article(en_status)
+        zh_parsed = parse_article(zh_status)
+        assert en_parsed is not None and zh_parsed is not None
+        self.assertEqual(en_parsed.title, "Alice Article")
+        self.assertEqual(zh_parsed.title, "张三的文章")
+        _assert_valid_telegraph_nodes(self, en_parsed.nodes)
+        _assert_valid_telegraph_nodes(self, zh_parsed.nodes)
+
 
 class TelegraphClientTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -488,14 +601,93 @@ class TelegraphClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(first_url, "https://telegra.ph/Part-3")
             self.assertEqual(len(created), 3)
             # Part-3 (block 0) -> Part-2 (block 1) -> Part-1 (blocks 2..4)
+            for page in created:
+                _assert_valid_telegraph_nodes(self, page["nodes"])
+            self.assertEqual(created[0]["title"], "Long Article (cont.)")
+            self.assertEqual(created[1]["title"], "Long Article (cont.)")
+            self.assertEqual(created[2]["title"], "Long Article")
             self.assertEqual(created[2]["nodes"][-2], {"tag": "hr"})
+            self.assertEqual(
+                created[2]["nodes"][-1]["children"][0]["children"],
+                ["Continue reading →"],
+            )
             self.assertEqual(
                 created[2]["nodes"][-1]["children"][0]["attrs"]["href"],
                 "https://telegra.ph/Part-2",
             )
             self.assertEqual(
+                created[1]["nodes"][-1]["children"][0]["children"],
+                ["Continue reading →"],
+            )
+            self.assertEqual(
                 created[1]["nodes"][-1]["children"][0]["attrs"]["href"],
                 "https://telegra.ph/Part-1",
+            )
+        finally:
+            await client.close()
+
+    async def test_bisect_chrome_uses_chinese_for_chinese_articles(self) -> None:
+        created: list[dict[str, object]] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
+            if request.url.path == "/createAccount":
+                return httpx.Response(200, json={"ok": True, "result": {"access_token": "tok"}})
+            nodes = json.loads(form["content"])
+            if len(nodes) > 3:
+                return httpx.Response(200, json={"ok": False, "error": "CONTENT_TOO_BIG"})
+            created.append({"title": form["title"], "nodes": nodes})
+            return httpx.Response(
+                200, json={"ok": True, "result": {"url": f"https://telegra.ph/ZhPart-{len(created)}"}}
+            )
+
+        zh_article = parse_article(
+            {
+                "id": "556",
+                "url": "https://x.com/author/status/556",
+                "text": "https://x.com/i/article/101",
+                "lang": "zh",
+                "author": {"name": "作者", "screen_name": "author"},
+                "article": {
+                    "id": "101",
+                    "title": "长文标题",
+                    "modified_at": "t1",
+                    "cover_media": {},
+                    "media_entities": [],
+                    "content": {
+                        "entityMap": [],
+                        "blocks": [
+                            {
+                                "type": "unstyled",
+                                "text": f"第{index}段内容，用于测试分页。",
+                                "inlineStyleRanges": [],
+                                "entityRanges": [],
+                                "data": {},
+                            }
+                            for index in range(5)
+                        ],
+                    },
+                },
+            }
+        )
+        assert zh_article is not None
+        client = TelegraphClient(self.storage, transport=httpx.MockTransport(handler))
+        try:
+            first_url = await client.publish_article(zh_article)
+            self.assertEqual(first_url, "https://telegra.ph/ZhPart-3")
+            self.assertEqual(len(created), 3)
+            for page in created:
+                _assert_valid_telegraph_nodes(self, page["nodes"])  # type: ignore[arg-type]
+            self.assertEqual(created[0]["title"], "长文标题（续）")
+            self.assertEqual(created[1]["title"], "长文标题（续）")
+            self.assertEqual(created[2]["title"], "长文标题")
+            self.assertEqual(
+                created[2]["nodes"][-1]["children"][0]["children"],  # type: ignore[index]
+                ["继续阅读 →"],
+            )
+            self.assertEqual(
+                created[1]["nodes"][-1]["children"][0]["children"],  # type: ignore[index]
+                ["继续阅读 →"],
             )
         finally:
             await client.close()
@@ -545,17 +737,123 @@ class TelegraphClientTests(unittest.IsolatedAsyncioTestCase):
         try:
             url = await client.publish_article(big_article)
             self.assertEqual(len(created), 2)
+            for page in created:
+                _assert_valid_telegraph_nodes(self, page["nodes"])  # type: ignore[arg-type]
             self.assertEqual(url, "https://telegra.ph/Chunk-2")
             self.assertEqual(created[0]["title"], "Huge Essay (2/2)")
             self.assertEqual(created[1]["title"], "Huge Essay")
             self.assertEqual(
-                created[1]["nodes"][-1]["children"][0]["children"],
+                created[1]["nodes"][-1]["children"][0]["children"],  # type: ignore[index]
+                ["Continue reading (2/2) →"],
+            )
+            self.assertEqual(
+                created[1]["nodes"][-1]["children"][0]["attrs"]["href"],  # type: ignore[index]
+                "https://telegra.ph/Chunk-1",
+            )
+        finally:
+            await client.close()
+
+    async def test_presplits_over_40kb_uses_chinese_chrome_for_chinese_articles(self) -> None:
+        created: list[dict[str, object]] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
+            if request.url.path == "/createAccount":
+                return httpx.Response(200, json={"ok": True, "result": {"access_token": "tok"}})
+            created.append({"title": form["title"], "nodes": json.loads(form["content"])})
+            return httpx.Response(
+                200, json={"ok": True, "result": {"url": f"https://telegra.ph/ZhChunk-{len(created)}"}}
+            )
+
+        big_zh_article = parse_article(
+            {
+                "id": "889",
+                "url": "https://x.com/author/status/889",
+                "text": "https://x.com/i/article/889",
+                "author": {"name": "作者", "screen_name": "author"},
+                "article": {
+                    "id": "889",
+                    "title": "超长中文文章",
+                    "created_at": "2026-11-17T00:00:00Z",
+                    "cover_media": {},
+                    "media_entities": [],
+                    "content": {
+                        "entityMap": [],
+                        "blocks": [
+                            {
+                                "type": "unstyled",
+                                "text": f"段落 {i} " + ("文" * 2000),
+                                "inlineStyleRanges": [],
+                                "entityRanges": [],
+                                "data": {},
+                            }
+                            for i in range(10)
+                        ],
+                    },
+                },
+            }
+        )
+        assert big_zh_article is not None
+        self.assertEqual(big_zh_article.language, "zh")
+        client = TelegraphClient(self.storage, transport=httpx.MockTransport(handler))
+        try:
+            url = await client.publish_article(big_zh_article)
+            self.assertEqual(len(created), 2)
+            for page in created:
+                _assert_valid_telegraph_nodes(self, page["nodes"])  # type: ignore[arg-type]
+            self.assertEqual(url, "https://telegra.ph/ZhChunk-2")
+            self.assertEqual(created[0]["title"], "超长中文文章（2/2）")
+            self.assertEqual(created[1]["title"], "超长中文文章")
+            self.assertEqual(
+                created[1]["nodes"][-1]["children"][0]["children"],  # type: ignore[index]
                 ["继续阅读（2/2）→"],
             )
             self.assertEqual(
-                created[1]["nodes"][-1]["children"][0]["attrs"]["href"],
-                "https://telegra.ph/Chunk-1",
+                created[1]["nodes"][-1]["children"][0]["attrs"]["href"],  # type: ignore[index]
+                "https://telegra.ph/ZhChunk-1",
             )
+        finally:
+            await client.close()
+
+    async def test_create_page_empty_title_fallback_matches_language(self) -> None:
+        titles: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
+            if request.url.path == "/createAccount":
+                return httpx.Response(200, json={"ok": True, "result": {"access_token": "tok"}})
+            titles.append(form["title"])
+            return httpx.Response(
+                200, json={"ok": True, "result": {"url": f"https://telegra.ph/Empty-{len(titles)}"}}
+            )
+
+        client = TelegraphClient(self.storage, transport=httpx.MockTransport(handler))
+        try:
+            en_article = ParsedArticle(
+                article_id="e1",
+                cache_key="e1:1",
+                title="   ",
+                author_name="Author",
+                author_url=None,
+                source_url="https://x.com/a/status/1",
+                extra_text="",
+                nodes=({"tag": "p", "children": ["Hello"]},),
+                language="en",
+            )
+            zh_article = ParsedArticle(
+                article_id="z1",
+                cache_key="z1:1",
+                title="   ",
+                author_name="作者",
+                author_url=None,
+                source_url="https://x.com/a/status/2",
+                extra_text="",
+                nodes=({"tag": "p", "children": ["你好"]},),
+                language="zh",
+            )
+            await client.publish_article(en_article)
+            await client.publish_article(zh_article)
+            self.assertEqual(titles, ["X Article", "X 文章"])
         finally:
             await client.close()
 
