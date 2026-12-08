@@ -1,9 +1,11 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 
+from fxt2tg import extractor
 from fxt2tg.extractor import (
     ExtractError,
     FxTwitterClient,
@@ -15,7 +17,7 @@ from fxt2tg.extractor import (
     parse_post,
 )
 from fxt2tg.storage import Storage
-from fxt2tg.telegraph import TelegraphClient
+from fxt2tg.telegraph import TelegraphClient, parse_article
 
 
 class ExtractorTests(unittest.TestCase):
@@ -309,6 +311,40 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(post.media, ())
         self.assertEqual(post.text, "Example Article Title\n\nMy thoughts example.com/ref")
 
+    def test_parse_post_reuses_supplied_parsed_article(self) -> None:
+        status = {
+            "id": "1000000000000000030",
+            "url": "https://twitter.com/author/status/1000000000000000030",
+            "text": "My thoughts http://example.com/ref https://x.com/i/article/99",
+            "raw_text": {"facets": [{"type": "url", "replacement": "http://example.com/ref"}]},
+            "author": {"name": "Author", "screen_name": "author"},
+            "media": {},
+            "article": {
+                "id": "99",
+                "title": "Example Article Title",
+                "created_at": "2026-01-01T00:00:00.000Z",
+                "cover_media": {},
+                "media_entities": [],
+                "content": {
+                    "entityMap": [],
+                    "blocks": [{"type": "unstyled", "text": "Body", "inlineStyleRanges": [], "entityRanges": [], "data": {}}],
+                },
+            },
+        }
+        payload = {"code": 200, "status": status}
+        parsed = parse_article(status)
+        self.assertIsNotNone(parsed)
+        with patch.object(extractor, "parse_article", side_effect=AssertionError("should not re-parse")):
+            post = parse_post(
+                payload,
+                article_url="https://telegra.ph/Example-Article-Title-01-01",
+                article=parsed,
+            )
+        self.assertEqual(post.source_url, "https://x.com/author/status/1000000000000000030")
+        self.assertEqual(post.article_url, "https://telegra.ph/Example-Article-Title-01-01")
+        self.assertEqual(post.media, ())
+        self.assertEqual(post.text, "Example Article Title\n\nMy thoughts example.com/ref")
+
 
 class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_fxtwitter_client_publishes_article_to_telegraph(self) -> None:
@@ -355,6 +391,66 @@ class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(post.article_url, "https://telegra.ph/Article-01-01")
                 self.assertEqual(post.text, "Example Article Title")
                 self.assertEqual(post.media, ())
+            finally:
+                await fx.close()
+                await telegraph.close()
+                storage.close()
+
+    async def test_fxtwitter_client_parses_article_once_per_request_on_miss_and_hit(self) -> None:
+        fx_payload = {
+            "code": 200,
+            "status": {
+                "id": "1000000000000000030",
+                "url": "https://x.com/author/status/1000000000000000030",
+                "text": "https://x.com/i/article/99",
+                "author": {"name": "Author", "screen_name": "author"},
+                "media": {},
+                "article": {
+                    "id": "99",
+                    "title": "Example Article Title",
+                    "created_at": "2026-01-01T00:00:00.000Z",
+                    "cover_media": {},
+                    "media_entities": [],
+                    "content": {
+                        "entityMap": [],
+                        "blocks": [{"type": "unstyled", "text": "Body", "inlineStyleRanges": [], "entityRanges": [], "data": {}}],
+                    },
+                },
+            },
+        }
+        create_page_calls = 0
+
+        async def fx_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=fx_payload)
+
+        async def tg_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal create_page_calls
+            if request.url.path == "/createAccount":
+                return httpx.Response(200, json={"ok": True, "result": {"access_token": "tok"}})
+            create_page_calls += 1
+            return httpx.Response(200, json={"ok": True, "result": {"url": "https://telegra.ph/Article-01-01"}})
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage = Storage(Path(temp_dir) / "db.sqlite3")
+            telegraph = TelegraphClient(storage, transport=httpx.MockTransport(tg_handler))
+            fx = FxTwitterClient(
+                "https://api.fxtwitter.com",
+                telegraph=telegraph,
+                transport=httpx.MockTransport(fx_handler),
+            )
+            try:
+                with patch.object(extractor, "parse_article", wraps=parse_article) as spy:
+                    first = await fx.get_post("1000000000000000030")
+                    self.assertEqual(spy.call_count, 1)
+                    self.assertEqual(create_page_calls, 1)
+                    self.assertEqual(first.article_url, "https://telegra.ph/Article-01-01")
+                    self.assertEqual(first.text, "Example Article Title")
+
+                    second = await fx.get_post("1000000000000000030")
+                    self.assertEqual(spy.call_count, 2)
+                    self.assertEqual(create_page_calls, 1)
+                    self.assertEqual(second.article_url, "https://telegra.ph/Article-01-01")
+                    self.assertEqual(second.text, "Example Article Title")
             finally:
                 await fx.close()
                 await telegraph.close()
