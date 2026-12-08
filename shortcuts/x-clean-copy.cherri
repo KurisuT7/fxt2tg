@@ -12,6 +12,15 @@ if !@raw {
     @raw = getClipboard()
 }
 @urls = getURLs("{@raw}")
-@clean = replaceText("[?#].*$", "", "{@urls}", true, true)
+if !@urls {
+    alert("未在分享内容或剪贴板中检测到有效链接，未修改剪贴板。", "未找到链接")
+    stop()
+}
+@firstURL = getFirstItem(@urls)
+@clean = replaceText("[?#].*$", "", "{@firstURL}", true, true)
+if !@clean {
+    alert("未在分享内容或剪贴板中检测到有效链接，未修改剪贴板。", "未找到链接")
+    stop()
+}
 @norm = replaceText("^https?://(?:www\\.|mobile\\.)?twitter\\.com/", "https://x.com/", "{@clean}", false, true)
 setClipboard(@norm)

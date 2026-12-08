@@ -7,15 +7,44 @@
 #include 'actions/text'
 #include 'actions/sharing'
 
-// 将下方 YourBot 改为你的解析 Bot 用户名（不带 @）
-@botUsername = "YourBot"
+#question botUsernameQuestion "请输入你的解析 Bot 用户名（不带 @）：" "YourBot"
+
+@botRaw = text(botUsernameQuestion)
+@botClean = replaceText("\\s+", "", "{@botRaw}", true, true)
+@botLower = lowercase("{@botClean}")
+if !@botClean {
+    alert("请先在快捷指令中设置你的解析 Bot 用户名（不能留空，也不能保留占位符 YourBot）。", "Bot 用户名未配置")
+    stop()
+}
+if @botLower == "yourbot" {
+    alert("请先在快捷指令中设置你的解析 Bot 用户名（不能留空，也不能保留占位符 YourBot）。", "Bot 用户名未配置")
+    stop()
+}
+if @botLower == "@yourbot" {
+    alert("请先在快捷指令中设置你的解析 Bot 用户名（不能留空，也不能保留占位符 YourBot）。", "Bot 用户名未配置")
+    stop()
+}
+@botUsername = replaceText("^@+", "", "{@botClean}", false, true)
+if !@botUsername {
+    alert("请先在快捷指令中设置你的解析 Bot 用户名（不能留空，也不能保留占位符 YourBot）。", "Bot 用户名未配置")
+    stop()
+}
 
 @raw = ShortcutInput
 if !@raw {
     @raw = getClipboard()
 }
 @urls = getURLs("{@raw}")
-@clean = replaceText("[?#].*$", "", "{@urls}", true, true)
+if !@urls {
+    alert("未在分享内容或剪贴板中检测到有效链接，未打开 Telegram。", "未找到链接")
+    stop()
+}
+@firstURL = getFirstItem(@urls)
+@clean = replaceText("[?#].*$", "", "{@firstURL}", true, true)
+if !@clean {
+    alert("未在分享内容或剪贴板中检测到有效链接，未打开 Telegram。", "未找到链接")
+    stop()
+}
 @step1 = replaceText("^https?://(?:www\\.|mobile\\.)?(?:x|twitter)\\.com/", "", "{@clean}", false, true)
 @shortRef = replaceText("^https?://(?:www\\.)?pixiv\\.net/(?:[a-z][a-z]/)?artworks/", "pixiv/", "{@step1}", false, true)
 @enc = urlEncode("{@shortRef}")

@@ -169,12 +169,17 @@ and their `.cherri` sources live in [`shortcuts/`](shortcuts/):
 
 | Shortcut | Purpose | Direct download |
 | --- | --- | --- |
-| `静默存到Bot` | Submit the shared link to your background HTTP ingest endpoint (`202 Accepted`) without leaving X | [x-silent-ingest.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-silent-ingest.shortcut) |
-| `跳Bot私聊解析` | Strip tracking parameters and domain, then open the bot's private chat input box via `tg://resolve` | [x-bot-dm.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-bot-dm.shortcut) |
-| `选群@Bot无预览` | Strip tracking parameters and domain, prepend `@YourBot`, and open Telegram's chat picker via `tg://msg` | [x-group-bot.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-group-bot.shortcut) |
-| `复制纯干净链接` | Strip `?a=...&s=12` tracking parameters, normalize `twitter.com` to `x.com`, and copy to clipboard | [x-clean-copy.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-clean-copy.shortcut) |
+| `静默存到Bot` | Prompt for your HTTPS ingest URL on import, block placeholder/non-HTTPS hosts before touching `INGEST_TOKEN`, submit to your background HTTP endpoint (`202 Accepted`) silently, and alert with interactive token reset on errors | [x-silent-ingest.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-silent-ingest.shortcut) |
+| `跳Bot私聊解析` | Prompt for your bot username on import, validate the bot and URL, strip tracking parameters/domain, and open the bot's private chat input box via `tg://resolve` | [x-bot-dm.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-bot-dm.shortcut) |
+| `选群@Bot无预览` | Prompt for your `@bot` username on import, validate the bot and URL, strip tracking parameters/domain, and open Telegram's chat picker via `tg://msg` | [x-group-bot.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-group-bot.shortcut) |
+| `复制纯干净链接` | Strip `?a=...&s=12` tracking parameters, normalize `twitter.com` to `x.com`, and copy to clipboard (preserving the clipboard if no URL is found) | [x-clean-copy.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-clean-copy.shortcut) |
 
-See [shortcuts/README.md](shortcuts/README.md) for setup and recompilation instructions.
+Never send your `INGEST_TOKEN` to `example.com` or an unconfigured/plain-HTTP endpoint:
+`x-silent-ingest.shortcut` refuses to read or prompt for `Shortcuts/fxt2tg_token.txt` until a valid
+`https://` endpoint is configured, only saves the token after a `202 Accepted` (`{"ok": true}`)
+response, and offers an in-shortcut reset prompt whenever the server returns `unauthorized`. See
+[shortcuts/README.md](shortcuts/README.md) for full setup, token recovery, and recompilation
+instructions.
 
 ### Background HTTP ingest
 

@@ -8,19 +8,148 @@
 #include 'actions/sharing'
 #include 'actions/documents'
 
-@tokFile = getFile("fxt2tg_token.txt", nil, false)
-if !@tokFile {
-    @asked = prompt("首次使用请粘贴后台入库密钥：")
-    saveFile("fxt2tg_token.txt", @asked, true)
-    @tokFile = @asked
-}
-@tok = replaceText("\\s+", "", "{@tokFile}", true, true)
+#question ingestURLQuestion "请输入自建 Bot 的 HTTPS 入库地址（例如 https://your-host/fxt2tg/ingest）：" "https://example.com/fxt2tg/ingest"
 
+// 1. 先校验入库地址，未配置、非 HTTPS 或仍为 example.com 时直接中止，绝不读取或发送密钥
+@ingestURLRaw = text(ingestURLQuestion)
+@ingestURL = replaceText("\\s+", "", "{@ingestURLRaw}", true, true)
+@ingestURLLower = lowercase("{@ingestURL}")
+if !@ingestURL {
+    alert("请先在快捷指令中配置你的自建 HTTPS 入库地址，再重新运行。配置完成前不会读取或发送后台密钥。", "入库地址未配置")
+    stop()
+}
+if @ingestURLLower beginsWith "https://" {
+} else {
+    alert("入库地址必须以 https:// 开头，拒绝通过明文 HTTP 发送密钥。请修改快捷指令中的入库地址后重试。", "必须使用 HTTPS")
+    stop()
+}
+@ingestHost = getURLDetail("{@ingestURL}", "Host")
+@ingestHostLower = lowercase("{@ingestHost}")
+if !@ingestHostLower {
+    alert("入库地址缺少有效主机名。请改为你的自建 HTTPS 入库地址后再运行，以免泄露 INGEST_TOKEN。", "入库地址无效")
+    stop()
+}
+if @ingestHostLower == "example.com" {
+    alert("入库地址仍为示例域名 example.com。请改为你的自建 HTTPS 入库地址后再运行，以免泄露 INGEST_TOKEN。", "请修改示例地址")
+    stop()
+}
+if @ingestHostLower endsWith ".example.com" {
+    alert("入库地址仍为示例域名 example.com。请改为你的自建 HTTPS 入库地址后再运行，以免泄露 INGEST_TOKEN。", "请修改示例地址")
+    stop()
+}
+
+// 2. 校验分享内容或剪贴板中是否包含有效链接
 @raw = ShortcutInput
 if !@raw {
     @raw = getClipboard()
 }
 @urls = getURLs("{@raw}")
-@clean = replaceText("[?#].*$", "", "{@urls}", true, true)
-// 将下方地址改为你的自建 Bot 后台接收接口
-@resp = jsonRequest("https://example.com/fxt2tg/ingest", "POST", {"url": "{@clean}"}, {"Authorization": "Bearer {@tok}"})
+if !@urls {
+    alert("未在分享内容或剪贴板中检测到有效链接，已取消本次入库。", "未找到链接")
+    stop()
+}
+@firstURL = getFirstItem(@urls)
+@clean = replaceText("[?#].*$", "", "{@firstURL}", true, true)
+if !@clean {
+    alert("未在分享内容或剪贴板中检测到有效链接，已取消本次入库。", "未找到链接")
+    stop()
+}
+
+// 3. 读取本地密钥；首次输入时不立即落盘，待服务端确认 ok: true 后再保存
+@tokFile = getFile("fxt2tg_token.txt", nil, false)
+@tok = ""
+@needsSave = "0"
+if @tokFile {
+    @tok = replaceText("\\s+", "", "{@tokFile}", true, true)
+}
+if !@tok {
+    @asked = prompt("首次使用请粘贴后台入库密钥（INGEST_TOKEN）：", nil, nil, false)
+    @tok = replaceText("\\s+", "", "{@asked}", true, true)
+    if !@tok {
+        alert("未输入后台入库密钥，已取消本次入库。", "密钥为空")
+        stop()
+    }
+    @needsSave = "1"
+}
+
+// 4. 提交入库请求并解析服务端 JSON 响应
+@resp = jsonRequest("{@ingestURL}", "POST", {"url": "{@clean}"}, {"Authorization": "Bearer {@tok}"})
+@respDict = getDictionary(@resp)
+@respOk = getValue(@respDict, "ok")
+@respErrVal = getValue(@respDict, "error")
+@respErr = "{@respErrVal}"
+
+if @respOk.bool == true {
+    if @needsSave == "1" {
+        saveFile("fxt2tg_token.txt", @tok, true)
+    }
+    stop()
+}
+
+if @respErr == "unauthorized" {
+    menu "后台密钥验证失败（unauthorized），可能输入有误或服务端已轮换 INGEST_TOKEN。是否清除本地密钥并立即重新输入？" {
+        item "清除并重新输入密钥":
+            if @tokFile {
+                deleteFiles(@tokFile, true)
+            }
+            @newAsked = prompt("请粘贴新的后台入库密钥（INGEST_TOKEN）：", nil, nil, false)
+            @newTok = replaceText("\\s+", "", "{@newAsked}", true, true)
+            if !@newTok {
+                alert("未输入新的后台入库密钥，旧密钥已清除。", "已取消")
+                stop()
+            }
+            @retryResp = jsonRequest("{@ingestURL}", "POST", {"url": "{@clean}"}, {"Authorization": "Bearer {@newTok}"})
+            @retryDict = getDictionary(@retryResp)
+            @retryOk = getValue(@retryDict, "ok")
+            @retryErrVal = getValue(@retryDict, "error")
+            @retryErr = "{@retryErrVal}"
+            if @retryOk.bool == true {
+                saveFile("fxt2tg_token.txt", @newTok, true)
+                stop()
+            }
+            if @retryErr == "unauthorized" {
+                alert("新输入的后台密钥仍未通过验证（unauthorized），未保存到本地。请核对服务端 INGEST_TOKEN 后重试。", "密钥验证失败")
+                stop()
+            }
+            if @retryErr == "invalid_link" {
+                alert("服务端无法识别该链接（invalid_link），请确认分享的是受支持的 X 或 Pixiv 帖子链接。", "不支持的链接")
+                stop()
+            }
+            if @retryErr == "not_found" {
+                alert("入库接口路径不存在（404 not_found）。请确认入库地址以 /ingest 或 /fxt2tg/ingest 结尾。", "入库路径错误")
+                stop()
+            }
+            if @retryErr == "payload_too_large" {
+                alert("请求内容过大（413 payload_too_large），请仅分享单条帖子链接后重试。", "请求内容过大")
+                stop()
+            }
+            if @retryErr == "bad_request" {
+                alert("入库请求格式无效（400 bad_request），请稍后重试或检查反向代理配置。", "请求格式错误")
+                stop()
+            }
+            alert("无法连接入库接口或服务端返回异常。请检查网络、HTTPS 反向代理状态与入库地址。", "入库请求失败")
+            stop()
+        item "取消":
+            stop()
+    }
+    stop()
+}
+
+if @respErr == "invalid_link" {
+    alert("服务端无法识别该链接（invalid_link），请确认分享的是受支持的 X 或 Pixiv 帖子链接。", "不支持的链接")
+    stop()
+}
+if @respErr == "not_found" {
+    alert("入库接口路径不存在（404 not_found）。请确认入库地址以 /ingest 或 /fxt2tg/ingest 结尾。", "入库路径错误")
+    stop()
+}
+if @respErr == "payload_too_large" {
+    alert("请求内容过大（413 payload_too_large），请仅分享单条帖子链接后重试。", "请求内容过大")
+    stop()
+}
+if @respErr == "bad_request" {
+    alert("入库请求格式无效（400 bad_request），请稍后重试或检查反向代理配置。", "请求格式错误")
+    stop()
+}
+
+alert("无法连接入库接口或服务端返回异常。请检查网络、HTTPS 反向代理状态与入库地址。", "入库请求失败")

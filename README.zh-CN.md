@@ -127,12 +127,12 @@ sudo systemctl status fxt2tg.service
 
 | 快捷指令 | 用途 | 直接下载 |
 | --- | --- | --- |
-| `静默存到Bot` | 将分享链接后台提交给自建 HTTP 接口（`202 Accepted`），全程无需离开 X | [x-silent-ingest.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-silent-ingest.shortcut) |
-| `跳Bot私聊解析` | 删追踪参数并剥掉域名后，通过 `tg://resolve` 直达指定 Bot 私聊输入框 | [x-bot-dm.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-bot-dm.shortcut) |
-| `选群@Bot无预览` | 删追踪参数并转为无域名短串，拼上 `@YourBot` 后通过 `tg://msg` 拉起选群列表 | [x-group-bot.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-group-bot.shortcut) |
-| `复制纯干净链接` | 清理 `?a=...&s=12` 等追踪参数并将 `twitter.com` 统一为 `x.com` 后写入剪贴板 | [x-clean-copy.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-clean-copy.shortcut) |
+| `静默存到Bot` | 导入时配置自建 HTTPS 入库地址；运行前拦截空地址、非 HTTPS 或 `example.com` 以防泄露 `INGEST_TOKEN`；成功时后台静默入库（`202 Accepted`），失败时弹窗提示并支持密钥一键重置 | [x-silent-ingest.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-silent-ingest.shortcut) |
+| `跳Bot私聊解析` | 导入时填写 Bot 用户名并校验占位符与有效链接；删追踪参数并剥掉域名后，通过 `tg://resolve` 直达指定 Bot 私聊输入框 | [x-bot-dm.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-bot-dm.shortcut) |
+| `选群@Bot无预览` | 导入时填写 `@Bot用户名` 并校验占位符与有效链接；删追踪参数并转为无域名短串后，通过 `tg://msg` 拉起选群列表 | [x-group-bot.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-group-bot.shortcut) |
+| `复制纯干净链接` | 清理 `?a=...&s=12` 等追踪参数并将 `twitter.com` 统一为 `x.com` 后写入剪贴板（无有效链接时不覆盖原剪贴板） | [x-clean-copy.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-clean-copy.shortcut) |
 
-导入配置与重编译方式见 [shortcuts/README.zh-CN.md](shortcuts/README.zh-CN.md)。
+切勿向 `example.com`、未配置或明文 HTTP 地址发送 `INGEST_TOKEN`：`x-silent-ingest.shortcut` 会在读取或询问 `Shortcuts/fxt2tg_token.txt` 前先校验 HTTPS 入库地址，仅在服务端返回 `202 Accepted`（`{"ok": true}`）后保存密钥，并在收到 `unauthorized` 时提供弹窗一键清除并重填密钥。完整导入说明、密钥重置步骤与重编译方式见 [shortcuts/README.zh-CN.md](shortcuts/README.zh-CN.md)。
 
 ### 后台 HTTP 静默入库
 
