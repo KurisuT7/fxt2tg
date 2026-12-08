@@ -1009,6 +1009,141 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         get_post.assert_not_awaited()
         inline_query.answer.assert_awaited_once_with([], cache_time=0, is_personal=True)
 
+    async def test_inline_query_send_error_falls_back_to_clean_link_and_cleans_up_staged_media(
+        self,
+    ) -> None:
+        inline_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query=self.post.source_url,
+            answer=AsyncMock(),
+        )
+        bot = AsyncMock()
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch("fxt2tg.app.send_draft", AsyncMock(side_effect=SendError("upload failed"))),
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=bot)
+            )
+        results = inline_query.answer.await_args.args[0]
+        self.assertEqual([item.id for item in results], [f"link:{self.post.status_id}"])
+        bot.delete_message.assert_not_awaited()
+
+        inline_query.answer.reset_mock()
+        bot.delete_message.reset_mock()
+        uncached_media = (replace(self.post.media[0], file_id=None),)
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(
+                    return_value=(
+                        [SimpleNamespace(message_id=301), SimpleNamespace(message_id=302)],
+                        uncached_media,
+                    )
+                ),
+            ),
+            self.assertLogs("fxt2tg", level="WARNING") as logs,
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=bot)
+            )
+        fallback_results = inline_query.answer.await_args.args[0]
+        self.assertEqual([item.id for item in fallback_results], [f"link:{self.post.status_id}"])
+        self.assertEqual(
+            [call.args for call in bot.delete_message.await_args_list],
+            [(42, 302), (42, 301)],
+        )
+        self.assertTrue(
+            any("Inline media reply failed after" in line and "SendError" in line for line in logs.output)
+        )
+
+    async def test_inline_query_parses_standalone_spoiler_and_text_flags(self) -> None:
+        inline_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query=f"S T {self.post.source_url}",
+            answer=AsyncMock(),
+        )
+        bot = AsyncMock()
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=311)], self.post.media)),
+            ) as send_mock,
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=bot)
+            )
+        self.assertTrue(send_mock.await_args.kwargs["spoiler"])
+        results = inline_query.answer.await_args.args[0]
+        self.assertEqual(len(results), 2)
+        blocks = results[0].input_message_content["rich_message"]["blocks"]
+        self.assertTrue(blocks[0]["photo"]["has_spoiler"])
+        self.assertTrue(
+            any(self.post.text in str(block) for block in blocks)
+        )
+        self.assertEqual(results[1].id, f"link:{self.post.status_id}")
+        bot.delete_message.assert_awaited_once_with(42, 311)
+
+        inline_query_no_flags = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query=f"{self.post.source_url}?s=12&t=34",
+            answer=AsyncMock(),
+        )
+        bot.delete_message.reset_mock()
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=312)], self.post.media)),
+            ) as send_mock,
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=inline_query_no_flags), SimpleNamespace(bot=bot)
+            )
+        self.assertFalse(send_mock.await_args.kwargs["spoiler"])
+        plain_results = inline_query_no_flags.answer.await_args.args[0]
+        self.assertEqual(plain_results[0].type, "photo")
+        self.assertNotIn(self.post.text, plain_results[0].caption)
+        bot.delete_message.assert_awaited_once_with(42, 312)
+
+    def test_parse_ingest_request_text_token_overrides(self) -> None:
+        url = self.post.source_url
+        text, mode, spoiler = FxT2TGBot._parse_ingest_request(
+            f"{url}?s=12&t=34", "text/plain", ""
+        )
+        self.assertEqual((text, mode, spoiler), (f"{url}?s=12&t=34", "clean", False))
+
+        _, mode, spoiler = FxT2TGBot._parse_ingest_request(
+            f"S {url} T", "text/plain", ""
+        )
+        self.assertEqual((mode, spoiler), ("text", True))
+
+        _, mode, spoiler = FxT2TGBot._parse_ingest_request(
+            url, "text/plain", "mode=text&spoiler=1"
+        )
+        self.assertEqual((mode, spoiler), ("text", True))
+
+        _, mode, spoiler = FxT2TGBot._parse_ingest_request(
+            f"{url} s", "text/plain", "mode=text"
+        )
+        self.assertEqual((mode, spoiler), ("text", True))
+
+        _, mode, spoiler = FxT2TGBot._parse_ingest_request(
+            f'{{"url": "{url} t", "spoiler": true}}',
+            "application/json",
+            "",
+        )
+        self.assertEqual((mode, spoiler), ("text", True))
+
+        _, mode, spoiler = FxT2TGBot._parse_ingest_request(
+            f'{{"url": "{url}", "mode": "text", "spoiler": true}}',
+            "application/json",
+            "",
+        )
+        self.assertEqual((mode, spoiler), ("text", True))
+
     async def test_http_ingest_authenticates_and_creates_silent_owner_draft(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             service = FxT2TGBot(

@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from urllib.parse import parse_qs, urlsplit
 
@@ -64,6 +64,8 @@ from .storage import Storage
 from .telegraph import TelegraphClient
 
 LOGGER = logging.getLogger("fxt2tg")
+_SPOILER_FLAG_RE = re.compile(r"(?<!\S)s(?!\S)", re.IGNORECASE)
+_TEXT_FLAG_RE = re.compile(r"(?<!\S)t(?!\S)", re.IGNORECASE)
 
 
 class RedactingFormatter(logging.Formatter):
@@ -190,8 +192,7 @@ class FxT2TGBot:
         if f"@{context.bot.username}".lower() not in query.lower():
             return
         started = time.monotonic()
-        spoiler = bool(re.search(r"(?<!\S)s(?!\S)", query, re.I))
-        mode: DraftMode = "text" if re.search(r"(?<!\S)t(?!\S)", query, re.I) else "clean"
+        mode, spoiler = self._parse_option_flags(query)
 
         user = message.from_user
         if (
@@ -199,68 +200,55 @@ class FxT2TGBot:
             or message.sender_chat is not None
             or (user.id != self.config.owner_id and not self.storage.is_allowed(user.id))
         ):
-            result = self._guest_notice("无权限。")
-        else:
-            reference = extract_post_reference(query)
-            if reference is None and message.reply_to_message:
-                reply = message.reply_to_message
-                reference = extract_post_reference(reply.text or reply.caption or "")
+            await self._answer_guest(
+                context.bot, message.guest_query_id, self._guest_notice("无权限。")
+            )
+            return
 
-            if reference is None:
-                result = self._guest_notice("请提及本 bot 并附上 X 或 Pixiv 作品链接，或回复含链接的消息。")
-            else:
-                try:
-                    client = self.fx if reference.provider == "x" else self.pixiv
-                    post = await client.get_post(reference.post_id)
-                except UnsupportedContentError:
-                    result = self._guest_notice("暂不支持 Pixiv 动图（ugoira）。")
-                except ExtractError as exc:
-                    LOGGER.info("Guest extraction failed for %s:%s: %s", reference.provider, reference.post_id, exc)
-                    result = self._guest_notice("无法读取这条内容。")
-                else:
-                    if post.media:
-                        staged: list[Message] = []
-                        try:
-                            staged, media = await send_draft(
-                                context.bot,
-                                user.id,
-                                Draft(0, user.id, post, "clean", "pending"),
-                                silent=True,
-                                spoiler=spoiler,
-                                local_bot_api=bool(self.config.bot_api_base),
-                            )
-                            result = self._guest_media_result(
-                                post, media, mode=mode, spoiler=spoiler
-                            )
-                            await context.bot.answer_guest_query(message.guest_query_id, result)
-                        except (TelegramError, SendError, httpx.HTTPError) as exc:
-                            detail = str(exc) if isinstance(exc, TelegramError) else type(exc).__name__
-                            LOGGER.warning(
-                                "Guest media reply failed after %.1fs: %s",
-                                time.monotonic() - started,
-                                detail,
-                            )
-                            await self._answer_guest_notice(
-                                context, message.guest_query_id, "媒体处理失败，请在 bot 私聊中重试。"
-                            )
-                        finally:
-                            for staged_message in reversed(staged):
-                                try:
-                                    await context.bot.delete_message(user.id, staged_message.message_id)
-                                except TelegramError as exc:
-                                    LOGGER.warning(
-                                        "Guest media cleanup failed for chat %s message %s: %s",
-                                        user.id,
-                                        staged_message.message_id,
-                                        type(exc).__name__,
-                                    )
-                        return
-                    result = self._guest_result(post, mode=mode)
+        reference = extract_post_reference(query)
+        if reference is None and message.reply_to_message:
+            reply = message.reply_to_message
+            reference = extract_post_reference(reply.text or reply.caption or "")
+        if reference is None:
+            await self._answer_guest(
+                context.bot,
+                message.guest_query_id,
+                self._guest_notice("请提及本 bot 并附上 X 或 Pixiv 作品链接，或回复含链接的消息。"),
+            )
+            return
 
         try:
-            await context.bot.answer_guest_query(message.guest_query_id, result)
-        except TelegramError as exc:
-            LOGGER.warning("Guest reply failed: %s", type(exc).__name__)
+            post = await self._get_post(reference)
+        except UnsupportedContentError:
+            await self._answer_guest(
+                context.bot,
+                message.guest_query_id,
+                self._guest_notice("暂不支持 Pixiv 动图（ugoira）。"),
+            )
+            return
+        except ExtractError as exc:
+            LOGGER.info("Guest extraction failed for %s:%s: %s", reference.provider, reference.post_id, exc)
+            await self._answer_guest(
+                context.bot, message.guest_query_id, self._guest_notice("无法读取这条内容。")
+            )
+            return
+
+        if post.media:
+            await self._reply_staged_media(
+                context.bot, user.id, post,
+                mode=mode, spoiler=spoiler, started=started, log_prefix="Guest",
+                reply=lambda media_result: context.bot.answer_guest_query(
+                    message.guest_query_id, media_result
+                ),
+                fallback=lambda: self._answer_guest_notice(
+                    context, message.guest_query_id, "媒体处理失败，请在 bot 私聊中重试。"
+                ),
+            )
+            return
+
+        await self._answer_guest(
+            context.bot, message.guest_query_id, self._guest_result(post, mode=mode)
+        )
 
     async def inline_preview(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         inline_query = update.inline_query
@@ -274,8 +262,7 @@ class FxT2TGBot:
             return
 
         query = inline_query.query or ""
-        spoiler = bool(re.search(r"(?<!\S)s(?!\S)", query, re.I))
-        mode: DraftMode = "text" if re.search(r"(?<!\S)t(?!\S)", query, re.I) else "clean"
+        mode, spoiler = self._parse_option_flags(query)
         reference = extract_post_reference(query)
         if reference is None:
             await self._answer_inline(inline_query, [])
@@ -283,56 +270,73 @@ class FxT2TGBot:
 
         started = time.monotonic()
         try:
-            client = self.fx if reference.provider == "x" else self.pixiv
-            post = await client.get_post(reference.post_id)
+            post = await self._get_post(reference)
         except (UnsupportedContentError, ExtractError) as exc:
-            LOGGER.info(
-                "Inline extraction failed for %s:%s: %s",
-                reference.provider,
-                reference.post_id,
-                exc,
-            )
+            LOGGER.info("Inline extraction failed for %s:%s: %s", reference.provider, reference.post_id, exc)
             await self._answer_inline(inline_query, [])
             return
 
         clean_link = self._clean_link_result(post)
         if post.media:
-            staged: list[Message] = []
-            try:
-                staged, media = await send_draft(
-                    context.bot,
-                    user.id,
-                    Draft(0, user.id, post, "clean", "pending"),
-                    silent=True,
-                    spoiler=spoiler,
-                    local_bot_api=bool(self.config.bot_api_base),
-                )
-                media_result = self._guest_media_result(
-                    post, media, mode=mode, spoiler=spoiler
-                )
-                await self._answer_inline(inline_query, [media_result, clean_link])
-            except (TelegramError, SendError, httpx.HTTPError) as exc:
-                detail = str(exc) if isinstance(exc, TelegramError) else type(exc).__name__
-                LOGGER.warning(
-                    "Inline media reply failed after %.1fs: %s",
-                    time.monotonic() - started,
-                    detail,
-                )
-                await self._answer_inline(inline_query, [clean_link])
-            finally:
-                for staged_message in reversed(staged):
-                    try:
-                        await context.bot.delete_message(user.id, staged_message.message_id)
-                    except TelegramError as exc:
-                        LOGGER.warning(
-                            "Inline media cleanup failed for chat %s message %s: %s",
-                            user.id,
-                            staged_message.message_id,
-                            type(exc).__name__,
-                        )
+            await self._reply_staged_media(
+                context.bot, user.id, post,
+                mode=mode, spoiler=spoiler, started=started, log_prefix="Inline",
+                reply=lambda media_result: self._answer_inline(inline_query, [media_result, clean_link]),
+                fallback=lambda: self._answer_inline(inline_query, [clean_link]),
+            )
             return
 
         await self._answer_inline(inline_query, [self._guest_result(post, mode=mode), clean_link])
+
+    async def _get_post(self, reference: PostReference) -> Post:
+        client = self.fx if reference.provider == "x" else self.pixiv
+        return await client.get_post(reference.post_id)
+
+    @staticmethod
+    def _parse_option_flags(text: str) -> tuple[DraftMode, bool]:
+        mode: DraftMode = "text" if _TEXT_FLAG_RE.search(text) else "clean"
+        return mode, bool(_SPOILER_FLAG_RE.search(text))
+
+    async def _reply_staged_media(
+        self,
+        bot: Bot,
+        user_id: int,
+        post: Post,
+        *,
+        mode: DraftMode,
+        spoiler: bool,
+        started: float,
+        log_prefix: str,
+        reply: Callable[[InlineQueryResult], Awaitable[object]],
+        fallback: Callable[[], Awaitable[object]],
+    ) -> None:
+        staged: list[Message] = []
+        try:
+            staged, media = await send_draft(
+                bot, user_id, Draft(0, user_id, post, "clean", "pending"),
+                silent=True, spoiler=spoiler, local_bot_api=bool(self.config.bot_api_base),
+            )
+            await reply(self._guest_media_result(post, media, mode=mode, spoiler=spoiler))
+        except (TelegramError, SendError, httpx.HTTPError) as exc:
+            detail = str(exc) if isinstance(exc, TelegramError) else type(exc).__name__
+            LOGGER.warning("%s media reply failed after %.1fs: %s", log_prefix, time.monotonic() - started, detail)
+            await fallback()
+        finally:
+            for staged_message in reversed(staged):
+                try:
+                    await bot.delete_message(user_id, staged_message.message_id)
+                except TelegramError as exc:
+                    LOGGER.warning(
+                        "%s media cleanup failed for chat %s message %s: %s",
+                        log_prefix, user_id, staged_message.message_id, type(exc).__name__,
+                    )
+
+    @staticmethod
+    async def _answer_guest(bot: Bot, query_id: str, result: InlineQueryResult) -> None:
+        try:
+            await bot.answer_guest_query(query_id, result)
+        except TelegramError as exc:
+            LOGGER.warning("Guest reply failed: %s", type(exc).__name__)
 
     @staticmethod
     async def _answer_inline(inline_query, results: list[InlineQueryResult]) -> None:
@@ -931,9 +935,10 @@ class FxT2TGBot:
                 mode = "text"
             if payload.get("spoiler") is True:
                 spoiler = True
-        if re.search(r"(?<!\S)t(?!\S)", text, re.I):
+        text_mode, text_spoiler = FxT2TGBot._parse_option_flags(text)
+        if text_mode == "text":
             mode = "text"
-        if re.search(r"(?<!\S)s(?!\S)", text, re.I):
+        if text_spoiler:
             spoiler = True
         return text, mode, spoiler
 
