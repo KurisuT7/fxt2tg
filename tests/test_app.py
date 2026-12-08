@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from dataclasses import replace
@@ -10,7 +11,7 @@ from telegram import Update
 from telegram.error import BadRequest
 
 from fxt2tg import __version__
-from fxt2tg.app import FxT2TGBot, build_application, main
+from fxt2tg.app import MAX_CONCURRENT_UPDATES, FxT2TGBot, build_application, main
 from fxt2tg.config import Config
 from fxt2tg.extractor import UnsupportedContentError
 from fxt2tg.models import MediaAsset, Post
@@ -1084,6 +1085,366 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(buf.getvalue().strip(), __version__)
+
+    async def test_application_enables_bounded_concurrent_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            application = build_application(
+                Config(
+                    "123:token",
+                    42,
+                    "@channel",
+                    Path(temp_dir),
+                    "https://api.fxtwitter.com",
+                )
+            )
+            try:
+                self.assertIsInstance(application.concurrent_updates, int)
+                self.assertGreater(application.concurrent_updates, 1)
+                self.assertEqual(application.concurrent_updates, MAX_CONCURRENT_UPDATES)
+                self.assertEqual(
+                    application.update_processor.max_concurrent_updates, MAX_CONCURRENT_UPDATES
+                )
+            finally:
+                await application.post_shutdown(application)
+
+    async def test_concurrent_updates_do_not_block_other_users(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            application = build_application(
+                Config(
+                    "123:token",
+                    42,
+                    "@channel",
+                    Path(temp_dir),
+                    "https://api.fxtwitter.com",
+                )
+            )
+            service: FxT2TGBot = application.handlers[0][0].callback.__self__
+            service.storage.allow_user(99)
+
+            preview_started = asyncio.Event()
+            release_preview = asyncio.Event()
+            id_replied = asyncio.Event()
+            inline_answered = asyncio.Event()
+            preview_finished = asyncio.Event()
+
+            async def slow_send_draft(*args, **kwargs):
+                preview_started.set()
+                await release_preview.wait()
+                preview_finished.set()
+                return [SimpleNamespace(message_id=501)], self.post.media
+
+            async def fake_do_post(endpoint, data=None, **kwargs):
+                if endpoint == "getMe":
+                    return {"id": 123, "is_bot": True, "first_name": "TestBot", "username": "testbot"}
+                if endpoint == "setMyCommands":
+                    return True
+                if endpoint == "sendMessage":
+                    if data and data.get("chat_id") == 99 and "99" in str(data.get("text", "")):
+                        id_replied.set()
+                    return {
+                        "message_id": 600,
+                        "date": 2,
+                        "chat": {"id": data["chat_id"], "type": "private"},
+                        "text": data.get("text", ""),
+                    }
+                if endpoint == "answerInlineQuery":
+                    if data and data.get("inline_query_id") == "inline-b":
+                        inline_answered.set()
+                    return True
+                return True
+
+            with (
+                patch.object(type(application.bot), "_do_post", AsyncMock(side_effect=fake_do_post)),
+                patch.object(service.fx, "get_post", AsyncMock(return_value=self.post)),
+                patch("fxt2tg.app.send_draft", AsyncMock(side_effect=slow_send_draft)),
+            ):
+                await application.initialize()
+                await application.start()
+                try:
+                    slow_update = Update.de_json(
+                        {
+                            "update_id": 1,
+                            "message": {
+                                "message_id": 10,
+                                "date": 1,
+                                "chat": {"id": 42, "type": "private"},
+                                "from": {"id": 42, "is_bot": False, "first_name": "Owner"},
+                                "text": self.post.source_url,
+                            },
+                        },
+                        application.bot,
+                    )
+                    id_update = Update.de_json(
+                        {
+                            "update_id": 2,
+                            "message": {
+                                "message_id": 11,
+                                "date": 2,
+                                "chat": {"id": 99, "type": "private"},
+                                "from": {"id": 99, "is_bot": False, "first_name": "Guest"},
+                                "text": "/id",
+                                "entities": [{"offset": 0, "length": 3, "type": "bot_command"}],
+                            },
+                        },
+                        application.bot,
+                    )
+                    inline_update = Update.de_json(
+                        {
+                            "update_id": 3,
+                            "inline_query": {
+                                "id": "inline-b",
+                                "from": {"id": 99, "is_bot": False, "first_name": "Guest"},
+                                "query": "not-a-link",
+                                "offset": "",
+                            },
+                        },
+                        application.bot,
+                    )
+
+                    await application.update_queue.put(slow_update)
+                    await asyncio.wait_for(preview_started.wait(), timeout=2.0)
+
+                    await application.update_queue.put(id_update)
+                    await application.update_queue.put(inline_update)
+                    await asyncio.wait_for(id_replied.wait(), timeout=2.0)
+                    await asyncio.wait_for(inline_answered.wait(), timeout=2.0)
+
+                    self.assertFalse(preview_finished.is_set())
+                    release_preview.set()
+                    await asyncio.wait_for(preview_finished.wait(), timeout=2.0)
+                finally:
+                    release_preview.set()
+                    await application.stop()
+                    await application.shutdown()
+
+    async def test_concurrent_combine_serializes_same_user_without_duplicates_or_lost_selection(
+        self,
+    ) -> None:
+        second_post = Post(
+            "2222222222222222222",
+            "https://x.com/b/status/2222222222222222222",
+            "第二条",
+            "B",
+            "b",
+            (MediaAsset("photo", "https://pbs.twimg.com/b.jpg", file_id="photo-b"),),
+        )
+        third_post = Post(
+            "3333333333333333333",
+            "https://x.com/c/status/3333333333333333333",
+            "第三条",
+            "C",
+            "c",
+            (MediaAsset("photo", "https://pbs.twimg.com/c.jpg", file_id="photo-c"),),
+        )
+        second_draft = self.service.storage.create_draft(42, second_post, "clean")
+        third_draft = self.service.storage.create_draft(42, third_post, "clean")
+        self.service.storage.map_messages(second_draft.id, 42, [200])
+        self.service.storage.map_messages(third_draft.id, 42, [300])
+        context = SimpleNamespace(bot=object())
+
+        for msg_id in (100, 200):
+            sel_update, _ = self.update_for(42, "/combine", SimpleNamespace(message_id=msg_id))
+            await self.service.combine(sel_update, context)
+
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        send_calls = 0
+
+        async def slow_send_draft(*args, **kwargs):
+            nonlocal send_calls
+            send_calls += 1
+            first_started.set()
+            await release_first.wait()
+            return (
+                [SimpleNamespace(message_id=400), SimpleNamespace(message_id=401)],
+                (*self.post.media, *second_post.media),
+            )
+
+        finish_1, finish_1_msg = self.update_for(42, "/combine")
+        finish_2, finish_2_msg = self.update_for(42, "/combine")
+        select_3, select_3_msg = self.update_for(42, "/combine", SimpleNamespace(message_id=300))
+
+        with patch("fxt2tg.app.send_draft", AsyncMock(side_effect=slow_send_draft)):
+            task_1 = asyncio.create_task(self.service.combine(finish_1, context))
+            await asyncio.wait_for(first_started.wait(), timeout=2.0)
+
+            task_2 = asyncio.create_task(self.service.combine(finish_2, context))
+            task_3 = asyncio.create_task(self.service.combine(select_3, context))
+            await asyncio.sleep(0)
+
+            self.assertEqual(send_calls, 1)
+            release_first.set()
+            await asyncio.gather(task_1, task_2, task_3)
+
+        self.assertEqual(send_calls, 1)
+        finish_1_msg.reply_text.assert_not_awaited()
+        finish_2_msg.reply_text.assert_awaited_once_with(
+            "请依次回复至少两个预览发送 /combine，选完后直接发送 /combine 生成预览。"
+        )
+        select_3_msg.reply_text.assert_awaited_once()
+        self.assertEqual(
+            [draft.id for draft, _ in self.service.storage.get_combine_selection(42)],
+            [third_draft.id],
+        )
+        self.assertEqual(self.service._user_locks, {})
+
+    async def test_concurrent_combine_allows_different_users_in_parallel(self) -> None:
+        self.service.storage.allow_user(99)
+        post_b = Post(
+            "2222222222222222222",
+            "https://x.com/b/status/2222222222222222222",
+            "第二条",
+            "B",
+            "b",
+            (MediaAsset("photo", "https://pbs.twimg.com/b.jpg", file_id="photo-b"),),
+        )
+        draft_42_b = self.service.storage.create_draft(42, post_b, "clean")
+        draft_99_a = self.service.storage.create_draft(99, self.post, "clean")
+        draft_99_b = self.service.storage.create_draft(99, post_b, "clean")
+        self.service.storage.map_messages(draft_42_b.id, 42, [200])
+        self.service.storage.map_messages(draft_99_a.id, 99, [500])
+        self.service.storage.map_messages(draft_99_b.id, 99, [501])
+        context = SimpleNamespace(bot=object())
+
+        for user_id, msg_ids in ((42, (100, 200)), (99, (500, 501))):
+            for msg_id in msg_ids:
+                u, _ = self.update_for(user_id, "/combine", SimpleNamespace(message_id=msg_id))
+                await self.service.combine(u, context)
+
+        entered: set[int] = set()
+        both_entered = asyncio.Event()
+
+        async def parallel_send_draft(_bot, chat_id, draft, **kwargs):
+            entered.add(chat_id)
+            if entered == {42, 99}:
+                both_entered.set()
+            await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+            return (
+                [SimpleNamespace(message_id=chat_id * 10), SimpleNamespace(message_id=chat_id * 10 + 1)],
+                (*self.post.media, *post_b.media),
+            )
+
+        finish_42, _ = self.update_for(42, "/combine")
+        finish_99, _ = self.update_for(99, "/combine")
+        with patch("fxt2tg.app.send_draft", AsyncMock(side_effect=parallel_send_draft)):
+            await asyncio.gather(
+                self.service.combine(finish_42, context),
+                self.service.combine(finish_99, context),
+            )
+
+        self.assertTrue(both_entered.is_set())
+        self.assertEqual(self.service._user_locks, {})
+
+    async def test_concurrent_publish_deduplicates_and_republish_serializes(self) -> None:
+        duplicate_draft = self.service.storage.create_draft(42, self.post, "text")
+        self.service.storage.map_messages(duplicate_draft.id, 42, [101])
+        context = SimpleNamespace(bot=object())
+
+        publish_started = asyncio.Event()
+        release_publish = asyncio.Event()
+        publish_calls = 0
+
+        async def slow_publish(*args, **kwargs):
+            nonlocal publish_calls
+            publish_calls += 1
+            publish_started.set()
+            await release_publish.wait()
+            return [SimpleNamespace(message_id=900 + publish_calls)], self.post.media
+
+        pub_1, pub_1_msg = self.update_for(42, "/publish", SimpleNamespace(message_id=100))
+        pub_2, pub_2_msg = self.update_for(42, "/publish", SimpleNamespace(message_id=100))
+        pub_3, pub_3_msg = self.update_for(42, "/publish", SimpleNamespace(message_id=101))
+
+        with patch("fxt2tg.app.send_draft", AsyncMock(side_effect=slow_publish)):
+            t1 = asyncio.create_task(self.service.publish(pub_1, context))
+            await asyncio.wait_for(publish_started.wait(), timeout=2.0)
+            t2 = asyncio.create_task(self.service.publish(pub_2, context))
+            t3 = asyncio.create_task(self.service.publish(pub_3, context))
+            await asyncio.sleep(0)
+            release_publish.set()
+            await asyncio.gather(t1, t2, t3)
+
+        self.assertEqual(publish_calls, 1)
+        pub_1_msg.reply_text.assert_not_awaited()
+        pub_2_msg.reply_text.assert_awaited_once_with(
+            "这条内容已经发布过；如需重发，请回复预览发送 /republish。"
+        )
+        pub_3_msg.reply_text.assert_awaited_once_with(
+            "这条内容已经发布过；如需重发，请回复预览发送 /republish。"
+        )
+        self.assertEqual(self.service._user_locks, {})
+
+        active = 0
+        max_active = 0
+        repub_1_started = asyncio.Event()
+        release_repub_1 = asyncio.Event()
+        repub_calls = 0
+
+        async def serialized_republish(*args, **kwargs):
+            nonlocal active, max_active, repub_calls
+            active += 1
+            max_active = max(max_active, active)
+            repub_calls += 1
+            call_num = repub_calls
+            try:
+                if call_num == 1:
+                    repub_1_started.set()
+                    await release_repub_1.wait()
+                return [SimpleNamespace(message_id=910 + call_num)], self.post.media
+            finally:
+                active -= 1
+
+        repub_1, repub_1_msg = self.update_for(42, "/republish", SimpleNamespace(message_id=100))
+        repub_2, repub_2_msg = self.update_for(42, "/republish", SimpleNamespace(message_id=100))
+
+        with patch("fxt2tg.app.send_draft", AsyncMock(side_effect=serialized_republish)):
+            r1 = asyncio.create_task(self.service.republish(repub_1, context))
+            await asyncio.wait_for(repub_1_started.wait(), timeout=2.0)
+            r2 = asyncio.create_task(self.service.republish(repub_2, context))
+            await asyncio.sleep(0)
+            self.assertEqual(repub_calls, 1)
+            release_repub_1.set()
+            await asyncio.gather(r1, r2)
+
+        self.assertEqual(repub_calls, 2)
+        self.assertEqual(max_active, 1)
+        repub_1_msg.reply_text.assert_not_awaited()
+        repub_2_msg.reply_text.assert_not_awaited()
+        rows = self.service.storage._connection.execute(
+            "SELECT channel_message_ids FROM republications ORDER BY id"
+        ).fetchall()
+        self.assertEqual([row["channel_message_ids"] for row in rows], ["[911]", "[912]"])
+        self.assertEqual(self.service._user_locks, {})
+
+    async def test_user_lock_cleans_up_after_cancellation_and_errors(self) -> None:
+        held = asyncio.Event()
+        release = asyncio.Event()
+
+        async def holder() -> None:
+            async with self.service._user_lock(42):
+                held.set()
+                await release.wait()
+                raise RuntimeError("boom")
+
+        async def waiter() -> None:
+            async with self.service._user_lock(42):
+                pass
+
+        holder_task = asyncio.create_task(holder())
+        await asyncio.wait_for(held.wait(), timeout=2.0)
+        waiter_task = asyncio.create_task(waiter())
+        await asyncio.sleep(0)
+        self.assertEqual(self.service._user_locks[42][1], 2)
+
+        waiter_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter_task
+        self.assertEqual(self.service._user_locks[42][1], 1)
+
+        release.set()
+        with self.assertRaises(RuntimeError):
+            await holder_task
+        self.assertEqual(self.service._user_locks, {})
 
 
 if __name__ == "__main__":
