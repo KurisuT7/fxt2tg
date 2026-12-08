@@ -7,6 +7,8 @@ from pathlib import Path
 
 from .models import Draft, DraftMode, MediaAsset, Post
 
+SCHEMA_VERSION = 1
+
 
 class Storage:
     def __init__(self, path: Path) -> None:
@@ -21,102 +23,107 @@ class Storage:
         self._connection.close()
 
     def _migrate(self) -> None:
-        self._connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS drafts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                owner_id INTEGER NOT NULL,
-                status_id TEXT NOT NULL,
-                source_url TEXT NOT NULL,
-                post_text TEXT NOT NULL,
-                author_name TEXT NOT NULL,
-                author_handle TEXT NOT NULL,
-                media_json TEXT NOT NULL,
-                article_url TEXT,
-                other_posts_json TEXT NOT NULL DEFAULT '[]',
-                media_spoilers_json TEXT NOT NULL DEFAULT '[]',
-                mode TEXT NOT NULL CHECK (mode IN ('clean', 'text')),
-                state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'publishing', 'published')),
-                published_message_ids TEXT NOT NULL DEFAULT '[]',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                published_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS telegraph_pages (
-                cache_key TEXT PRIMARY KEY,
-                url TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS draft_messages (
-                chat_id INTEGER NOT NULL,
-                message_id INTEGER NOT NULL,
-                draft_id INTEGER NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
-                has_spoiler INTEGER NOT NULL DEFAULT 0 CHECK (has_spoiler IN (0, 1)),
-                PRIMARY KEY (chat_id, message_id)
-            );
-            CREATE TABLE IF NOT EXISTS allowed_users (
-                user_id INTEGER PRIMARY KEY,
-                added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS republications (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                draft_id INTEGER NOT NULL REFERENCES drafts(id),
-                channel_message_ids TEXT NOT NULL,
-                has_spoiler INTEGER NOT NULL CHECK (has_spoiler IN (0, 1)),
-                published_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS draft_sources (
-                draft_id INTEGER NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
-                status_id TEXT NOT NULL,
-                PRIMARY KEY (draft_id, status_id)
-            );
-            CREATE INDEX IF NOT EXISTS draft_sources_status ON draft_sources(status_id);
-            CREATE TABLE IF NOT EXISTS combine_selections (
-                owner_id INTEGER PRIMARY KEY,
-                selections_json TEXT NOT NULL
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS one_published_status
-                ON drafts(status_id) WHERE state = 'published';
-            """
-        )
+        user_version = int(self._connection.execute("PRAGMA user_version").fetchone()[0])
+        if user_version < SCHEMA_VERSION:
+            self._connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS drafts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_id INTEGER NOT NULL,
+                    status_id TEXT NOT NULL,
+                    source_url TEXT NOT NULL,
+                    post_text TEXT NOT NULL,
+                    author_name TEXT NOT NULL,
+                    author_handle TEXT NOT NULL,
+                    media_json TEXT NOT NULL,
+                    article_url TEXT,
+                    other_posts_json TEXT NOT NULL DEFAULT '[]',
+                    media_spoilers_json TEXT NOT NULL DEFAULT '[]',
+                    mode TEXT NOT NULL CHECK (mode IN ('clean', 'text')),
+                    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'publishing', 'published')),
+                    published_message_ids TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    published_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS telegraph_pages (
+                    cache_key TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS draft_messages (
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    draft_id INTEGER NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+                    has_spoiler INTEGER NOT NULL DEFAULT 0 CHECK (has_spoiler IN (0, 1)),
+                    PRIMARY KEY (chat_id, message_id)
+                );
+                CREATE TABLE IF NOT EXISTS allowed_users (
+                    user_id INTEGER PRIMARY KEY,
+                    added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS republications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    draft_id INTEGER NOT NULL REFERENCES drafts(id),
+                    channel_message_ids TEXT NOT NULL,
+                    has_spoiler INTEGER NOT NULL CHECK (has_spoiler IN (0, 1)),
+                    published_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS draft_sources (
+                    draft_id INTEGER NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+                    status_id TEXT NOT NULL,
+                    PRIMARY KEY (draft_id, status_id)
+                );
+                CREATE INDEX IF NOT EXISTS draft_sources_status ON draft_sources(status_id);
+                CREATE TABLE IF NOT EXISTS combine_selections (
+                    owner_id INTEGER PRIMARY KEY,
+                    selections_json TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS one_published_status
+                    ON drafts(status_id) WHERE state = 'published';
+                CREATE INDEX IF NOT EXISTS drafts_publishing
+                    ON drafts(state) WHERE state = 'publishing';
+                """
+            )
+            draft_columns = {
+                row["name"] for row in self._connection.execute("PRAGMA table_info(drafts)")
+            }
+            if "other_posts_json" not in draft_columns:
+                self._connection.execute(
+                    "ALTER TABLE drafts ADD COLUMN other_posts_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "media_spoilers_json" not in draft_columns:
+                self._connection.execute(
+                    "ALTER TABLE drafts ADD COLUMN media_spoilers_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "article_url" not in draft_columns:
+                self._connection.execute("ALTER TABLE drafts ADD COLUMN article_url TEXT")
+            self._connection.execute(
+                "INSERT OR IGNORE INTO draft_sources (draft_id, status_id) "
+                "SELECT id, status_id FROM drafts"
+            )
+            for row in self._connection.execute(
+                "SELECT id, other_posts_json FROM drafts WHERE other_posts_json != '[]'"
+            ).fetchall():
+                self._connection.executemany(
+                    "INSERT OR IGNORE INTO draft_sources (draft_id, status_id) VALUES (?, ?)",
+                    [(row["id"], item["status_id"]) for item in json.loads(row["other_posts_json"])],
+                )
+            message_columns = {
+                row["name"] for row in self._connection.execute("PRAGMA table_info(draft_messages)")
+            }
+            if "has_spoiler" not in message_columns:
+                self._connection.execute(
+                    "ALTER TABLE draft_messages ADD COLUMN has_spoiler INTEGER NOT NULL DEFAULT 0"
+                )
+            self._migrate_legacy_gifs()
+            self._connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self._connection.execute(
             "UPDATE drafts SET state = 'pending' WHERE state = 'publishing'"
         )
-        draft_columns = {
-            row["name"] for row in self._connection.execute("PRAGMA table_info(drafts)")
-        }
-        if "other_posts_json" not in draft_columns:
-            self._connection.execute(
-                "ALTER TABLE drafts ADD COLUMN other_posts_json TEXT NOT NULL DEFAULT '[]'"
-            )
-        if "media_spoilers_json" not in draft_columns:
-            self._connection.execute(
-                "ALTER TABLE drafts ADD COLUMN media_spoilers_json TEXT NOT NULL DEFAULT '[]'"
-            )
-        if "article_url" not in draft_columns:
-            self._connection.execute("ALTER TABLE drafts ADD COLUMN article_url TEXT")
-        self._connection.execute(
-            "INSERT OR IGNORE INTO draft_sources (draft_id, status_id) "
-            "SELECT id, status_id FROM drafts"
-        )
-        for row in self._connection.execute(
-            "SELECT id, other_posts_json FROM drafts WHERE other_posts_json != '[]'"
-        ).fetchall():
-            self._connection.executemany(
-                "INSERT OR IGNORE INTO draft_sources (draft_id, status_id) VALUES (?, ?)",
-                [(row["id"], item["status_id"]) for item in json.loads(row["other_posts_json"])],
-            )
-        message_columns = {
-            row["name"] for row in self._connection.execute("PRAGMA table_info(draft_messages)")
-        }
-        if "has_spoiler" not in message_columns:
-            self._connection.execute(
-                "ALTER TABLE draft_messages ADD COLUMN has_spoiler INTEGER NOT NULL DEFAULT 0"
-            )
-        self._migrate_legacy_gifs()
         self._connection.commit()
 
     def is_allowed(self, user_id: int) -> bool:

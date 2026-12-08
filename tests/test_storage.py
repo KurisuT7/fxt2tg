@@ -2,9 +2,10 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fxt2tg.models import MediaAsset, Post
-from fxt2tg.storage import Storage
+from fxt2tg.storage import SCHEMA_VERSION, Storage
 
 
 class StorageTests(unittest.TestCase):
@@ -160,6 +161,8 @@ class StorageTests(unittest.TestCase):
             ),
         )
         draft = self.storage.create_draft(42, legacy_post, "clean")
+        self.storage._connection.execute("PRAGMA user_version = 0")
+        self.storage._connection.commit()
         self.storage.close()
         self.storage = Storage(Path(self.temp.name) / "db.sqlite3")
 
@@ -280,6 +283,63 @@ class StorageTests(unittest.TestCase):
             self.assertIsNone(legacy.get_draft(1).post.article_url)
         finally:
             legacy.close()
+
+    def test_migration_sets_user_version_and_indexes_publishing_recovery(self) -> None:
+        version = int(self.storage._connection.execute("PRAGMA user_version").fetchone()[0])
+        self.assertEqual(version, SCHEMA_VERSION)
+
+        plan_rows = self.storage._connection.execute(
+            "EXPLAIN QUERY PLAN UPDATE drafts SET state = 'pending' WHERE state = 'publishing'"
+        ).fetchall()
+        plan_details = " ".join(str(row["detail"]) for row in plan_rows)
+        self.assertIn("drafts_publishing", plan_details)
+
+    def test_versioned_reopen_skips_one_time_migrations_and_backfills(self) -> None:
+        legacy_post = Post(
+            self.post.status_id,
+            self.post.source_url,
+            self.post.text,
+            self.post.author_name,
+            self.post.author_handle,
+            (
+                MediaAsset(
+                    "video",
+                    "https://video.twimg.com/tweet_video/example.mp4",
+                    file_id="legacy-video-file-id",
+                ),
+            ),
+        )
+        draft = self.storage.create_draft(42, legacy_post, "clean")
+        self.storage._connection.execute(
+            "DELETE FROM draft_sources WHERE draft_id = ?", (draft.id,)
+        )
+        self.storage._connection.commit()
+        self.storage.close()
+
+        with mock.patch.object(Storage, "_migrate_legacy_gifs") as migrate_gifs:
+            self.storage = Storage(Path(self.temp.name) / "db.sqlite3")
+
+        migrate_gifs.assert_not_called()
+        reopened = self.storage.get_draft(draft.id)
+        self.assertEqual(reopened.post.media[0].kind, "video")
+        self.assertEqual(reopened.post.media[0].file_id, "legacy-video-file-id")
+        source_count = int(
+            self.storage._connection.execute(
+                "SELECT COUNT(*) FROM draft_sources WHERE draft_id = ?", (draft.id,)
+            ).fetchone()[0]
+        )
+        self.assertEqual(source_count, 0)
+
+    def test_crash_recovery_resets_publishing_drafts_on_versioned_reopen(self) -> None:
+        draft = self.storage.create_draft(42, self.post, "clean")
+        self.assertTrue(self.storage.claim_publish(draft.id))
+        self.assertEqual(self.storage.get_draft(draft.id).state, "publishing")
+        self.storage.close()
+
+        self.storage = Storage(Path(self.temp.name) / "db.sqlite3")
+        version = int(self.storage._connection.execute("PRAGMA user_version").fetchone()[0])
+        self.assertEqual(version, SCHEMA_VERSION)
+        self.assertEqual(self.storage.get_draft(draft.id).state, "pending")
 
 
 if __name__ == "__main__":
