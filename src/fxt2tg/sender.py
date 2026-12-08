@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import tempfile
 from contextlib import AsyncExitStack, ExitStack, suppress
 from html import escape
@@ -31,6 +32,7 @@ from .render import (
 
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 LOCAL_MAX_VIDEO_BYTES = 2_000_000_000
+DOWNLOAD_WRITE_BUFFER_BYTES = 1024 * 1024
 ALBUM_LIMIT = 10
 RICH_MEDIA_LIMIT = 50
 
@@ -77,12 +79,43 @@ async def _download(
         declared = response.headers.get("content-length")
         if declared and int(declared) > limit:
             raise SendError(f"Media is larger than the {limit_label} limit")
-        with destination.open("wb") as output:
+        output = await asyncio.to_thread(destination.open, "wb")
+        buffer = bytearray()
+        pending_write: asyncio.Task[int] | None = None
+
+        async def flush(data: bytes) -> None:
+            nonlocal pending_write
+            pending_write = asyncio.create_task(asyncio.to_thread(output.write, data))
+            try:
+                await asyncio.shield(pending_write)
+            finally:
+                if pending_write.done():
+                    pending_write = None
+
+        try:
             async for chunk in response.aiter_bytes():
+                if not chunk:
+                    continue
                 total += len(chunk)
                 if total > limit:
                     raise SendError(f"Media is larger than the {limit_label} limit")
-                output.write(chunk)
+                if not buffer and len(chunk) >= DOWNLOAD_WRITE_BUFFER_BYTES:
+                    await flush(chunk)
+                else:
+                    buffer.extend(chunk)
+                    if len(buffer) >= DOWNLOAD_WRITE_BUFFER_BYTES:
+                        payload = bytes(buffer)
+                        buffer.clear()
+                        await flush(payload)
+            if buffer:
+                payload = bytes(buffer)
+                buffer.clear()
+                await flush(payload)
+        finally:
+            if pending_write is not None:
+                with suppress(Exception):
+                    await pending_write
+            await asyncio.to_thread(output.close)
 
 
 async def send_draft(
@@ -164,10 +197,11 @@ async def send_draft(
                         headers={"User-Agent": f"FxT2TG/{__version__} (+Telegram bot)"},
                     )
                 )
-                temp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="fxt2tg-"))
+                temp_dir = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="fxt2tg-")
+                stack.push_async_callback(asyncio.to_thread, temp_dir.cleanup)
                 paths = []
                 for index, asset in enumerate(media):
-                    path = Path(temp_dir) / f"media-{index}{_temporary_suffix(asset)}"
+                    path = Path(temp_dir.name) / f"media-{index}{_temporary_suffix(asset)}"
                     await _download(client, asset, path, local_bot_api=local_bot_api)
                     paths.append(path)
             if rich:
