@@ -85,8 +85,9 @@ sudo systemctl status fxt2tg.service
 
 ### 支持的输入格式
 
-- 完整链接：`https://x.com/<user>/status/<id>`、`https://twitter.com/<user>/status/<id>`、`https://x.com/i/web/status/<id>`、`https://www.pixiv.net/artworks/<id>`。链接末尾的 `?a=...&s=12` 等追踪参数会自动忽略。
+- 完整链接：`https://x.com/<user>/status/<id>`、`https://twitter.com/<user>/status/<id>`、`https://x.com/i/web/status/<id>`、`https://www.pixiv.net/artworks/<id>` 以及旧版 Pixiv 链接 `https://www.pixiv.net/member_illust.php?mode=medium&illust_id=<id>`。同时支持常见嵌入镜像域名（`fxtwitter.com`、`fixupx.com`、`vxtwitter.com`、`fixvx.com`、`phixiv.net`）。链接末尾的 `?a=...&s=12` 等追踪参数会自动忽略。
 - 无域名短标识：`<user>/status/<id>`、`i/web/status/<id>`、`x/<id>`、`pixiv/<id>`。Telegram 客户端输入框不会将这类短串识别为网址，粘贴或发送前不会弹出网页预览卡片。
+- 私聊多链接解析：在私聊中一次发送多条链接（或 `/text ...`）时，会按顺序去重解析最多 5 条不同作品，单条读取失败不会中断后续链接；访客模式、内联模式与 HTTP 静默入库仍只取首条受支持链接。
 
 ### 私聊命令
 
@@ -130,7 +131,7 @@ sudo systemctl status fxt2tg.service
 | `静默存到Bot` | 将分享链接后台提交给自建 HTTP 接口（`202 Accepted`），全程无需离开 X | [x-silent-ingest.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-silent-ingest.shortcut) |
 | `跳Bot私聊解析` | 删追踪参数并剥掉域名后，通过 `tg://resolve` 直达指定 Bot 私聊输入框 | [x-bot-dm.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-bot-dm.shortcut) |
 | `选群@Bot无预览` | 删追踪参数并转为无域名短串，拼上 `@YourBot` 后通过 `tg://msg` 拉起选群列表 | [x-group-bot.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-group-bot.shortcut) |
-| `复制纯干净链接` | 清理 `?a=...&s=12` 等追踪参数并将 `twitter.com` 统一为 `x.com` 后写入剪贴板 | [x-clean-copy.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-clean-copy.shortcut) |
+| `复制纯干净链接` | 清理 `?a=...&s=12` 等追踪参数，将 `twitter.com`、常见镜像域名及旧版 Pixiv 链接统一为 `x.com` 或 `www.pixiv.net` 后写入剪贴板 | [x-clean-copy.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-clean-copy.shortcut) |
 
 导入配置与重编译方式见 [shortcuts/README.zh-CN.md](shortcuts/README.zh-CN.md)。
 

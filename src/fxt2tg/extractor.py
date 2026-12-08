@@ -14,7 +14,7 @@ from .models import MediaAsset, Post
 from .telegraph import TelegraphClient, TelegraphError, parse_article
 
 _STATUS_RE = re.compile(
-    r"https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/(?:i/web/|[^\s/?#]+/)?status/(\d{2,20})(?:[^\s]*)?",
+    r"https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com|fxtwitter\.com|fixupx\.com|vxtwitter\.com|fixvx\.com)/(?:i/web/|[^\s/?#]+/)?status/(\d{2,20})(?:[^\s]*)?",
     re.IGNORECASE,
 )
 _SHORT_STATUS_RE = re.compile(
@@ -22,7 +22,11 @@ _SHORT_STATUS_RE = re.compile(
     re.IGNORECASE,
 )
 _PIXIV_ARTWORK_RE = re.compile(
-    r"https?://(?:www\.)?pixiv\.net/(?:[a-z]{2}/)?artworks/(\d{1,20})(?:[^\s]*)?",
+    r"https?://(?:www\.)?(?:pixiv\.net|phixiv\.net)/(?:[a-z]{2}/)?artworks/(\d{1,20})(?:[^\s]*)?",
+    re.IGNORECASE,
+)
+_PIXIV_LEGACY_RE = re.compile(
+    r"https?://(?:www\.)?(?:pixiv\.net|phixiv\.net)/(?:[a-z]{2}/)?member_illust\.php\?(?:[^\s#]*&)?illust_id=(\d{1,20})(?![\w])(?:[^\s]*)?",
     re.IGNORECASE,
 )
 _SHORT_PIXIV_RE = re.compile(
@@ -46,27 +50,37 @@ class UnsupportedContentError(ExtractError):
     pass
 
 
+def extract_post_references(text: str) -> list[PostReference]:
+    matches: list[tuple[int, PostReference]] = []
+    for provider, pattern in (
+        ("x", _STATUS_RE),
+        ("x", _SHORT_STATUS_RE),
+        ("pixiv", _PIXIV_ARTWORK_RE),
+        ("pixiv", _PIXIV_LEGACY_RE),
+        ("pixiv", _SHORT_PIXIV_RE),
+    ):
+        for match in pattern.finditer(text):
+            matches.append((match.start(), PostReference(provider, match.group(1))))
+    matches.sort(key=lambda item: item[0])
+    seen: set[PostReference] = set()
+    references: list[PostReference] = []
+    for _, reference in matches:
+        if reference not in seen:
+            seen.add(reference)
+            references.append(reference)
+    return references
+
+
 def extract_status_id(text: str) -> str | None:
-    matches = [
-        (match.start(), match.group(1))
-        for pattern in (_STATUS_RE, _SHORT_STATUS_RE)
-        if (match := pattern.search(text)) is not None
-    ]
-    return min(matches, key=lambda item: item[0])[1] if matches else None
+    for reference in extract_post_references(text):
+        if reference.provider == "x":
+            return reference.post_id
+    return None
 
 
 def extract_post_reference(text: str) -> PostReference | None:
-    matches = [
-        (match.start(), PostReference(provider, match.group(1)))
-        for provider, pattern in (
-            ("x", _STATUS_RE),
-            ("x", _SHORT_STATUS_RE),
-            ("pixiv", _PIXIV_ARTWORK_RE),
-            ("pixiv", _SHORT_PIXIV_RE),
-        )
-        if (match := pattern.search(text)) is not None
-    ]
-    return min(matches, key=lambda item: item[0])[1] if matches else None
+    references = extract_post_references(text)
+    return references[0] if references else None
 
 
 def original_photo_url(url: str) -> str:

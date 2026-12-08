@@ -12,6 +12,8 @@ if !@raw {
     @raw = getClipboard()
 }
 @urls = getURLs("{@raw}")
-@clean = replaceText("[?#].*$", "", "{@urls}", true, true)
-@norm = replaceText("^https?://(?:www\\.|mobile\\.)?twitter\\.com/", "https://x.com/", "{@clean}", false, true)
+@pixiv = replaceText("^https?://(?:www\\.)?(?:pixiv|phixiv)\\.net/(?:[a-z][a-z]/)?member_illust\\.php\\?(?:[^\\s#]*&)?illust_id=(\\d+)(?:[&#].*)?$", "https://www.pixiv.net/artworks/$1", "{@urls}", false, true)
+@clean = replaceText("[?#].*$", "", "{@pixiv}", true, true)
+@normX = replaceText("^https?://(?:www\\.|mobile\\.)?(?:twitter|fxtwitter|fixupx|vxtwitter|fixvx)\\.com/", "https://x.com/", "{@clean}", false, true)
+@norm = replaceText("^https?://(?:www\\.)?phixiv\\.net/", "https://www.pixiv.net/", "{@normX}", false, true)
 setClipboard(@norm)

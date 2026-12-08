@@ -12,7 +12,7 @@ from telegram.error import BadRequest
 from fxt2tg import __version__
 from fxt2tg.app import FxT2TGBot, build_application, main
 from fxt2tg.config import Config
-from fxt2tg.extractor import UnsupportedContentError
+from fxt2tg.extractor import ExtractError, UnsupportedContentError
 from fxt2tg.models import MediaAsset, Post
 from fxt2tg.sender import SendError
 
@@ -136,6 +136,95 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             await self.service.preview_link(update, context)
 
         message.reply_text.assert_awaited_once_with("暂不支持 Pixiv 动图（ugoira）。")
+
+    async def test_private_chat_previews_multiple_unique_links_in_order(self) -> None:
+        second_post = replace(
+            self.post,
+            status_id="pixiv:10000001",
+            source_url="https://www.pixiv.net/artworks/10000001",
+        )
+        update, message = self.update_for(
+            text=(
+                "https://fxtwitter.com/example/status/1000000000000000001 "
+                "https://x.com/example/status/1000000000000000001 "
+                "https://www.pixiv.net/member_illust.php?mode=medium&illust_id=10000001"
+            )
+        )
+        context = SimpleNamespace(bot=object())
+
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)) as fx_get,
+            patch.object(
+                self.service.pixiv, "get_post", AsyncMock(return_value=second_post)
+            ) as pixiv_get,
+            patch.object(self.service, "_create_and_send", AsyncMock()) as create_and_send,
+        ):
+            await self.service.preview_link(update, context)
+
+        fx_get.assert_awaited_once_with("1000000000000000001")
+        pixiv_get.assert_awaited_once_with("10000001")
+        self.assertEqual(create_and_send.await_count, 2)
+        self.assertEqual(
+            [call.args for call in create_and_send.await_args_list],
+            [
+                (update, context, self.post, "clean"),
+                (update, context, second_post, "clean"),
+            ],
+        )
+        message.reply_text.assert_not_awaited()
+
+    async def test_private_chat_multi_link_continues_after_partial_failures(self) -> None:
+        update, message = self.update_for(
+            text=(
+                "https://www.pixiv.net/artworks/123 "
+                "https://fixupx.com/example/status/1000000000000000001 "
+                "https://vxtwitter.com/example/status/1000000000000000002"
+            )
+        )
+        context = SimpleNamespace(bot=object())
+
+        with (
+            patch.object(
+                self.service.pixiv,
+                "get_post",
+                AsyncMock(side_effect=UnsupportedContentError("Pixiv ugoira is not supported")),
+            ),
+            patch.object(
+                self.service.fx,
+                "get_post",
+                AsyncMock(side_effect=[ExtractError("not found"), self.post]),
+            ) as fx_get,
+            patch.object(self.service, "_create_and_send", AsyncMock()) as create_and_send,
+        ):
+            await self.service.preview_link(update, context)
+
+        self.assertEqual(
+            [call.args for call in fx_get.await_args_list],
+            [("1000000000000000001",), ("1000000000000000002",)],
+        )
+        self.assertEqual(
+            [call.args for call in message.reply_text.await_args_list],
+            [("暂不支持 Pixiv 动图（ugoira）。",), ("无法读取这条内容。",)],
+        )
+        create_and_send.assert_awaited_once_with(update, context, self.post, "clean")
+
+    async def test_private_chat_multi_link_caps_at_five_posts(self) -> None:
+        urls = " ".join(f"https://x.com/example/status/100000000000000000{i}" for i in range(1, 8))
+        update, message = self.update_for(text=urls)
+        context = SimpleNamespace(bot=object())
+
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)) as fx_get,
+            patch.object(self.service, "_create_and_send", AsyncMock()) as create_and_send,
+        ):
+            await self.service.preview_link(update, context)
+
+        self.assertEqual(
+            [call.args for call in fx_get.await_args_list],
+            [(f"100000000000000000{i}",) for i in range(1, 6)],
+        )
+        self.assertEqual(create_and_send.await_count, 5)
+        message.reply_text.assert_not_awaited()
 
     async def test_spoiler_only_sends_private_masked_preview(self) -> None:
         message = SimpleNamespace(

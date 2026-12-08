@@ -105,11 +105,17 @@ sudo systemctl status fxt2tg.service
 ### Supported inputs
 
 - Full URLs: `https://x.com/<user>/status/<id>`, `https://twitter.com/<user>/status/<id>`,
-  `https://x.com/i/web/status/<id>`, and `https://www.pixiv.net/artworks/<id>`. Tracking query
-  parameters such as `?a=...&s=12` are ignored automatically.
+  `https://x.com/i/web/status/<id>`, `https://www.pixiv.net/artworks/<id>`, and legacy Pixiv links
+  such as `https://www.pixiv.net/member_illust.php?mode=medium&illust_id=<id>`. Common embed mirror
+  domains (`fxtwitter.com`, `fixupx.com`, `vxtwitter.com`, `fixvx.com`, and `phixiv.net`) are also
+  accepted. Tracking query parameters such as `?a=...&s=12` are ignored automatically.
 - Domainless shorthand: `<user>/status/<id>`, `i/web/status/<id>`, `x/<id>`, and `pixiv/<id>`.
   Because Telegram's input field does not recognize these strings as URLs, typing or pasting them
   does not trigger an automatic web-page preview box.
+- Multiple links in private chats: sending a private chat message (or `/text ...`) containing
+  multiple links previews up to 5 unique posts in order, deduplicating repeated links to the same
+  post and continuing past individual extraction errors. Guest Mode, Inline Mode, and HTTP ingest
+  always process the first supported link.
 
 ### Private chat commands
 
@@ -172,7 +178,7 @@ and their `.cherri` sources live in [`shortcuts/`](shortcuts/):
 | `静默存到Bot` | Submit the shared link to your background HTTP ingest endpoint (`202 Accepted`) without leaving X | [x-silent-ingest.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-silent-ingest.shortcut) |
 | `跳Bot私聊解析` | Strip tracking parameters and domain, then open the bot's private chat input box via `tg://resolve` | [x-bot-dm.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-bot-dm.shortcut) |
 | `选群@Bot无预览` | Strip tracking parameters and domain, prepend `@YourBot`, and open Telegram's chat picker via `tg://msg` | [x-group-bot.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-group-bot.shortcut) |
-| `复制纯干净链接` | Strip `?a=...&s=12` tracking parameters, normalize `twitter.com` to `x.com`, and copy to clipboard | [x-clean-copy.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-clean-copy.shortcut) |
+| `复制纯干净链接` | Strip `?a=...&s=12` tracking parameters, normalize `twitter.com`/embed mirrors to `x.com` or `www.pixiv.net` (including legacy Pixiv `member_illust.php` links), and copy to clipboard | [x-clean-copy.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-clean-copy.shortcut) |
 
 See [shortcuts/README.md](shortcuts/README.md) for setup and recompilation instructions.
 

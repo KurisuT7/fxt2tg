@@ -21,6 +21,7 @@ if !@raw {
     @raw = getClipboard()
 }
 @urls = getURLs("{@raw}")
-@clean = replaceText("[?#].*$", "", "{@urls}", true, true)
+@pixiv = replaceText("^https?://(?:www\\.)?(?:pixiv|phixiv)\\.net/(?:[a-z][a-z]/)?member_illust\\.php\\?(?:[^\\s#]*&)?illust_id=(\\d+)(?:[&#].*)?$", "https://www.pixiv.net/artworks/$1", "{@urls}", false, true)
+@clean = replaceText("[?#].*$", "", "{@pixiv}", true, true)
 // 将下方地址改为你的自建 Bot 后台接收接口
 @resp = jsonRequest("https://example.com/fxt2tg/ingest", "POST", {"url": "{@clean}"}, {"Authorization": "Bearer {@tok}"})

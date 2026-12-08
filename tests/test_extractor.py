@@ -9,6 +9,7 @@ from fxt2tg.extractor import (
     FxTwitterClient,
     PostReference,
     extract_post_reference,
+    extract_post_references,
     extract_status_id,
     original_photo_url,
     parse_pixiv_post,
@@ -86,6 +87,73 @@ class ExtractorTests(unittest.TestCase):
             ),
             PostReference("pixiv", "10000001"),
         )
+
+    def test_extracts_embed_mirror_domains(self) -> None:
+        cases = [
+            ("https://fxtwitter.com/example/status/1000000000000000001?s=20", PostReference("x", "1000000000000000001")),
+            ("https://www.fxtwitter.com/i/web/status/1000000000000000002", PostReference("x", "1000000000000000002")),
+            ("https://fixupx.com/example/status/1000000000000000003", PostReference("x", "1000000000000000003")),
+            ("https://mobile.fixupx.com/example/status/1000000000000000004", PostReference("x", "1000000000000000004")),
+            ("https://vxtwitter.com/example/status/1000000000000000005/photo/1", PostReference("x", "1000000000000000005")),
+            ("https://www.fixvx.com/example/status/1000000000000000006", PostReference("x", "1000000000000000006")),
+            ("https://phixiv.net/artworks/10000001", PostReference("pixiv", "10000001")),
+            ("https://www.phixiv.net/en/artworks/10000002?foo=1", PostReference("pixiv", "10000002")),
+        ]
+        for url, expected in cases:
+            with self.subTest(url=url):
+                self.assertEqual(extract_post_reference(url), expected)
+                if expected.provider == "x":
+                    self.assertEqual(extract_status_id(url), expected.post_id)
+
+    def test_extracts_legacy_pixiv_member_illust_urls(self) -> None:
+        cases = [
+            "https://www.pixiv.net/member_illust.php?mode=medium&illust_id=10000001",
+            "https://pixiv.net/member_illust.php?illust_id=10000001&mode=medium",
+            "https://www.pixiv.net/member_illust.php?illust_id=10000001",
+            "https://www.pixiv.net/member_illust.php?foo=1&illust_id=10000001&bar=2#section",
+            "https://www.phixiv.net/member_illust.php?mode=medium&illust_id=10000001",
+            "(https://www.pixiv.net/member_illust.php?mode=medium&illust_id=10000001)",
+        ]
+        for url in cases:
+            with self.subTest(url=url):
+                self.assertEqual(extract_post_reference(url), PostReference("pixiv", "10000001"))
+
+    def test_rejects_unrelated_hosts_and_invalid_legacy_pixiv_queries(self) -> None:
+        rejected = [
+            "https://notfxtwitter.com/example/status/1000000000000000001",
+            "https://example.fixupx.com/example/status/1000000000000000001",
+            "https://other.example/member_illust.php?mode=medium&illust_id=10000001",
+            "https://www.pixiv.net/member_illust.php?mode=medium",
+            "https://www.pixiv.net/member_illust.php?fake_illust_id=10000001",
+            "https://www.pixiv.net/member_illust.php?mode=medium#illust_id=10000001",
+            "https://www.pixiv.net/member_illust.php?illust_id=10000001abc",
+        ]
+        for url in rejected:
+            with self.subTest(url=url):
+                self.assertIsNone(extract_post_reference(url))
+                self.assertEqual(extract_post_references(url), [])
+
+    def test_extract_post_references_preserves_order_and_deduplicates(self) -> None:
+        text = (
+            "first https://www.pixiv.net/member_illust.php?mode=medium&illust_id=10000001\n"
+            "second https://fxtwitter.com/example/status/1000000000000000001?s=20\n"
+            "dup x https://x.com/example/status/1000000000000000001\n"
+            "dup pixiv https://phixiv.net/artworks/10000001\n"
+            "third x/1000000000000000002\n"
+            "same numeric id on x https://fixupx.com/a/status/10000001\n"
+            "fourth pixiv/10000002"
+        )
+        self.assertEqual(
+            extract_post_references(text),
+            [
+                PostReference("pixiv", "10000001"),
+                PostReference("x", "1000000000000000001"),
+                PostReference("x", "1000000000000000002"),
+                PostReference("x", "10000001"),
+                PostReference("pixiv", "10000002"),
+            ],
+        )
+        self.assertEqual(extract_status_id(text), "1000000000000000001")
 
     def test_original_photo_url_replaces_size(self) -> None:
         self.assertEqual(

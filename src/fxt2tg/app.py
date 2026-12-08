@@ -47,6 +47,7 @@ from .extractor import (
     PostReference,
     UnsupportedContentError,
     extract_post_reference,
+    extract_post_references,
 )
 from .models import Draft, DraftMode, MediaAsset, Post
 from .render import (
@@ -64,6 +65,7 @@ from .storage import Storage
 from .telegraph import TelegraphClient
 
 LOGGER = logging.getLogger("fxt2tg")
+MAX_LINKS_PER_MESSAGE = 5
 
 
 class RedactingFormatter(logging.Formatter):
@@ -742,32 +744,33 @@ class FxT2TGBot:
         text: str,
         mode: DraftMode,
     ) -> None:
-        reference = extract_post_reference(text)
-        if not reference:
+        references = extract_post_references(text)
+        if not references:
             await update.effective_message.reply_text("没有找到有效的 X 或 Pixiv 作品链接。")
             return
-        try:
-            client = self.fx if reference.provider == "x" else self.pixiv
-            post = await client.get_post(reference.post_id)
-        except UnsupportedContentError as exc:
-            LOGGER.info(
-                "Unsupported content for %s:%s: %s",
-                reference.provider,
-                reference.post_id,
-                str(exc),
-            )
-            await update.effective_message.reply_text("暂不支持 Pixiv 动图（ugoira）。")
-            return
-        except ExtractError as exc:
-            LOGGER.info(
-                "Post extraction failed for %s:%s: %s",
-                reference.provider,
-                reference.post_id,
-                str(exc),
-            )
-            await update.effective_message.reply_text("无法读取这条内容。")
-            return
-        await self._create_and_send(update, context, post, mode)
+        for reference in references[:MAX_LINKS_PER_MESSAGE]:
+            try:
+                client = self.fx if reference.provider == "x" else self.pixiv
+                post = await client.get_post(reference.post_id)
+            except UnsupportedContentError as exc:
+                LOGGER.info(
+                    "Unsupported content for %s:%s: %s",
+                    reference.provider,
+                    reference.post_id,
+                    str(exc),
+                )
+                await update.effective_message.reply_text("暂不支持 Pixiv 动图（ugoira）。")
+                continue
+            except ExtractError as exc:
+                LOGGER.info(
+                    "Post extraction failed for %s:%s: %s",
+                    reference.provider,
+                    reference.post_id,
+                    str(exc),
+                )
+                await update.effective_message.reply_text("无法读取这条内容。")
+                continue
+            await self._create_and_send(update, context, post, mode)
 
     async def _create_and_send(
         self,

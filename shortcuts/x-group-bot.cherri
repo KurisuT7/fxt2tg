@@ -15,9 +15,10 @@ if !@raw {
     @raw = getClipboard()
 }
 @urls = getURLs("{@raw}")
-@clean = replaceText("[?#].*$", "", "{@urls}", true, true)
-@step1 = replaceText("^https?://(?:www\\.|mobile\\.)?(?:x|twitter)\\.com/", "", "{@clean}", false, true)
-@shortRef = replaceText("^https?://(?:www\\.)?pixiv\\.net/(?:[a-z][a-z]/)?artworks/", "pixiv/", "{@step1}", false, true)
+@pixiv = replaceText("^https?://(?:www\\.)?(?:pixiv|phixiv)\\.net/(?:[a-z][a-z]/)?member_illust\\.php\\?(?:[^\\s#]*&)?illust_id=(\\d+)(?:[&#].*)?$", "https://www.pixiv.net/artworks/$1", "{@urls}", false, true)
+@clean = replaceText("[?#].*$", "", "{@pixiv}", true, true)
+@step1 = replaceText("^https?://(?:www\\.|mobile\\.)?(?:x|twitter|fxtwitter|fixupx|vxtwitter|fixvx)\\.com/", "", "{@clean}", false, true)
+@shortRef = replaceText("^https?://(?:www\\.)?(?:pixiv|phixiv)\\.net/(?:[a-z][a-z]/)?artworks/", "pixiv/", "{@step1}", false, true)
 @msg = "{@botMention}\n{@shortRef}"
 @enc = urlEncode("{@msg}")
 openURL("tg://msg?text={@enc}")
