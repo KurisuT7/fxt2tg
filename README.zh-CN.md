@@ -147,9 +147,11 @@ curl -X POST http://127.0.0.1:8082/fxt2tg/ingest \
 
 路径支持 `/ingest` 与 `/fxt2tg/ingest`。鉴权通过后立即返回 `202 Accepted`，并在后台静默将预览草稿发给 `OWNER_ID`。可通过 JSON 字段 `"mode": "text"`、`"spoiler": true`（或查询参数 `?mode=text&spoiler=1`）指定附加模式。
 
-### 上传大于 50 MB 的视频
+### 媒体大小限制与上传大于 50 MB 的视频
 
-Telegram 云端 Bot API 的新视频上传上限为 50 MB。在同一台机器运行带 `--local` 参数的官方 Telegram Bot API 服务，并配置 `BOT_API_BASE_URL=http://127.0.0.1:8081/bot`，可将视频上限提升至 2000 MB 并按文件流上传。切换前请先阅读 [docs/local-bot-api.zh-CN.md](docs/local-bot-api.zh-CN.md) 了解云端 `logOut` 要求与 10 分钟重登冷却期。
+Telegram 在云端与本机 Bot API 模式下均限制单张图片上传不超过 10 MB；云端 Bot API 的新视频与动画上传上限为 50 MB。FxT2TG 会优先请求最高清晰度版本，当文件超过 Telegram 上限或上游返回 `404`/`410` 时自动按顺序回退到更小的上游版本（X 图片：`orig` → `4096x4096` → `large` → `medium`；Pixiv 图片：`original` → `regular` → `small`；X 视频：按分辨率与码率从高到低依次尝试 H.264 MP4）。
+
+在同一台机器运行带 `--local` 参数的官方 Telegram Bot API 服务，并配置 `BOT_API_BASE_URL=http://127.0.0.1:8081/bot`，可将视频与动画上限提升至 2000 MB 并按文件流上传（图片仍受 Telegram 10 MB 上限限制）。切换前请先阅读 [docs/local-bot-api.zh-CN.md](docs/local-bot-api.zh-CN.md) 了解云端 `logOut` 要求与 10 分钟重登冷却期。
 
 ## 环境变量说明
 

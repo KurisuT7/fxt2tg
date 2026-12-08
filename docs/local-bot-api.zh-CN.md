@@ -2,7 +2,7 @@
 
 [English](local-bot-api.md)
 
-FxT2TG 默认连接 Telegram 云端 Bot API，新视频上传上限为 50 MB。在同一台 Linux 主机运行带 `--local` 参数的官方 [telegram-bot-api](https://github.com/tdlib/telegram-bot-api) 服务后，视频上传上限可提升至 2000 MB。FxT2TG 通过 multipart HTTP 流式传输文件，`fxt2tg.service` 开启 `PrivateTmp=true` 时无需与本地 API 服务共享临时目录。
+FxT2TG 默认连接 Telegram 云端 Bot API，新视频与动画上传上限为 50 MB，图片上传上限为 10 MB；当最高清晰度文件超出限制（或返回 `404`/`410`）时，FxT2TG 会自动回退到更小的上游版本。在同一台 Linux 主机运行带 `--local` 参数的官方 [telegram-bot-api](https://github.com/tdlib/telegram-bot-api) 服务后，视频与动画上传上限可提升至 2000 MB，而图片在云端与本机模式下均仍受 Telegram 10 MB 限制。FxT2TG 通过 multipart HTTP 流式传输文件，`fxt2tg.service` 开启 `PrivateTmp=true` 时无需与本地 API 服务共享临时目录。
 
 ## 前置准备
 

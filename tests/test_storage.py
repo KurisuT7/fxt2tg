@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from fxt2tg.models import MediaAsset, Post
+from fxt2tg.models import MediaAsset, MediaVariant, Post
 from fxt2tg.storage import Storage
 
 
@@ -280,6 +280,68 @@ class StorageTests(unittest.TestCase):
             self.assertIsNone(legacy.get_draft(1).post.article_url)
         finally:
             legacy.close()
+
+    def test_legacy_media_json_without_fallback_variants_and_roundtrip_with_variants(self) -> None:
+        legacy_media_json = (
+            '[{"kind": "photo", "url": "https://pbs.twimg.com/media/legacy.jpg?name=orig", '
+            '"width": 1000, "height": 1500, "file_id": "legacy-id", "referer": null}]'
+        )
+        legacy_other_posts_json = (
+            '[{"status_id": "pixiv:55", "source_url": "https://www.pixiv.net/artworks/55", '
+            '"text": "art", "author_name": "Artist", "author_handle": "", '
+            '"media": [{"kind": "photo", "url": "https://i.pximg.net/orig.png", '
+            '"width": 2000, "height": 2000, "file_id": null, "referer": "https://www.pixiv.net/"}]}]'
+        )
+        cursor = self.storage._connection.execute(
+            """
+            INSERT INTO drafts (
+                owner_id, status_id, source_url, post_text, author_name,
+                author_handle, media_json, other_posts_json, mode
+            ) VALUES (42, 'legacy-1', 'https://x.com/a/status/legacy-1', 'hi', 'A', 'a', ?, ?, 'clean')
+            """,
+            (legacy_media_json, legacy_other_posts_json),
+        )
+        legacy_id = int(cursor.lastrowid)
+        self.storage._connection.commit()
+
+        loaded_legacy = self.storage.get_draft(legacy_id)
+        self.assertEqual(loaded_legacy.post.media[0].fallback_variants, ())
+        self.assertEqual(
+            loaded_legacy.post.media[0].variants(),
+            (MediaVariant("https://pbs.twimg.com/media/legacy.jpg?name=orig", 1000, 1500),),
+        )
+        self.assertEqual(loaded_legacy.other_posts[0].media[0].fallback_variants, ())
+
+        rich_post = Post(
+            "999",
+            "https://x.com/a/status/999",
+            "video post",
+            "A",
+            "a",
+            (
+                MediaAsset(
+                    "video",
+                    "https://video.twimg.com/1080p.mp4",
+                    1920,
+                    1080,
+                    fallback_variants=(
+                        MediaVariant("https://video.twimg.com/720p.mp4", 1280, 720),
+                        MediaVariant("https://video.twimg.com/360p.mp4", 640, 360),
+                    ),
+                ),
+            ),
+        )
+        created = self.storage.create_draft(42, rich_post, "clean")
+        reloaded = self.storage.get_draft(created.id)
+        self.assertEqual(reloaded.post.media[0], rich_post.media[0])
+        self.assertEqual(
+            reloaded.post.media[0].variants(),
+            (
+                MediaVariant("https://video.twimg.com/1080p.mp4", 1920, 1080),
+                MediaVariant("https://video.twimg.com/720p.mp4", 1280, 720),
+                MediaVariant("https://video.twimg.com/360p.mp4", 640, 360),
+            ),
+        )
 
 
 if __name__ == "__main__":

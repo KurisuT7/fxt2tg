@@ -2,11 +2,14 @@
 
 [简体中文](local-bot-api.zh-CN.md)
 
-FxT2TG uses Telegram's cloud Bot API by default, which limits new video uploads to 50 MB. Running
-the official [telegram-bot-api](https://github.com/tdlib/telegram-bot-api) server on the same
-Linux host with `--local` raises the video upload limit to 2000 MB. FxT2TG streams uploads over
-multipart HTTP, so `PrivateTmp=true` in `fxt2tg.service` does not require a shared temporary
-directory between the two services.
+FxT2TG uses Telegram's cloud Bot API by default, which limits new video/animation uploads to 50 MB
+and photo uploads to 10 MB. When a file exceeds the active limit (or returns `404`/`410`), FxT2TG
+automatically falls back to smaller upstream variants before failing. Running the official
+[telegram-bot-api](https://github.com/tdlib/telegram-bot-api) server on the same Linux host with
+`--local` raises the video and animation upload limit to 2000 MB, while Telegram still enforces the
+10 MB limit for photos in both cloud and local modes. FxT2TG streams uploads over multipart HTTP,
+so `PrivateTmp=true` in `fxt2tg.service` does not require a shared temporary directory between the
+two services.
 
 ## Prerequisites
 

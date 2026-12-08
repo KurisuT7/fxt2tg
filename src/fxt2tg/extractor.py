@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html import unescape
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -10,7 +10,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import httpx
 
 from . import __version__
-from .models import MediaAsset, Post
+from .models import MediaAsset, MediaVariant, Post
 from .telegraph import TelegraphClient, TelegraphError, parse_article
 
 _STATUS_RE = re.compile(
@@ -69,11 +69,23 @@ def extract_post_reference(text: str) -> PostReference | None:
     return min(matches, key=lambda item: item[0])[1] if matches else None
 
 
-def original_photo_url(url: str) -> str:
+_X_PHOTO_SIZES = ("orig", "4096x4096", "large", "medium")
+_PIXIV_PHOTO_KEYS = ("original", "regular", "small")
+
+
+def _photo_url_with_size(url: str, size: str) -> str:
     parsed = urlparse(url)
     query = dict(parse_qsl(parsed.query, keep_blank_values=True))
-    query["name"] = "orig"
+    query["name"] = size
     return urlunparse(parsed._replace(query=urlencode(query)))
+
+
+def original_photo_url(url: str) -> str:
+    return _photo_url_with_size(url, "orig")
+
+
+def photo_variant_urls(url: str) -> tuple[str, ...]:
+    return tuple(_photo_url_with_size(url, size) for size in _X_PHOTO_SIZES)
 
 
 def _positive_int(value: object) -> int | None:
@@ -84,17 +96,21 @@ def _positive_int(value: object) -> int | None:
     return None
 
 
-def _best_video_url(item: dict[str, object]) -> str | None:
+def _video_variants(item: dict[str, object]) -> tuple[MediaVariant, ...]:
     formats = item.get("formats")
     candidates: list[dict[str, object]] = []
     if isinstance(formats, list):
-        candidates = [value for value in formats if isinstance(value, dict) and value.get("url")]
+        candidates = [
+            value
+            for value in formats
+            if isinstance(value, dict) and isinstance(value.get("url"), str) and value.get("url")
+        ]
 
     mp4 = [value for value in candidates if value.get("container") == "mp4"]
     h264 = [value for value in mp4 if value.get("codec") in (None, "h264")]
     pool = h264 or mp4 or candidates
     if pool:
-        best = max(
+        ordered = sorted(
             pool,
             key=lambda value: (
                 _positive_int(value.get("width")) or 0,
@@ -102,11 +118,39 @@ def _best_video_url(item: dict[str, object]) -> str | None:
                 _positive_int(value.get("bitrate")) or 0,
                 _positive_int(value.get("size")) or 0,
             ),
+            reverse=True,
         )
-        return str(best["url"])
+        variants: list[MediaVariant] = []
+        seen: set[str] = set()
+        for value in ordered:
+            url = str(value["url"])
+            if url in seen:
+                continue
+            seen.add(url)
+            variants.append(
+                MediaVariant(
+                    url=url,
+                    width=_positive_int(value.get("width")),
+                    height=_positive_int(value.get("height")),
+                )
+            )
+        return tuple(variants)
 
     direct = item.get("url")
-    return str(direct) if isinstance(direct, str) and direct else None
+    if isinstance(direct, str) and direct:
+        return (
+            MediaVariant(
+                url=direct,
+                width=_positive_int(item.get("width")),
+                height=_positive_int(item.get("height")),
+            ),
+        )
+    return ()
+
+
+def _best_video_url(item: dict[str, object]) -> str | None:
+    variants = _video_variants(item)
+    return variants[0].url if variants else None
 
 
 def _typed_links(text: str, raw_text: object) -> str:
@@ -174,23 +218,29 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
         if media_type == "photo":
             url = raw.get("url")
             if isinstance(url, str) and url:
+                variant_urls = photo_variant_urls(url)
                 media.append(
                     MediaAsset(
                         "photo",
-                        original_photo_url(url),
+                        variant_urls[0],
                         _positive_int(raw.get("width")),
                         _positive_int(raw.get("height")),
+                        fallback_variants=tuple(
+                            MediaVariant(variant_url) for variant_url in variant_urls[1:]
+                        ),
                     )
                 )
         elif media_type in {"video", "gif"}:
-            url = _best_video_url(raw)
-            if url:
+            variants = _video_variants(raw)
+            if variants:
+                primary = variants[0]
                 media.append(
                     MediaAsset(
                         "animation" if media_type == "gif" else "video",
-                        url,
-                        _positive_int(raw.get("width")),
-                        _positive_int(raw.get("height")),
+                        primary.url,
+                        primary.width or _positive_int(raw.get("width")),
+                        primary.height or _positive_int(raw.get("height")),
+                        fallback_variants=variants[1:],
                     )
                 )
 
@@ -240,15 +290,22 @@ def parse_pixiv_post(
         urls = raw.get("urls")
         if not isinstance(urls, dict):
             continue
-        original = urls.get("original")
-        if isinstance(original, str) and original:
+        variant_urls: list[str] = []
+        for key in _PIXIV_PHOTO_KEYS:
+            candidate = urls.get(key)
+            if isinstance(candidate, str) and candidate and candidate not in variant_urls:
+                variant_urls.append(candidate)
+        if variant_urls:
             media.append(
                 MediaAsset(
                     "photo",
-                    original,
+                    variant_urls[0],
                     _positive_int(raw.get("width")),
                     _positive_int(raw.get("height")),
                     referer="https://www.pixiv.net/",
+                    fallback_variants=tuple(
+                        MediaVariant(variant_url) for variant_url in variant_urls[1:]
+                    ),
                 )
             )
     if not media:
@@ -345,6 +402,6 @@ class PixivClient:
 
 def with_file_ids(media: Iterable[MediaAsset], file_ids: Iterable[str]) -> tuple[MediaAsset, ...]:
     return tuple(
-        MediaAsset(item.kind, item.url, item.width, item.height, file_id, item.referer)
+        replace(item, file_id=file_id)
         for item, file_id in zip(media, file_ids, strict=True)
     )

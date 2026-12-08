@@ -10,8 +10,15 @@ import httpx
 from telegram import InputFile, LinkPreviewOptions
 from telegram.request._requestparameter import RequestParameter
 
-from fxt2tg.models import Draft, MediaAsset, Post
-from fxt2tg.sender import SendError, _download, _send_media, send_draft
+from fxt2tg.models import Draft, MediaAsset, MediaVariant, Post
+from fxt2tg.sender import (
+    MAX_PHOTO_BYTES,
+    MediaTooLargeError,
+    SendError,
+    _download,
+    _send_media,
+    send_draft,
+)
 
 
 class FakeBot:
@@ -242,6 +249,134 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(destination.read_bytes(), b"image")
 
         self.assertEqual(seen_referer, "https://www.pixiv.net/")
+
+    async def test_photo_limit_is_10_mb_in_cloud_and_local_modes(self) -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, headers={"content-length": str(MAX_PHOTO_BYTES + 1)})
+
+        for local_bot_api in (False, True):
+            with tempfile.TemporaryDirectory() as temp_dir:
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    with self.assertRaises(MediaTooLargeError) as ctx:
+                        await _download(
+                            client,
+                            MediaAsset("photo", "https://i.pximg.net/huge.png"),
+                            Path(temp_dir) / "huge.png",
+                            local_bot_api=local_bot_api,
+                        )
+                    self.assertEqual(ctx.exception.kind, "photo")
+                    self.assertEqual(ctx.exception.limit_bytes, MAX_PHOTO_BYTES)
+                    self.assertIn("10 MB", str(ctx.exception))
+
+    async def test_download_falls_back_on_oversized_content_length_and_missing_variant(self) -> None:
+        requested: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            requested.append(url)
+            if url.endswith("name=orig"):
+                return httpx.Response(200, headers={"content-length": str(MAX_PHOTO_BYTES + 100)})
+            if url.endswith("name=4096x4096"):
+                return httpx.Response(404)
+            return httpx.Response(200, content=b"smaller-image")
+
+        asset = MediaAsset(
+            "photo",
+            "https://pbs.twimg.com/media/a.jpg?name=orig",
+            4000,
+            5000,
+            fallback_variants=(
+                MediaVariant("https://pbs.twimg.com/media/a.jpg?name=4096x4096"),
+                MediaVariant("https://pbs.twimg.com/media/a.jpg?name=large"),
+                MediaVariant("https://pbs.twimg.com/media/a.jpg?name=medium"),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            destination = Path(temp_dir) / "photo.jpg"
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                selected = await _download(client, asset, destination)
+            self.assertEqual(destination.read_bytes(), b"smaller-image")
+
+        self.assertEqual(
+            requested,
+            [
+                "https://pbs.twimg.com/media/a.jpg?name=orig",
+                "https://pbs.twimg.com/media/a.jpg?name=4096x4096",
+                "https://pbs.twimg.com/media/a.jpg?name=large",
+            ],
+        )
+        self.assertEqual(selected.url, "https://pbs.twimg.com/media/a.jpg?name=large")
+        self.assertEqual((selected.width, selected.height), (4000, 5000))
+
+    async def test_download_falls_back_on_oversized_streamed_bytes_and_ignores_malformed_content_length(
+        self,
+    ) -> None:
+        chunk = b"a" * (1024 * 1024)
+
+        class OversizedPhotoStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for _ in range(11):
+                    yield chunk
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/original.png"):
+                return httpx.Response(
+                    200,
+                    headers={"content-length": "not-a-number"},
+                    stream=OversizedPhotoStream(),
+                )
+            return httpx.Response(
+                200,
+                headers={"content-length": "-42"},
+                content=b"regular-jpg-bytes",
+            )
+
+        asset = MediaAsset(
+            "photo",
+            "https://i.pximg.net/original.png",
+            referer="https://www.pixiv.net/",
+            fallback_variants=(MediaVariant("https://i.pximg.net/regular.jpg"),),
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            destination = Path(temp_dir) / "photo.png"
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                selected = await _download(client, asset, destination)
+            self.assertEqual(destination.read_bytes(), b"regular-jpg-bytes")
+            self.assertEqual(selected.url, "https://i.pximg.net/regular.jpg")
+
+    async def test_send_draft_caches_selected_video_fallback_metadata_and_file_id(self) -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/1080p.mp4"):
+                return httpx.Response(200, headers={"content-length": str(60 * 1024 * 1024)})
+            return httpx.Response(200, content=b"720p-video-bytes")
+
+        video_asset = MediaAsset(
+            "video",
+            "https://video.twimg.com/1080p.mp4",
+            1920,
+            1080,
+            fallback_variants=(
+                MediaVariant("https://video.twimg.com/720p.mp4", 1280, 720),
+                MediaVariant("https://video.twimg.com/360p.mp4", 640, 360),
+            ),
+        )
+        video_draft = replace(draft(), post=replace(draft().post, media=(video_asset,)))
+        bot = FakeBot()
+        transport = httpx.MockTransport(handler)
+        original = httpx.AsyncClient
+
+        def client(**kwargs):
+            return original(transport=transport, **kwargs)
+
+        with patch("fxt2tg.sender.httpx.AsyncClient", client):
+            _, cached = await send_draft(bot, 42, video_draft)
+
+        self.assertEqual(bot.calls[0][0], "video")
+        self.assertEqual((bot.calls[0][1]["width"], bot.calls[0][1]["height"]), (1280, 720))
+        self.assertEqual(cached[0].url, "https://video.twimg.com/720p.mp4")
+        self.assertEqual((cached[0].width, cached[0].height), (1280, 720))
+        self.assertEqual(cached[0].file_id, "cached-video")
+        self.assertEqual(cached[0].fallback_variants, video_asset.fallback_variants)
 
     async def test_cached_clean_preview_is_media_plus_source(self) -> None:
         bot = FakeBot()

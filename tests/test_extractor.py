@@ -13,7 +13,10 @@ from fxt2tg.extractor import (
     original_photo_url,
     parse_pixiv_post,
     parse_post,
+    photo_variant_urls,
+    with_file_ids,
 )
+from fxt2tg.models import MediaVariant
 from fxt2tg.storage import Storage
 from fxt2tg.telegraph import TelegraphClient
 
@@ -271,6 +274,115 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(len(post.media), 2)
         self.assertEqual((post.media[0].width, post.media[0].height), (2048, 2720))
         self.assertEqual(post.media[0].referer, "https://www.pixiv.net/")
+
+    def test_parse_post_retains_ordered_photo_and_video_fallback_variants(self) -> None:
+        self.assertEqual(
+            photo_variant_urls("https://pbs.twimg.com/media/a.jpg?format=jpg&name=small"),
+            (
+                "https://pbs.twimg.com/media/a.jpg?format=jpg&name=orig",
+                "https://pbs.twimg.com/media/a.jpg?format=jpg&name=4096x4096",
+                "https://pbs.twimg.com/media/a.jpg?format=jpg&name=large",
+                "https://pbs.twimg.com/media/a.jpg?format=jpg&name=medium",
+            ),
+        )
+        payload = {
+            "code": 200,
+            "status": {
+                "id": "1234567890123456789",
+                "url": "https://x.com/user/status/1234567890123456789",
+                "text": "",
+                "author": {"name": "User", "screen_name": "user"},
+                "media": {
+                    "all": [
+                        {
+                            "type": "photo",
+                            "url": "https://pbs.twimg.com/media/a.jpg?format=jpg&name=large",
+                            "width": 3000,
+                            "height": 4000,
+                        },
+                        {
+                            "type": "video",
+                            "width": 1920,
+                            "height": 1080,
+                            "formats": [
+                                {"container": "m3u8", "url": "https://video/x.m3u8", "width": 1920, "height": 1080},
+                                {"container": "mp4", "codec": "h264", "url": "https://video/360p.mp4", "width": 640, "height": 360, "bitrate": 300},
+                                {"container": "mp4", "codec": "h264", "url": "https://video/1080p.mp4", "width": 1920, "height": 1080, "bitrate": 2500},
+                                {"container": "mp4", "codec": "h264", "url": "https://video/720p.mp4", "width": 1280, "height": 720, "bitrate": 1200},
+                                {"container": "mp4", "codec": "h264", "url": "https://video/720p.mp4", "width": 1280, "height": 720, "bitrate": 1200},
+                            ],
+                        },
+                    ]
+                },
+            },
+        }
+        post = parse_post(payload)
+        photo, video = post.media
+        self.assertEqual(
+            [variant.url for variant in photo.variants()],
+            [
+                "https://pbs.twimg.com/media/a.jpg?format=jpg&name=orig",
+                "https://pbs.twimg.com/media/a.jpg?format=jpg&name=4096x4096",
+                "https://pbs.twimg.com/media/a.jpg?format=jpg&name=large",
+                "https://pbs.twimg.com/media/a.jpg?format=jpg&name=medium",
+            ],
+        )
+        self.assertEqual(
+            video.variants(),
+            (
+                MediaVariant("https://video/1080p.mp4", 1920, 1080),
+                MediaVariant("https://video/720p.mp4", 1280, 720),
+                MediaVariant("https://video/360p.mp4", 640, 360),
+            ),
+        )
+        cached = with_file_ids(post.media, ("photo-id", "video-id"))
+        self.assertEqual(cached[0].file_id, "photo-id")
+        self.assertEqual(cached[0].fallback_variants, photo.fallback_variants)
+        self.assertEqual(cached[1].file_id, "video-id")
+        self.assertEqual(cached[1].fallback_variants, video.fallback_variants)
+
+    def test_parse_pixiv_post_retains_original_regular_and_small_variants(self) -> None:
+        post = parse_pixiv_post(
+            "10000002",
+            {
+                "error": False,
+                "body": {"illustType": 0, "title": "Multi Variant", "userName": "Artist"},
+            },
+            {
+                "error": False,
+                "body": [
+                    {
+                        "urls": {
+                            "original": "https://i.pximg.net/original-1.png",
+                            "regular": "https://i.pximg.net/regular-1.jpg",
+                            "small": "https://i.pximg.net/small-1.jpg",
+                        },
+                        "width": 4000,
+                        "height": 5000,
+                    },
+                    {
+                        "urls": {
+                            "regular": "https://i.pximg.net/regular-2.jpg",
+                            "small": "https://i.pximg.net/regular-2.jpg",
+                        },
+                        "width": 1200,
+                        "height": 900,
+                    },
+                ],
+            },
+        )
+        self.assertEqual(
+            [variant.url for variant in post.media[0].variants()],
+            [
+                "https://i.pximg.net/original-1.png",
+                "https://i.pximg.net/regular-1.jpg",
+                "https://i.pximg.net/small-1.jpg",
+            ],
+        )
+        self.assertEqual(
+            [variant.url for variant in post.media[1].variants()],
+            ["https://i.pximg.net/regular-2.jpg"],
+        )
 
     def test_parse_pixiv_post_rejects_ugoira(self) -> None:
         with self.assertRaisesRegex(ExtractError, "ugoira"):

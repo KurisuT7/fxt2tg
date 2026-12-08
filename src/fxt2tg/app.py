@@ -59,7 +59,7 @@ from .render import (
     text_body,
     text_messages,
 )
-from .sender import SendError, send_draft
+from .sender import MediaTooLargeError, SendError, send_draft
 from .storage import Storage
 from .telegraph import TelegraphClient
 
@@ -233,6 +233,15 @@ class FxT2TGBot:
                                 post, media, mode=mode, spoiler=spoiler
                             )
                             await context.bot.answer_guest_query(message.guest_query_id, result)
+                        except MediaTooLargeError as exc:
+                            LOGGER.warning(
+                                "Guest media exceeded limit after %.1fs: %s",
+                                time.monotonic() - started,
+                                exc,
+                            )
+                            await self._answer_guest_notice(
+                                context, message.guest_query_id, self._size_limit_message(exc)
+                            )
                         except (TelegramError, SendError, httpx.HTTPError) as exc:
                             detail = str(exc) if isinstance(exc, TelegramError) else type(exc).__name__
                             LOGGER.warning(
@@ -311,6 +320,15 @@ class FxT2TGBot:
                     post, media, mode=mode, spoiler=spoiler
                 )
                 await self._answer_inline(inline_query, [media_result, clean_link])
+            except MediaTooLargeError as exc:
+                LOGGER.warning(
+                    "Inline media exceeded limit after %.1fs: %s",
+                    time.monotonic() - started,
+                    exc,
+                )
+                await self._answer_inline(
+                    inline_query, [self._inline_size_limit_result(post, exc), clean_link]
+                )
             except (TelegramError, SendError, httpx.HTTPError) as exc:
                 detail = str(exc) if isinstance(exc, TelegramError) else type(exc).__name__
                 LOGGER.warning(
@@ -340,6 +358,32 @@ class FxT2TGBot:
             await inline_query.answer(results, cache_time=0, is_personal=True)
         except TelegramError as exc:
             LOGGER.warning("Inline reply failed: %s", type(exc).__name__)
+
+    @staticmethod
+    def _size_limit_message(exc: MediaTooLargeError) -> str:
+        if exc.kind == "photo":
+            return "图片超过 Telegram 10 MB 限制，且所有可用清晰度版本均超出上限。"
+        if exc.local_bot_api:
+            return "视频超过本机 Bot API 2000 MB 限制，且所有可用清晰度版本均超出上限。"
+        return (
+            "视频超过 Telegram 云端 Bot API 50 MB 限制，且所有可用清晰度版本均超出上限；"
+            "可配置本机 Bot API（BOT_API_BASE_URL）以支持最大 2000 MB。"
+        )
+
+    @classmethod
+    def _inline_size_limit_result(
+        cls, post: Post, exc: MediaTooLargeError
+    ) -> InlineQueryResultArticle:
+        notice = cls._size_limit_message(exc)
+        return InlineQueryResultArticle(
+            id=f"limit:{post.status_id}",
+            title="媒体超出大小限制，无法生成预览",
+            description=notice,
+            input_message_content=InputTextMessageContent(
+                notice,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            ),
+        )
 
     @staticmethod
     def _clean_link_result(post: Post) -> InlineQueryResultArticle:
@@ -660,6 +704,10 @@ class FxT2TGBot:
                 spoiler=True,
                 local_bot_api=bool(self.config.bot_api_base),
             )
+        except MediaTooLargeError as exc:
+            LOGGER.warning("Spoiler preview exceeded limit for draft %s: %s", draft.id, exc)
+            await message.reply_text(f"遮罩预览生成失败：{self._size_limit_message(exc)}")
+            return
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             LOGGER.warning(
                 "Spoiler preview failed for draft %s: %s", draft.id, type(exc).__name__
@@ -718,6 +766,13 @@ class FxT2TGBot:
                 spoiler=has_spoiler,
                 local_bot_api=bool(self.config.bot_api_base),
             )
+        except MediaTooLargeError as exc:
+            if not repeat:
+                self.storage.publish_failed(draft.id)
+            LOGGER.warning("Publish exceeded limit for draft %s: %s", draft.id, exc)
+            prefix = "重发失败，原发布记录保留：" if repeat else "发布失败，没有记录为已发布："
+            await message.reply_text(f"{prefix}{self._size_limit_message(exc)}")
+            return
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             if not repeat:
                 self.storage.publish_failed(draft.id)
@@ -795,6 +850,13 @@ class FxT2TGBot:
                 spoiler=spoiler,
                 local_bot_api=bool(self.config.bot_api_base),
             )
+        except MediaTooLargeError as exc:
+            self.storage.delete_pending_draft(draft.id)
+            LOGGER.warning("Preview exceeded limit for draft %s: %s", draft.id, exc)
+            await update.effective_message.reply_text(
+                f"预览生成失败：{self._size_limit_message(exc)}"
+            )
+            return False
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
             LOGGER.warning("Preview failed for draft %s: %s", draft.id, type(exc).__name__)
@@ -1008,6 +1070,18 @@ class FxT2TGBot:
                 spoiler=spoiler,
                 local_bot_api=bool(self.config.bot_api_base),
             )
+        except MediaTooLargeError as exc:
+            self.storage.delete_pending_draft(draft.id)
+            LOGGER.warning("Ingest preview exceeded limit for draft %s: %s", draft.id, exc)
+            try:
+                await bot.send_message(
+                    owner_id,
+                    f"预览生成失败：{self._size_limit_message(exc)}",
+                    disable_notification=True,
+                )
+            except TelegramError:
+                pass
+            return
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
             LOGGER.warning("Ingest preview failed for draft %s: %s", draft.id, type(exc).__name__)

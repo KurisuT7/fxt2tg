@@ -12,9 +12,14 @@ from telegram.error import BadRequest
 from fxt2tg import __version__
 from fxt2tg.app import FxT2TGBot, build_application, main
 from fxt2tg.config import Config
-from fxt2tg.extractor import UnsupportedContentError
+from fxt2tg.extractor import PostReference, UnsupportedContentError
 from fxt2tg.models import MediaAsset, Post
-from fxt2tg.sender import SendError
+from fxt2tg.sender import (
+    MAX_DOWNLOAD_BYTES,
+    MAX_PHOTO_BYTES,
+    MediaTooLargeError,
+    SendError,
+)
 
 
 class AppTests(unittest.IsolatedAsyncioTestCase):
@@ -1073,6 +1078,120 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     await service.telegraph.close()
                     service.storage.close()
 
+
+    async def test_size_limit_errors_return_actionable_copy_in_all_six_handlers(self) -> None:
+        photo_too_large = MediaTooLargeError(
+            "Media is larger than the 10 MB Telegram photo limit",
+            kind="photo",
+            limit_bytes=MAX_PHOTO_BYTES,
+            local_bot_api=False,
+        )
+        video_too_large = MediaTooLargeError(
+            "Media is larger than the 50 MB cloud Bot API limit",
+            kind="video",
+            limit_bytes=MAX_DOWNLOAD_BYTES,
+            local_bot_api=False,
+        )
+        local_video_too_large = MediaTooLargeError(
+            "Media is larger than the 2000 MB local Bot API limit",
+            kind="video",
+            limit_bytes=2_000_000_000,
+            local_bot_api=True,
+        )
+
+        # 1. Private preview (_create_and_send) deletes pending draft and explains photo 10 MB limit.
+        preview_update, preview_message = self.update_for(42, self.post.source_url)
+        before_count = self.service.storage._connection.execute(
+            "SELECT COUNT(*) FROM drafts"
+        ).fetchone()[0]
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch("fxt2tg.app.send_draft", AsyncMock(side_effect=photo_too_large)),
+        ):
+            await self.service.preview_link(preview_update, SimpleNamespace(bot=object()))
+        after_count = self.service.storage._connection.execute(
+            "SELECT COUNT(*) FROM drafts"
+        ).fetchone()[0]
+        self.assertEqual(after_count, before_count)
+        self.assertIn("10 MB", preview_message.reply_text.await_args.args[0])
+
+        # 2. Spoiler handler explains cloud 50 MB video limit and local Bot API option.
+        spoiler_update, spoiler_message = self.update_for(
+            42, "/spoiler", SimpleNamespace(message_id=100)
+        )
+        with patch("fxt2tg.app.send_draft", AsyncMock(side_effect=video_too_large)):
+            await self.service.spoiler(spoiler_update, SimpleNamespace(bot=object()))
+        spoiler_reply = spoiler_message.reply_text.await_args.args[0]
+        self.assertIn("50 MB", spoiler_reply)
+        self.assertIn("BOT_API_BASE_URL", spoiler_reply)
+
+        # 3. Publish handler rolls back draft state and explains local 2000 MB limit.
+        publish_update, publish_message = self.update_for(
+            42, "/publish", SimpleNamespace(message_id=100)
+        )
+        with patch("fxt2tg.app.send_draft", AsyncMock(side_effect=local_video_too_large)):
+            await self.service.publish(publish_update, SimpleNamespace(bot=object()))
+        self.assertEqual(self.service.storage.get_draft(self.draft.id).state, "pending")
+        publish_reply = publish_message.reply_text.await_args.args[0]
+        self.assertIn("2000 MB", publish_reply)
+        self.assertIn("没有记录为已发布", publish_reply)
+
+        # 4. Guest handler responds with actionable size-limit notice.
+        guest_msg = SimpleNamespace(
+            guest_query_id="guest-too-large",
+            from_user=SimpleNamespace(id=42),
+            sender_chat=None,
+            text=f"@testbot {self.post.source_url}",
+            caption=None,
+            reply_to_message=None,
+        )
+        guest_bot = AsyncMock(username="testbot")
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch("fxt2tg.app.send_draft", AsyncMock(side_effect=photo_too_large)),
+        ):
+            await self.service.guest_preview(
+                SimpleNamespace(guest_message=guest_msg), SimpleNamespace(bot=guest_bot)
+            )
+        guest_result = guest_bot.answer_guest_query.await_args.args[1]
+        self.assertIn("10 MB", guest_result.input_message_content.message_text)
+
+        # 5. Inline handler includes actionable size-limit result alongside clean link.
+        inline_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query=self.post.source_url,
+            answer=AsyncMock(),
+        )
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch("fxt2tg.app.send_draft", AsyncMock(side_effect=video_too_large)),
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=AsyncMock())
+            )
+        inline_results = inline_query.answer.await_args.args[0]
+        self.assertEqual(len(inline_results), 2)
+        self.assertEqual(inline_results[0].id, f"limit:{self.post.status_id}")
+        self.assertIn("50 MB", inline_results[0].description)
+        self.assertIn("BOT_API_BASE_URL", inline_results[0].input_message_content.message_text)
+        self.assertEqual(inline_results[1].id, f"link:{self.post.status_id}")
+
+        # 6. Ingest handler deletes pending draft and notifies owner silently.
+        ingest_bot = AsyncMock()
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch("fxt2tg.app.send_draft", AsyncMock(side_effect=photo_too_large)),
+        ):
+            await self.service.ingest_to_owner(
+                ingest_bot, PostReference("x", self.post.status_id)
+            )
+        final_count = self.service.storage._connection.execute(
+            "SELECT COUNT(*) FROM drafts"
+        ).fetchone()[0]
+        self.assertEqual(final_count, before_count)
+        ingest_bot.send_message.assert_awaited_once()
+        self.assertIn("10 MB", ingest_bot.send_message.await_args.args[1])
+        self.assertTrue(ingest_bot.send_message.await_args.kwargs["disable_notification"])
 
     def test_cli_version_exits_cleanly_without_env(self) -> None:
         import io

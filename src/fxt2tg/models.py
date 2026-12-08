@@ -8,6 +8,24 @@ DraftMode = Literal["clean", "text"]
 
 
 @dataclass(frozen=True, slots=True)
+class MediaVariant:
+    url: str
+    width: int | None = None
+    height: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> MediaVariant:
+        return cls(
+            url=value["url"],
+            width=value.get("width"),
+            height=value.get("height"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class MediaAsset:
     kind: MediaKind
     url: str
@@ -15,12 +33,28 @@ class MediaAsset:
     height: int | None = None
     file_id: str | None = None
     referer: str | None = None
+    fallback_variants: tuple[MediaVariant, ...] = ()
+
+    def variants(self) -> tuple[MediaVariant, ...]:
+        ordered: list[MediaVariant] = [MediaVariant(self.url, self.width, self.height)]
+        seen = {self.url}
+        for variant in self.fallback_variants:
+            if variant.url and variant.url not in seen:
+                seen.add(variant.url)
+                ordered.append(variant)
+        return tuple(ordered)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> MediaAsset:
+        raw_fallbacks = value.get("fallback_variants") or ()
+        fallbacks = tuple(
+            MediaVariant.from_dict(item)
+            for item in raw_fallbacks
+            if isinstance(item, dict) and isinstance(item.get("url"), str) and item.get("url")
+        )
         return cls(
             kind=value["kind"],
             url=value["url"],
@@ -28,6 +62,7 @@ class MediaAsset:
             height=value.get("height"),
             file_id=value.get("file_id"),
             referer=value.get("referer"),
+            fallback_variants=fallbacks,
         )
 
 

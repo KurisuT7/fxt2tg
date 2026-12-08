@@ -193,11 +193,17 @@ Both `/ingest` and `/fxt2tg/ingest` are accepted. Valid requests return `202 Acc
 and deliver a silent preview draft to `OWNER_ID`. Pass `"mode": "text"` or `"spoiler": true` in the
 JSON body (or `?mode=text&spoiler=1`) when needed.
 
-### Videos larger than 50 MB
+### Media size limits and videos larger than 50 MB
 
-Telegram's cloud Bot API caps new video uploads at 50 MB. Running the official Telegram Bot API
-server on the same host with `--local` and setting `BOT_API_BASE_URL=http://127.0.0.1:8081/bot`
-raises the video limit to 2000 MB via streamed multipart uploads. See
+Telegram caps photo uploads at 10 MB across both cloud and local Bot API modes, and caps new cloud
+Bot API video/animation uploads at 50 MB. FxT2TG requests the highest quality first and
+automatically falls back through smaller upstream variants when a file exceeds Telegram's limit or
+returns `404`/`410` (X photos `orig` → `4096x4096` → `large` → `medium`, Pixiv `original` →
+`regular` → `small`, and lower-bitrate H.264 MP4 formats for X videos).
+
+Running the official Telegram Bot API server on the same host with `--local` and setting
+`BOT_API_BASE_URL=http://127.0.0.1:8081/bot` raises the video and animation limit to 2000 MB via
+streamed multipart uploads (photos remain subject to Telegram's 10 MB limit). See
 [docs/local-bot-api.md](docs/local-bot-api.md) before switching, as Telegram enforces a `logOut`
 step and a 10-minute cloud re-login cooldown.
 
