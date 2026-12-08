@@ -8,8 +8,8 @@
 
 | 源文件 | 安装包下载 | 导入后需修改项 |
 | --- | --- | --- |
-| [x-silent-ingest.cherri](x-silent-ingest.cherri) | [x-silent-ingest.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-silent-ingest.shortcut) | 编辑快捷指令末尾的「获取 URL 内容」动作，将 `https://example.com/fxt2tg/ingest` 改为你的自建 HTTPS 入库地址。首次运行时弹窗输入一次 `INGEST_TOKEN`，后续自动从本地 `Shortcuts/fxt2tg_token.txt` 静默读取。 |
-| [x-bot-dm.cherri](x-bot-dm.cherri) | [x-bot-dm.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-bot-dm.shortcut) | 将顶部第一条「文本」动作里的 `YourBot` 改为你的 Bot 用户名（不带 `@`）。 |
+| [x-silent-ingest.cherri](x-silent-ingest.cherri) | [x-silent-ingest.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-silent-ingest.shortcut) | 编辑快捷指令末尾的「获取 URL 内容」动作，将 `https://example.com/fxt2tg/ingest` 改为你的自建 HTTPS 入库地址。首次运行时弹窗输入一次 `INGEST_TOKEN`，后续自动从本地 `Shortcuts/fxt2tg_token.txt` 静默读取。送达私聊的预览会附带内联操作按钮，可直接点按整理或发布。 |
+| [x-bot-dm.cherri](x-bot-dm.cherri) | [x-bot-dm.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-bot-dm.shortcut) | 将顶部第一条「文本」动作里的 `YourBot` 改为你的 Bot 用户名（不带 `@`）。生成的私聊预览同样附带内联操作按钮。 |
 | [x-group-bot.cherri](x-group-bot.cherri) | [x-group-bot.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-group-bot.shortcut) | 将顶部第一条「文本」动作里的 `@YourBot` 改为你使用的 `@Bot用户名`。默认剥离域名前缀以阻止 Telegram 输入框弹网页预览；若配合只认完整网址的公共 Bot 使用，删掉剥离域名的两步「替换文本」动作即可。 |
 | [x-clean-copy.cherri](x-clean-copy.cherri) | [x-clean-copy.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-clean-copy.shortcut) | 无需改任何配置，清理 `?` / `#` 尾巴并将 `twitter.com` 统一为 `x.com` 后写入剪贴板。 |
 

@@ -156,7 +156,12 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             await self.service.spoiler(update, context)
 
         send.assert_awaited_once_with(
-            context.bot, 42, self.draft, spoiler=True, local_bot_api=False
+            context.bot,
+            42,
+            self.draft,
+            spoiler=True,
+            local_bot_api=False,
+            reply_markup=self.service._preview_keyboard(self.draft, 42),
         )
         self.assertIsNone(self.service.storage.published_for_status(self.post.status_id))
         self.assertEqual(self.service.storage.find_by_message(42, 101).id, self.draft.id)
@@ -526,7 +531,14 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             AsyncMock(return_value=([SimpleNamespace(message_id=102)], self.post.media)),
         ) as send:
             await self.service.spoiler(spoiler_update, SimpleNamespace(bot=bot))
-        send.assert_awaited_once_with(bot, 99, draft, spoiler=True, local_bot_api=False)
+        send.assert_awaited_once_with(
+            bot,
+            99,
+            draft,
+            spoiler=True,
+            local_bot_api=False,
+            reply_markup=self.service._preview_keyboard(draft, 99),
+        )
         self.assertEqual(self.service.storage.find_by_message(99, 102).owner_id, 99)
         spoiler_message.reply_text.assert_not_awaited()
 
@@ -1073,6 +1085,353 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     await service.telegraph.close()
                     service.storage.close()
 
+
+    def callback_for(
+        self,
+        data: str,
+        *,
+        user_id: int = 42,
+        message_id: int = 100,
+        chat_type: str = "private",
+        has_media_spoiler: bool = False,
+    ):
+        message = SimpleNamespace(
+            chat_id=user_id,
+            message_id=message_id,
+            chat=SimpleNamespace(id=user_id, type=chat_type),
+            has_media_spoiler=has_media_spoiler,
+            edit_reply_markup=AsyncMock(),
+        )
+        query = SimpleNamespace(
+            data=data,
+            message=message,
+            from_user=SimpleNamespace(id=user_id),
+            answer=AsyncMock(),
+        )
+        update = SimpleNamespace(
+            callback_query=query,
+            effective_user=SimpleNamespace(id=user_id),
+            effective_chat=SimpleNamespace(id=user_id, type=chat_type),
+            effective_message=message,
+        )
+        return update, query, message
+
+    @staticmethod
+    def button_callbacks(markup) -> list[str]:
+        return [
+            button.callback_data
+            for row in markup.inline_keyboard
+            for button in row
+            if button.callback_data is not None
+        ]
+
+    @staticmethod
+    def button_labels(markup) -> list[str]:
+        return [button.text for row in markup.inline_keyboard for button in row]
+
+    async def test_application_registers_callback_handler_and_polling_allows_callbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            application = build_application(
+                Config("123:token", 42, "@channel", Path(temp_dir), "https://api.fxtwitter.com")
+            )
+            try:
+                callback_update = Update.de_json(
+                    {
+                        "update_id": 2,
+                        "callback_query": {
+                            "id": "cb-1",
+                            "from": {"id": 42, "is_bot": False, "first_name": "Owner"},
+                            "chat_instance": "ci-1",
+                            "data": "d:p:1",
+                        },
+                    },
+                    application.bot,
+                )
+                self.assertTrue(
+                    any(handler.check_update(callback_update) for handler in application.handlers[0])
+                )
+            finally:
+                await application.post_shutdown(application)
+
+        fake_app = SimpleNamespace(run_polling=unittest.mock.Mock())
+        with (
+            patch("fxt2tg.app.Config.from_env", return_value=Config("123:token", 42, "@channel", Path(self.temp.name), "https://api.fxtwitter.com")),
+            patch("fxt2tg.app.configure_logging"),
+            patch("fxt2tg.app.build_application", return_value=fake_app),
+        ):
+            main([])
+        self.assertIn(
+            "callback_query",
+            fake_app.run_polling.call_args.kwargs["allowed_updates"],
+        )
+
+    async def test_role_aware_keyboard_buttons_and_compact_payloads(self) -> None:
+        self.service.storage.allow_user(99)
+        multi_post = replace(
+            self.post,
+            media=(
+                MediaAsset("photo", "https://pbs.twimg.com/a.jpg", file_id="p1"),
+                MediaAsset("photo", "https://pbs.twimg.com/b.jpg", file_id="p2"),
+            ),
+        )
+        owner_draft = self.service.storage.create_draft(42, multi_post, "clean")
+        guest_draft = self.service.storage.create_draft(99, multi_post, "clean")
+
+        owner_kb = self.service._preview_keyboard(owner_draft, 42)
+        owner_cbs = self.button_callbacks(owner_kb)
+        self.assertEqual(
+            owner_cbs,
+            [
+                f"d:t:{owner_draft.id}",
+                f"d:s:{owner_draft.id}",
+                f"d:c:{owner_draft.id}",
+                f"d:pk:{owner_draft.id}",
+                f"d:p:{owner_draft.id}",
+                f"d:ps:{owner_draft.id}",
+            ],
+        )
+        self.assertTrue(all(len(cb.encode("utf-8")) <= 64 for cb in owner_cbs))
+
+        guest_kb = self.service._preview_keyboard(guest_draft, 99)
+        guest_cbs = self.button_callbacks(guest_kb)
+        self.assertEqual(
+            guest_cbs,
+            [f"d:t:{guest_draft.id}", f"d:s:{guest_draft.id}", f"d:c:{guest_draft.id}"],
+        )
+        self.assertNotIn("发布", "".join(self.button_labels(guest_kb)))
+        self.assertNotIn("选取", "".join(self.button_labels(guest_kb)))
+
+    async def test_callback_access_control_rejects_unlisted_forged_owner_and_foreign_drafts(self) -> None:
+        # Unlisted user
+        update, query, _ = self.callback_for(f"d:t:{self.draft.id}", user_id=99)
+        await self.service.handle_callback(update, SimpleNamespace(bot=AsyncMock()))
+        query.answer.assert_awaited_once_with(text="无权限。", show_alert=True)
+
+        # Allowlisted user forging owner-only callbacks
+        self.service.storage.allow_user(99)
+        guest_draft = self.service.storage.create_draft(99, self.post, "clean")
+        for action in ("p", "ps", "pk", "rp", "rpc", "rps"):
+            update, query, _ = self.callback_for(f"d:{action}:{guest_draft.id}", user_id=99)
+            with patch("fxt2tg.app.send_draft", AsyncMock()) as send:
+                await self.service.handle_callback(update, SimpleNamespace(bot=AsyncMock()))
+            send.assert_not_awaited()
+            query.answer.assert_awaited_once_with(text="无权限。", show_alert=True)
+
+        update, query, _ = self.callback_for(f"d:pi:{guest_draft.id}:1", user_id=99)
+        with patch("fxt2tg.app.send_draft", AsyncMock()) as send:
+            await self.service.handle_callback(update, SimpleNamespace(bot=AsyncMock()))
+        send.assert_not_awaited()
+        query.answer.assert_awaited_once_with(text="无权限。", show_alert=True)
+
+        # Allowlisted user accessing owner's draft ID
+        update, query, _ = self.callback_for(f"d:t:{self.draft.id}", user_id=99)
+        with patch("fxt2tg.app.send_draft", AsyncMock()) as send:
+            await self.service.handle_callback(update, SimpleNamespace(bot=AsyncMock()))
+        send.assert_not_awaited()
+        query.answer.assert_awaited_once_with(text="无权限。", show_alert=True)
+
+    async def test_callback_text_and_spoiler_preserve_mask_and_attach_keyboards(self) -> None:
+        # Tap Text on a masked preview
+        update, query, _ = self.callback_for(
+            f"d:t:{self.draft.id}", user_id=42, message_id=100, has_media_spoiler=True
+        )
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=201)], self.post.media)),
+        ) as send:
+            await self.service.handle_callback(update, SimpleNamespace(bot=AsyncMock()))
+        self.assertTrue(send.await_args.kwargs["spoiler"])
+        self.assertIsNotNone(send.await_args.kwargs["reply_markup"])
+        created = self.service.storage.find_by_message(42, 201)
+        self.assertEqual(created.mode, "text")
+        query.answer.assert_awaited_once_with(text="已生成带正文预览。", show_alert=False)
+
+        # Tap Spoiler
+        update, query, _ = self.callback_for(f"d:s:{self.draft.id}", user_id=42, message_id=100)
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=202)], self.post.media)),
+        ) as send:
+            await self.service.handle_callback(update, SimpleNamespace(bot=AsyncMock()))
+        self.assertTrue(send.await_args.kwargs["spoiler"])
+        self.assertIsNotNone(send.await_args.kwargs["reply_markup"])
+        self.assertTrue(self.service.storage.message_has_spoiler(42, 202))
+        query.answer.assert_awaited_once_with(text="已生成遮罩预览。", show_alert=False)
+
+    async def test_callback_combine_toggle_build_and_cancel_for_allowlisted_user(self) -> None:
+        self.service.storage.allow_user(99)
+        other = Post(
+            "987654321",
+            "https://x.com/c/status/987654321",
+            "第二条",
+            "C",
+            "c",
+            (MediaAsset("photo", "https://pbs.twimg.com/c.jpg", file_id="other-file"),),
+        )
+        d1 = self.service.storage.create_draft(99, self.post, "clean")
+        d2 = self.service.storage.create_draft(99, other, "clean")
+        self.service.storage.map_messages(d1.id, 99, [501], spoiler=True)
+        self.service.storage.map_messages(d2.id, 99, [502], spoiler=False)
+
+        # Toggle first draft
+        u1, q1, m1 = self.callback_for(f"d:c:{d1.id}", user_id=99, message_id=501)
+        await self.service.handle_callback(u1, SimpleNamespace(bot=AsyncMock()))
+        q1.answer.assert_awaited_once_with(text="已选中 1 份预览。", show_alert=False)
+        kb1 = m1.edit_reply_markup.await_args.kwargs["reply_markup"]
+        self.assertIn("已选合并 (1)", self.button_labels(kb1))
+        self.assertNotIn(f"d:cb:{d1.id}", self.button_callbacks(kb1))
+
+        # Toggle second draft -> exposes Build and Cancel buttons
+        u2, q2, m2 = self.callback_for(f"d:c:{d2.id}", user_id=99, message_id=502)
+        await self.service.handle_callback(u2, SimpleNamespace(bot=AsyncMock()))
+        q2.answer.assert_awaited_once_with(
+            text="已选中 2 份预览，可点击「生成合并」。", show_alert=False
+        )
+        kb2 = m2.edit_reply_markup.await_args.kwargs["reply_markup"]
+        self.assertIn(f"d:cb:{d2.id}", self.button_callbacks(kb2))
+        self.assertIn(f"d:cx:{d2.id}", self.button_callbacks(kb2))
+
+        # Tap Build
+        ub, qb, mb = self.callback_for(f"d:cb:{d2.id}", user_id=99, message_id=502)
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(
+                return_value=(
+                    [SimpleNamespace(message_id=601), SimpleNamespace(message_id=602)],
+                    (*self.post.media, *other.media),
+                )
+            ),
+        ) as send:
+            await self.service.handle_callback(ub, SimpleNamespace(bot=AsyncMock()))
+        qb.answer.assert_awaited_once_with(text="已生成合并预览。", show_alert=False)
+        self.assertEqual(self.service.storage.get_combine_selection(99), [])
+        combined = self.service.storage.find_by_message(99, 601)
+        self.assertEqual(combined.posts, (self.post, other))
+        self.assertEqual(combined.media_spoilers, (True, False))
+        self.assertIsNotNone(send.await_args.kwargs["reply_markup"])
+        # Build button removed after clearing selection
+        kb_after = mb.edit_reply_markup.await_args.kwargs["reply_markup"]
+        self.assertNotIn(f"d:cb:{d2.id}", self.button_callbacks(kb_after))
+
+    async def test_callback_pick_menu_and_numbered_item_selection(self) -> None:
+        multi_post = replace(
+            self.post,
+            media=(
+                MediaAsset("photo", "https://pbs.twimg.com/a.jpg", file_id="p1"),
+                MediaAsset("photo", "https://pbs.twimg.com/b.jpg", file_id="p2"),
+                MediaAsset("video", "https://video.twimg.com/c.mp4", file_id="v3"),
+            ),
+        )
+        draft = self.service.storage.create_draft(42, multi_post, "text")
+        self.service.storage.map_messages(draft.id, 42, [300, 301, 302, 303], spoiler=True)
+
+        # Open pick menu on companion control message 303
+        u_open, q_open, m_open = self.callback_for(f"d:pk:{draft.id}", user_id=42, message_id=303)
+        await self.service.handle_callback(u_open, SimpleNamespace(bot=AsyncMock()))
+        pick_kb = m_open.edit_reply_markup.await_args.kwargs["reply_markup"]
+        self.assertEqual(
+            self.button_callbacks(pick_kb),
+            [f"d:pi:{draft.id}:1", f"d:pi:{draft.id}:2", f"d:pi:{draft.id}:3", f"d:bk:{draft.id}"],
+        )
+        q_open.answer.assert_awaited_once_with(text="请选择要提取的媒体序号。", show_alert=False)
+
+        # Pick item 2
+        u_pick, q_pick, m_pick = self.callback_for(f"d:pi:{draft.id}:2", user_id=42, message_id=303)
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=310)], (multi_post.media[1],))),
+        ) as send:
+            await self.service.handle_callback(u_pick, SimpleNamespace(bot=AsyncMock()))
+        picked_draft = send.await_args.args[2]
+        self.assertEqual(picked_draft.post.media, (multi_post.media[1],))
+        self.assertEqual(picked_draft.mode, "text")
+        self.assertTrue(send.await_args.kwargs["spoiler"])
+        self.assertIsNotNone(send.await_args.kwargs["reply_markup"])
+        # Source keyboard restored to main controls
+        restored_kb = m_pick.edit_reply_markup.await_args.kwargs["reply_markup"]
+        self.assertIn(f"d:pk:{draft.id}", self.button_callbacks(restored_kb))
+        q_pick.answer.assert_awaited_once_with(text="已提取第 2 项预览。", show_alert=False)
+
+    async def test_callback_publish_dedupes_updates_keyboard_and_republish_confirms(self) -> None:
+        # Publish via button
+        u_pub, q_pub, m_pub = self.callback_for(f"d:p:{self.draft.id}", user_id=42, message_id=100)
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=900)], self.post.media)),
+        ) as send:
+            await self.service.handle_callback(u_pub, SimpleNamespace(bot=AsyncMock()))
+        # Channel post must NEVER have reply_markup
+        self.assertNotIn("reply_markup", send.await_args.kwargs)
+        self.assertEqual(send.await_args.args[1], "@channel")
+        self.assertTrue(send.await_args.kwargs["silent"])
+        self.assertFalse(send.await_args.kwargs["spoiler"])
+        q_pub.answer.assert_awaited_once_with(text="已静默发布到频道。", show_alert=False)
+
+        # Keyboard now shows Published indicator + Republish button instead of Publish
+        kb_published = m_pub.edit_reply_markup.await_args.kwargs["reply_markup"]
+        self.assertIn(f"d:noop:{self.draft.id}", self.button_callbacks(kb_published))
+        self.assertIn(f"d:rp:{self.draft.id}", self.button_callbacks(kb_published))
+        self.assertNotIn(f"d:p:{self.draft.id}", self.button_callbacks(kb_published))
+
+        # Repeated publish tap is blocked by permanent deduplication
+        u_dup, q_dup, m_dup = self.callback_for(f"d:p:{self.draft.id}", user_id=42, message_id=100)
+        with patch("fxt2tg.app.send_draft", AsyncMock()) as send:
+            await self.service.handle_callback(u_dup, SimpleNamespace(bot=AsyncMock()))
+        send.assert_not_awaited()
+        q_dup.answer.assert_awaited_once_with(
+            text="这条内容已经发布过；如需重发，请点击「重发」。", show_alert=True
+        )
+        m_dup.edit_reply_markup.assert_awaited_once()
+
+        # Tap Republish -> opens confirmation keyboard
+        u_rp, q_rp, m_rp = self.callback_for(f"d:rp:{self.draft.id}", user_id=42, message_id=100)
+        await self.service.handle_callback(u_rp, SimpleNamespace(bot=AsyncMock()))
+        confirm_kb = m_rp.edit_reply_markup.await_args.kwargs["reply_markup"]
+        self.assertEqual(
+            self.button_callbacks(confirm_kb),
+            [f"d:rpc:{self.draft.id}", f"d:rps:{self.draft.id}", f"d:bk:{self.draft.id}"],
+        )
+        q_rp.answer.assert_awaited_once_with(text="请确认是否重发到频道。", show_alert=False)
+
+        # Confirm Spoiler Republish -> posts to channel without reply_markup and records republication
+        u_rps, q_rps, m_rps = self.callback_for(
+            f"d:rps:{self.draft.id}", user_id=42, message_id=100
+        )
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=901)], self.post.media)),
+        ) as send:
+            await self.service.handle_callback(u_rps, SimpleNamespace(bot=AsyncMock()))
+        self.assertNotIn("reply_markup", send.await_args.kwargs)
+        self.assertTrue(send.await_args.kwargs["spoiler"])
+        q_rps.answer.assert_awaited_once_with(text="已重发到频道。", show_alert=False)
+        rows = self.service.storage._connection.execute(
+            "SELECT draft_id, channel_message_ids, has_spoiler FROM republications"
+        ).fetchall()
+        self.assertEqual([tuple(row) for row in rows], [(self.draft.id, "[901]", 1)])
+        # Keyboard returns to Published + Republish
+        kb_after_rp = m_rps.edit_reply_markup.await_args.kwargs["reply_markup"]
+        self.assertIn(f"d:rp:{self.draft.id}", self.button_callbacks(kb_after_rp))
+
+    async def test_ingest_to_owner_attaches_owner_inline_keyboard(self) -> None:
+        bot = AsyncMock()
+        sent = [SimpleNamespace(message_id=555)]
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=(sent, self.post.media)),
+            ) as send_mock,
+        ):
+            from fxt2tg.extractor import PostReference
+
+            await self.service.ingest_to_owner(bot, PostReference("x", self.post.status_id))
+
+        markup = send_mock.await_args.kwargs["reply_markup"]
+        self.assertIsNotNone(markup)
+        cbs = self.button_callbacks(markup)
+        self.assertTrue(any(cb.startswith("d:p:") for cb in cbs))
+        self.assertTrue(any(cb.startswith("d:ps:") for cb in cbs))
 
     def test_cli_version_exits_cleanly_without_env(self) -> None:
         import io

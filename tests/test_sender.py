@@ -7,7 +7,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
-from telegram import InputFile, LinkPreviewOptions
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputFile,
+    LinkPreviewOptions,
+)
 from telegram.request._requestparameter import RequestParameter
 
 from fxt2tg.models import Draft, MediaAsset, Post
@@ -792,6 +797,77 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             LinkPreviewOptions(url="https://telegra.ph/Example-Article-Title-01-01"),
         )
         self.assertIn("Author commentary", kwargs["text"])
+
+    async def test_reply_markup_attaches_to_single_media_text_and_rich_messages(self) -> None:
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("发布", callback_data="d:p:1")]])
+
+        # Single photo
+        bot = FakeBot()
+        await send_draft(bot, 42, draft(), reply_markup=keyboard)
+        self.assertEqual([name for name, _ in bot.calls], ["photo"])
+        self.assertEqual(bot.calls[0][1]["reply_markup"], keyboard)
+
+        # Text-only (multi-chunk attaches only to the last chunk)
+        long_text = "x" * 5000
+        text_only = Draft(
+            1,
+            42,
+            Post("1", "https://x.com/a/status/1", long_text, "A", "a", ()),
+            "text",
+            "pending",
+        )
+        bot = FakeBot()
+        await send_draft(bot, 42, text_only, reply_markup=keyboard)
+        self.assertGreaterEqual(len(bot.calls), 2)
+        for _, kwargs in bot.calls[:-1]:
+            self.assertNotIn("reply_markup", kwargs)
+        self.assertEqual(bot.calls[-1][1]["reply_markup"], keyboard)
+
+        # Rich gallery (5+ landscape photos -> slideshow rich message)
+        rich_media = tuple(
+            MediaAsset(
+                "photo",
+                f"https://pbs.twimg.com/{i}.jpg",
+                width=1600,
+                height=900,
+                file_id=f"rich-in-{i}",
+            )
+            for i in range(5)
+        )
+        rich_draft = replace(draft(), post=replace(draft().post, media=rich_media))
+        bot = FakeBot()
+        messages, cached = await send_draft(bot, 42, rich_draft, reply_markup=keyboard)
+        self.assertEqual([name for name, _ in bot.calls], ["rich"])
+        self.assertEqual(bot.calls[0][1]["reply_markup"], keyboard)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(len(cached), 5)
+
+    async def test_native_album_sends_companion_control_message_and_keeps_file_ids(self) -> None:
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("发布", callback_data="d:p:1")]])
+        album_media = (
+            MediaAsset("photo", "https://pbs.twimg.com/1.jpg", 1000, 1000, file_id="p1"),
+            MediaAsset("photo", "https://pbs.twimg.com/2.jpg", 1000, 1000, file_id="p2"),
+        )
+        album_draft = replace(draft(), post=replace(draft().post, media=album_media))
+
+        # With reply_markup -> sends media_group + companion control message replying to first item
+        bot = FakeBot()
+        messages, cached = await send_draft(bot, 42, album_draft, reply_markup=keyboard)
+        self.assertEqual([name for name, _ in bot.calls], ["media_group", "message"])
+        self.assertNotIn("reply_markup", bot.calls[0][1])
+        control_kwargs = bot.calls[1][1]
+        self.assertEqual(control_kwargs["chat_id"], 42)
+        self.assertEqual(control_kwargs["reply_to_message_id"], messages[0].message_id)
+        self.assertTrue(control_kwargs["disable_notification"])
+        self.assertEqual(control_kwargs["reply_markup"], keyboard)
+        self.assertEqual(len(messages), 3)
+        self.assertEqual([item.file_id for item in cached], ["cached-photo-1", "cached-photo-2"])
+
+        # Without reply_markup (e.g., channel post) -> no companion control message
+        channel_bot = FakeBot()
+        channel_messages, _ = await send_draft(channel_bot, "@channel", album_draft, silent=True)
+        self.assertEqual([name for name, _ in channel_bot.calls], ["media_group"])
+        self.assertEqual(len(channel_messages), 2)
 
 
 if __name__ == "__main__":

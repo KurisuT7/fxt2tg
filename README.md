@@ -74,8 +74,9 @@ fxt2tg
 ```
 
 The bot uses Telegram long polling and requires no inbound public port. Send an X post link in a
-private chat with the bot: it replies with the extracted media and a `❙ Source` link. Reply to that
-preview with `/publish` to post it silently to `CHANNEL_USERNAME`.
+private chat with the bot: it replies with the extracted media, a `❙ Source` link, and inline
+action buttons below the preview. Tap **发布** (or reply to the preview with `/publish`) to post it
+silently to `CHANNEL_USERNAME`.
 
 ### 3. Deploy with systemd (Linux)
 
@@ -111,30 +112,41 @@ sudo systemctl status fxt2tg.service
   Because Telegram's input field does not recognize these strings as URLs, typing or pasting them
   does not trigger an automatic web-page preview box.
 
-### Private chat commands
+### Private chat controls and commands
 
-Available to `OWNER_ID` and allowlisted users:
+Every private preview (including links, commands, and background HTTP ingest) attaches role-aware
+inline action buttons below the message. Because Telegram's `sendMediaGroup` API does not support
+inline keyboards directly, native multi-media albums include a compact companion control message
+(`预览操作`) replying to the album's first item. Channel posts and Guest/Inline replies never include
+inline buttons.
+
+Available to `OWNER_ID` and allowlisted users (via inline buttons or reply-based slash commands):
 
 - Send a link or shorthand directly: generate a clean preview (`media + ❙ Source`).
-- `/text <link>` or reply `/text` to an existing preview: include author link and original post
-  text (or Pixiv title and description).
-- Reply `/spoiler` to an existing preview: generate a copy with media spoiler masks.
-- Reply `/combine` to at least two previews in order, then send `/combine` alone: combine their
-  media and source links into one draft while keeping per-item spoiler masks. Reply `/combine` to a
-  selected preview again to remove it, or send `/combine` with fewer than two items selected to
-  cancel. Reply `/text` to a combined preview to include each post's text.
+- **正文** button, `/text <link>`, or reply `/text` to an existing preview: include author link and
+  original post text (or Pixiv title and description).
+- **加遮罩** button or reply `/spoiler` to an existing preview: generate a copy with media spoiler
+  masks.
+- **合并** button (or reply `/combine` to at least two previews in order, then send `/combine` alone):
+  toggle previews into the combine queue while keeping per-item spoiler masks. Once two or more
+  drafts are selected, **生成合并 (N)** and **取消合并** buttons appear inline; tapping **合并** on an
+  already-selected preview removes it. Tap **正文** (or reply `/text`) on a combined preview to
+  include each post's text.
 - `/help`: show command summary.
 - `/id`: show the caller's numeric Telegram user ID (also available to unlisted users).
 
 Available to `OWNER_ID` only:
 
-- Reply `/pick <index>` to a multi-media preview (1-based): create a standalone preview from that
-  single item.
-- Reply `/publish` to a preview: post it silently to the channel, preserving any spoiler masks on
-  the replied preview.
-- Reply `/publish_spoiler` to a preview: post it silently with media spoilers applied.
-- Reply `/republish` to a previously published preview: explicitly post it to the channel again
-  (for example, after deleting the earlier channel message manually).
+- **选取媒体 (1-N)** button or reply `/pick <index>` to a multi-media preview (1-based): open
+  numbered inline buttons (or pass an index) to create a standalone preview from a single item.
+- **发布** button or reply `/publish` to a preview: post it silently to the channel, preserving any
+  spoiler masks on the preview. After publishing, the keyboard updates to show **已发布** and
+  **重发**.
+- **遮罩发布** button or reply `/publish_spoiler` to a preview: post it silently with media spoilers
+  applied.
+- **重发** button (with explicit confirmation) or reply `/republish` to a previously published
+  preview: explicitly post it to the channel again (for example, after deleting the earlier channel
+  message manually).
 - `/allow <user_id>`, `/revoke <user_id>`, `/allowlist`: manage preview access by numeric user ID.
 
 ### Guest Mode and Inline Mode

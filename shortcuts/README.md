@@ -10,8 +10,8 @@ bundles are published on [GitHub Releases](https://github.com/KurisuT7/fxt2tg/re
 
 | Source file | Release asset | Configuration needed after import |
 | --- | --- | --- |
-| [x-silent-ingest.cherri](x-silent-ingest.cherri) | [x-silent-ingest.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-silent-ingest.shortcut) | Edit the final **Get Contents of URL** action to your HTTPS ingest URL (`https://example.com/fxt2tg/ingest`). On first run, paste your `INGEST_TOKEN`; it is stored locally at `Shortcuts/fxt2tg_token.txt`. |
-| [x-bot-dm.cherri](x-bot-dm.cherri) | [x-bot-dm.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-bot-dm.shortcut) | Edit the first **Text** action (`YourBot`) to your bot's username without `@`. |
+| [x-silent-ingest.cherri](x-silent-ingest.cherri) | [x-silent-ingest.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-silent-ingest.shortcut) | Edit the final **Get Contents of URL** action to your HTTPS ingest URL (`https://example.com/fxt2tg/ingest`). On first run, paste your `INGEST_TOKEN`; it is stored locally at `Shortcuts/fxt2tg_token.txt`. Delivered private previews include inline action buttons for one-tap curation and publishing. |
+| [x-bot-dm.cherri](x-bot-dm.cherri) | [x-bot-dm.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-bot-dm.shortcut) | Edit the first **Text** action (`YourBot`) to your bot's username without `@`. Returned previews include inline action buttons. |
 | [x-group-bot.cherri](x-group-bot.cherri) | [x-group-bot.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-group-bot.shortcut) | Edit the first **Text** action (`@YourBot`) to your bot's `@username`. If using a third-party bot that requires a full `https://x.com/...` URL, remove the domain-stripping `Replace Text` actions. |
 | [x-clean-copy.cherri](x-clean-copy.cherri) | [x-clean-copy.shortcut](https://github.com/KurisuT7/fxt2tg/releases/latest/download/x-clean-copy.shortcut) | None. Strips query/hash tails, normalizes `twitter.com` to `x.com`, and copies to the clipboard. |
 
