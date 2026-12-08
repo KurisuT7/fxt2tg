@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Pixiv ugoira (animated artwork) support across DM previews, `/text`, `/spoiler`, `/combine`,
+  `/publish`, Guest Mode, Inline Mode, and background HTTP ingest via local `ffmpeg` H.264 MP4
+  conversion with safe ZIP extraction, bounded concurrency, and SQLite `file_id` caching.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

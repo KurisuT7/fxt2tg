@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html import unescape
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -10,7 +10,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import httpx
 
 from . import __version__
-from .models import MediaAsset, Post
+from .models import MediaAsset, Post, UgoiraFrame, UgoiraMeta
 from .telegraph import TelegraphClient, TelegraphError, parse_article
 
 _STATUS_RE = re.compile(
@@ -216,43 +216,94 @@ def _plain_text(value: object) -> str:
 def parse_pixiv_post(
     artwork_id: str,
     detail_payload: dict[str, object],
-    pages_payload: dict[str, object],
+    pages_payload: dict[str, object] | None = None,
+    *,
+    ugoira_payload: dict[str, object] | None = None,
 ) -> Post:
     detail = detail_payload.get("body")
-    pages = pages_payload.get("body")
-    if (
-        detail_payload.get("error") is not False
-        or pages_payload.get("error") is not False
-        or not isinstance(detail, dict)
-        or not isinstance(pages, list)
-    ):
+    if detail_payload.get("error") is not False or not isinstance(detail, dict):
         raise ExtractError("Pixiv could not read this artwork")
 
-    if detail.get("illustType") == 2:
-        raise UnsupportedContentError("Pixiv ugoira is not supported")
-    if detail.get("illustType") not in (0, 1):
-        raise ExtractError("Pixiv returned an unsupported artwork type")
-
+    illust_type = detail.get("illustType")
     media: list[MediaAsset] = []
-    for raw in pages:
-        if not isinstance(raw, dict):
-            continue
-        urls = raw.get("urls")
-        if not isinstance(urls, dict):
-            continue
-        original = urls.get("original")
-        if isinstance(original, str) and original:
-            media.append(
-                MediaAsset(
-                    "photo",
-                    original,
-                    _positive_int(raw.get("width")),
-                    _positive_int(raw.get("height")),
-                    referer="https://www.pixiv.net/",
-                )
+    if illust_type == 2:
+        ugoira = ugoira_payload.get("body") if isinstance(ugoira_payload, dict) else None
+        if (
+            not isinstance(ugoira_payload, dict)
+            or ugoira_payload.get("error") is not False
+            or not isinstance(ugoira, dict)
+        ):
+            raise ExtractError("Pixiv could not read ugoira metadata")
+
+        original_src = ugoira.get("originalSrc")
+        fallback_src = ugoira.get("src")
+        primary_url = (
+            original_src
+            if isinstance(original_src, str) and original_src
+            else fallback_src
+            if isinstance(fallback_src, str) and fallback_src
+            else None
+        )
+        if not primary_url:
+            raise ExtractError("Pixiv returned no ugoira archive URL")
+        fallback_url = (
+            fallback_src
+            if isinstance(fallback_src, str) and fallback_src and fallback_src != primary_url
+            else None
+        )
+
+        raw_frames = ugoira.get("frames")
+        if not isinstance(raw_frames, list) or not raw_frames:
+            raise ExtractError("Pixiv returned invalid ugoira frame metadata")
+        frames: list[UgoiraFrame] = []
+        for raw_frame in raw_frames:
+            if not isinstance(raw_frame, dict):
+                raise ExtractError("Pixiv returned invalid ugoira frame metadata")
+            filename = raw_frame.get("file")
+            delay = _positive_int(raw_frame.get("delay"))
+            if not isinstance(filename, str) or not filename or delay is None:
+                raise ExtractError("Pixiv returned invalid ugoira frame metadata")
+            frames.append(UgoiraFrame(file=filename, delay=delay))
+
+        media.append(
+            MediaAsset(
+                "animation",
+                primary_url,
+                _positive_int(detail.get("width")),
+                _positive_int(detail.get("height")),
+                referer="https://www.pixiv.net/",
+                ugoira=UgoiraMeta(frames=tuple(frames), fallback_url=fallback_url),
             )
-    if not media:
-        raise ExtractError("Pixiv returned no downloadable images")
+        )
+    elif illust_type in (0, 1):
+        pages = pages_payload.get("body") if isinstance(pages_payload, dict) else None
+        if (
+            not isinstance(pages_payload, dict)
+            or pages_payload.get("error") is not False
+            or not isinstance(pages, list)
+        ):
+            raise ExtractError("Pixiv could not read this artwork")
+        for raw in pages:
+            if not isinstance(raw, dict):
+                continue
+            urls = raw.get("urls")
+            if not isinstance(urls, dict):
+                continue
+            original = urls.get("original")
+            if isinstance(original, str) and original:
+                media.append(
+                    MediaAsset(
+                        "photo",
+                        original,
+                        _positive_int(raw.get("width")),
+                        _positive_int(raw.get("height")),
+                        referer="https://www.pixiv.net/",
+                    )
+                )
+        if not media:
+            raise ExtractError("Pixiv returned no downloadable images")
+    else:
+        raise ExtractError("Pixiv returned an unsupported artwork type")
 
     title = str(detail.get("title") or detail.get("illustTitle") or "").strip()
     description = _plain_text(detail.get("description") or detail.get("illustComment"))
@@ -314,11 +365,17 @@ class FxTwitterClient:
 
 
 class PixivClient:
-    def __init__(self, *, timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        *,
+        timeout: float = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self._client = httpx.AsyncClient(
             base_url="https://www.pixiv.net",
             timeout=httpx.Timeout(timeout),
             follow_redirects=True,
+            transport=transport,
             headers={
                 "User-Agent": f"FxT2TG/{__version__} (+Telegram bot)",
                 "Referer": "https://www.pixiv.net/",
@@ -331,20 +388,41 @@ class PixivClient:
     async def get_post(self, artwork_id: str) -> Post:
         try:
             detail_response = await self._client.get(f"/ajax/illust/{artwork_id}")
-            pages_response = await self._client.get(f"/ajax/illust/{artwork_id}/pages")
             detail_response.raise_for_status()
-            pages_response.raise_for_status()
             detail_payload = detail_response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ExtractError("Could not reach Pixiv") from exc
+        if not isinstance(detail_payload, dict):
+            raise ExtractError("Pixiv returned an invalid response")
+
+        detail = detail_payload.get("body")
+        if detail_payload.get("error") is not False or not isinstance(detail, dict):
+            raise ExtractError("Pixiv could not read this artwork")
+
+        if detail.get("illustType") == 2:
+            try:
+                ugoira_response = await self._client.get(f"/ajax/illust/{artwork_id}/ugoira_meta")
+                ugoira_response.raise_for_status()
+                ugoira_payload = ugoira_response.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                raise ExtractError("Could not reach Pixiv") from exc
+            if not isinstance(ugoira_payload, dict):
+                raise ExtractError("Pixiv returned an invalid response")
+            return parse_pixiv_post(artwork_id, detail_payload, ugoira_payload=ugoira_payload)
+
+        try:
+            pages_response = await self._client.get(f"/ajax/illust/{artwork_id}/pages")
+            pages_response.raise_for_status()
             pages_payload = pages_response.json()
         except (httpx.HTTPError, ValueError) as exc:
             raise ExtractError("Could not reach Pixiv") from exc
-        if not isinstance(detail_payload, dict) or not isinstance(pages_payload, dict):
+        if not isinstance(pages_payload, dict):
             raise ExtractError("Pixiv returned an invalid response")
         return parse_pixiv_post(artwork_id, detail_payload, pages_payload)
 
 
 def with_file_ids(media: Iterable[MediaAsset], file_ids: Iterable[str]) -> tuple[MediaAsset, ...]:
     return tuple(
-        MediaAsset(item.kind, item.url, item.width, item.height, file_id, item.referer)
+        replace(item, file_id=file_id)
         for item, file_id in zip(media, file_ids, strict=True)
     )

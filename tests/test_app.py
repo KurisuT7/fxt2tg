@@ -12,9 +12,10 @@ from telegram.error import BadRequest
 from fxt2tg import __version__
 from fxt2tg.app import FxT2TGBot, build_application, main
 from fxt2tg.config import Config
-from fxt2tg.extractor import UnsupportedContentError
-from fxt2tg.models import MediaAsset, Post
+from fxt2tg.extractor import PostReference, UnsupportedContentError
+from fxt2tg.models import MediaAsset, Post, UgoiraFrame, UgoiraMeta
 from fxt2tg.sender import SendError
+from fxt2tg.ugoira import FfmpegNotFoundError, UgoiraError
 
 
 class AppTests(unittest.IsolatedAsyncioTestCase):
@@ -116,22 +117,96 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         get_post.assert_awaited_once_with("10000001")
         create_and_send.assert_awaited_once_with(update, context, self.post, "clean")
 
-    async def test_pixiv_ugoira_returns_specific_message(self) -> None:
-        message = SimpleNamespace(
-            text="https://www.pixiv.net/artworks/123",
-            reply_text=AsyncMock(),
+    async def test_pixiv_ugoira_dm_caches_file_id_and_reuses_on_second_request(self) -> None:
+        ugoira_asset = MediaAsset(
+            "animation",
+            "https://i.pximg.net/orig.zip",
+            width=800,
+            height=600,
+            referer="https://www.pixiv.net/",
+            ugoira=UgoiraMeta(
+                frames=(UgoiraFrame("000000.jpg", 100),),
+                fallback_url="https://i.pximg.net/small.zip",
+            ),
         )
-        update = SimpleNamespace(
-            effective_user=SimpleNamespace(id=42),
-            effective_chat=SimpleNamespace(id=42, type="private"),
-            effective_message=message,
+        ugoira_post = Post(
+            "pixiv:10000002",
+            "https://www.pixiv.net/artworks/10000002",
+            "Animated Artwork",
+            "Artist",
+            "",
+            (ugoira_asset,),
         )
+        update, message = self.update_for(text="https://www.pixiv.net/artworks/10000002")
+        context = SimpleNamespace(bot=AsyncMock())
+        cached_asset = replace(ugoira_asset, file_id="ugoira-tg-file-id")
+        send_mock = AsyncMock(return_value=([SimpleNamespace(message_id=401)], (cached_asset,)))
+
+        with (
+            patch.object(self.service.pixiv, "get_post", AsyncMock(return_value=ugoira_post)),
+            patch("fxt2tg.app.send_draft", send_mock),
+        ):
+            await self.service.preview_link(update, context)
+
+        first_draft = send_mock.await_args.args[2]
+        self.assertIsNone(first_draft.post.media[0].file_id)
+        cached = self.service.storage.get_ugoira_cache("pixiv:10000002")
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached.file_id, "ugoira-tg-file-id")
+        self.assertEqual((cached.width, cached.height), (800, 600))
+        message.reply_text.assert_not_awaited()
+
+        # Second request hydrates cached file_id before send_draft so conversion is skipped.
+        send_mock.reset_mock()
+        with (
+            patch.object(self.service.pixiv, "get_post", AsyncMock(return_value=ugoira_post)),
+            patch("fxt2tg.app.send_draft", send_mock),
+        ):
+            await self.service.preview_link(update, context)
+
+        second_draft = send_mock.await_args.args[2]
+        self.assertEqual(second_draft.post.media[0].file_id, "ugoira-tg-file-id")
+
+    async def test_pixiv_ugoira_missing_ffmpeg_returns_clear_error_and_deletes_draft(self) -> None:
+        ugoira_post = Post(
+            "pixiv:10000003",
+            "https://www.pixiv.net/artworks/10000003",
+            "Animated Artwork",
+            "Artist",
+            "",
+            (
+                MediaAsset(
+                    "animation",
+                    "https://i.pximg.net/orig.zip",
+                    800,
+                    600,
+                    referer="https://www.pixiv.net/",
+                    ugoira=UgoiraMeta(frames=(UgoiraFrame("000000.jpg", 100),)),
+                ),
+            ),
+        )
+        update, message = self.update_for(text="https://www.pixiv.net/artworks/10000003")
+        context = SimpleNamespace(bot=AsyncMock())
+
+        with (
+            patch.object(self.service.pixiv, "get_post", AsyncMock(return_value=ugoira_post)),
+            patch("fxt2tg.app.send_draft", AsyncMock(side_effect=FfmpegNotFoundError("no ffmpeg"))),
+        ):
+            await self.service.preview_link(update, context)
+
+        message.reply_text.assert_awaited_once_with(
+            "服务器未安装 ffmpeg，无法转换 Pixiv 动图（ugoira）。"
+        )
+        self.assertIsNone(self.service.storage.get_ugoira_cache("pixiv:10000003"))
+
+    async def test_unsupported_content_error_still_returns_notice(self) -> None:
+        update, message = self.update_for(text="https://www.pixiv.net/artworks/123")
         context = SimpleNamespace(bot=object())
 
         with patch.object(
             self.service.pixiv,
             "get_post",
-            AsyncMock(side_effect=UnsupportedContentError("Pixiv ugoira is not supported")),
+            AsyncMock(side_effect=UnsupportedContentError("unsupported")),
         ):
             await self.service.preview_link(update, context)
 
@@ -1084,6 +1159,142 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(buf.getvalue().strip(), __version__)
+
+    async def test_guest_and_inline_ugoira_use_sqlite_cache_and_fallback_on_timeout(self) -> None:
+        ugoira_asset = MediaAsset(
+            "animation",
+            "https://i.pximg.net/orig.zip",
+            width=640,
+            height=480,
+            referer="https://www.pixiv.net/",
+            ugoira=UgoiraMeta(frames=(UgoiraFrame("000000.jpg", 100),)),
+        )
+        ugoira_post = Post(
+            "pixiv:10000004",
+            "https://www.pixiv.net/artworks/10000004",
+            "Ugoira",
+            "Artist",
+            "",
+            (ugoira_asset,),
+        )
+        cached_asset = replace(ugoira_asset, file_id="ugoira-file-4")
+
+        # 1. Guest Mode cache miss: stages once, caches file_id, deletes staging message.
+        bot = AsyncMock()
+        bot.username = "testbot"
+        guest_msg = SimpleNamespace(
+            guest_query_id="gq-1",
+            text="@testbot https://www.pixiv.net/artworks/10000004",
+            caption=None,
+            from_user=SimpleNamespace(id=42),
+            sender_chat=None,
+            reply_to_message=None,
+        )
+        send_mock = AsyncMock(return_value=([SimpleNamespace(message_id=601)], (cached_asset,)))
+        with (
+            patch.object(self.service.pixiv, "get_post", AsyncMock(return_value=ugoira_post)),
+            patch("fxt2tg.app.send_draft", send_mock),
+        ):
+            await self.service.guest_preview(
+                SimpleNamespace(guest_message=guest_msg), SimpleNamespace(bot=bot)
+            )
+        send_mock.assert_awaited_once()
+        bot.delete_message.assert_awaited_once_with(42, 601)
+        guest_result = bot.answer_guest_query.await_args.args[1]
+        self.assertEqual(guest_result.type, "mpeg4_gif")
+        self.assertEqual(guest_result.mpeg4_file_id, "ugoira-file-4")
+
+        # 2. Guest Mode cache hit: answers immediately without staging.
+        bot.reset_mock()
+        send_mock.reset_mock()
+        with (
+            patch.object(self.service.pixiv, "get_post", AsyncMock(return_value=ugoira_post)),
+            patch("fxt2tg.app.send_draft", send_mock),
+        ):
+            await self.service.guest_preview(
+                SimpleNamespace(guest_message=guest_msg), SimpleNamespace(bot=bot)
+            )
+        send_mock.assert_not_awaited()
+        bot.delete_message.assert_not_awaited()
+        guest_result = bot.answer_guest_query.await_args.args[1]
+        self.assertEqual(guest_result.type, "mpeg4_gif")
+        self.assertEqual(guest_result.mpeg4_file_id, "ugoira-file-4")
+
+        # 3. Inline Mode cache hit: returns CachedMpeg4Gif + clean link without staging.
+        inline_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query="https://www.pixiv.net/artworks/10000004",
+            answer=AsyncMock(),
+        )
+        with (
+            patch.object(self.service.pixiv, "get_post", AsyncMock(return_value=ugoira_post)),
+            patch("fxt2tg.app.send_draft", send_mock),
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=bot)
+            )
+        send_mock.assert_not_awaited()
+        results = inline_query.answer.await_args.args[0]
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0].type, "mpeg4_gif")
+        self.assertEqual(results[0].mpeg4_file_id, "ugoira-file-4")
+        self.assertEqual(results[1].id, "link:pixiv:10000004")
+
+        # 4. Inline Mode cold conversion timeout falls back cleanly to clean link only.
+        uncached_post = replace(ugoira_post, status_id="pixiv:10000005")
+        inline_query_2 = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query="https://www.pixiv.net/artworks/10000005",
+            answer=AsyncMock(),
+        )
+        with (
+            patch.object(self.service.pixiv, "get_post", AsyncMock(return_value=uncached_post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(side_effect=UgoiraError("ffmpeg conversion timed out")),
+            ) as slow_send,
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=inline_query_2), SimpleNamespace(bot=bot)
+            )
+        self.assertIn("ugoira_timeout", slow_send.await_args.kwargs)
+        fallback_results = inline_query_2.answer.await_args.args[0]
+        self.assertEqual(len(fallback_results), 1)
+        self.assertEqual(fallback_results[0].id, "link:pixiv:10000005")
+
+    async def test_ingest_to_owner_delivers_ugoira_and_populates_cache(self) -> None:
+        ugoira_asset = MediaAsset(
+            "animation",
+            "https://i.pximg.net/orig.zip",
+            width=640,
+            height=480,
+            referer="https://www.pixiv.net/",
+            ugoira=UgoiraMeta(frames=(UgoiraFrame("000000.jpg", 100),)),
+        )
+        ugoira_post = Post(
+            "pixiv:10000006",
+            "https://www.pixiv.net/artworks/10000006",
+            "Ugoira",
+            "Artist",
+            "",
+            (ugoira_asset,),
+        )
+        cached_asset = replace(ugoira_asset, file_id="ugoira-ingest-file")
+        bot = AsyncMock()
+        send_mock = AsyncMock(return_value=([SimpleNamespace(message_id=701)], (cached_asset,)))
+
+        with (
+            patch.object(self.service.pixiv, "get_post", AsyncMock(return_value=ugoira_post)),
+            patch("fxt2tg.app.send_draft", send_mock),
+        ):
+            await self.service.ingest_to_owner(bot, PostReference("pixiv", "10000006"))
+
+        send_mock.assert_awaited_once()
+        self.assertTrue(send_mock.await_args.kwargs["silent"])
+        self.assertEqual(
+            self.service.storage.get_ugoira_cache("pixiv:10000006").file_id,
+            "ugoira-ingest-file",
+        )
 
 
 if __name__ == "__main__":

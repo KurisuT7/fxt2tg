@@ -10,7 +10,8 @@
 
 - 在 [@BotFather](https://t.me/BotFather) 创建 Bot 后取得的 `BOT_TOKEN`；
 - 目标 Telegram 频道，且已将该 Bot 设为频道管理员并开启**发布消息**权限；
-- 管理员本人的数字 Telegram 用户 ID（`OWNER_ID`）。Bot 启动后，任何人都可以在私聊发送 `/id` 查看自己的数字 ID。
+- 管理员本人的数字 Telegram 用户 ID（`OWNER_ID`）。Bot 启动后，任何人都可以在私聊发送 `/id` 查看自己的数字 ID；
+- 可选：如需解析并发布 Pixiv 动图（ugoira），请在主机 `PATH` 中安装 `ffmpeg`。静态 Pixiv 插画与所有 X 帖子不依赖 `ffmpeg`。
 
 按需在 BotFather 中开启以下附加模式：
 
@@ -116,7 +117,7 @@ sudo systemctl status fxt2tg.service
 
 - 纯文本帖展示作者、正文与 `❙ Source`；手机端估算超过约 6 行的正文自动收进可展开引用块（`<blockquote expandable>`）。
 - X 长文（Article，通过原推 `/status/<id>` 链接解析）自动转换并缓存为 Telegraph 页面，在私聊预览、访客回复与频道发布中直接展示 Instant View 卡片；超长文章自动分页串联。
-- X 的 GIF 按 Telegram 动画发送。不超过两行的照片与视频使用原生相册；超过两行或混有动画的多媒体自动转为 Bot API 10.3 富媒体消息（`slideshow` 翻页或 `collage`，单条最多 50 项，超出自动分条）。
+- X 的 GIF 与 Pixiv 动图（ugoira）均按 Telegram 动画发送。Pixiv 动图帧压缩包通过本机 `ffmpeg` 转换为静音 H.264 MP4，并将 Telegram `file_id` 缓存在 SQLite 中，重复预览、`/spoiler`、`/combine`、`/publish`、访客模式与内联模式会直接复用缓存而无需重新下载或转码。不超过两行的照片与视频使用原生相册；超过两行或混有动画的多媒体自动转为 Bot API 10.3 富媒体消息（`slideshow` 翻页或 `collage`，单条最多 50 项，超出自动分条）。
 - 普通 `/publish` 按来源 ID 跨重启永久去重，手动删除频道消息不会清除记录；确需重发时请使用 `/republish`。
 
 ## 可选集成
@@ -167,7 +168,7 @@ Telegram 云端 Bot API 的新视频上传上限为 50 MB。在同一台机器�
 ## 数据流向与使用边界
 
 - X 帖子元数据请求 `FX_API_BASE`（默认由 [FxEmbed](https://github.com/FxEmbed/FxEmbed) 提供）；Pixiv 作品信息与原图请求 `www.pixiv.net` 和 `i.pximg.net`；X 长文在 `telegra.ph` 生成不公开列表页；预览与频道消息上传至 Telegram。
-- 下载的媒体文件存放在系统临时目录，每次发送尝试结束后自动删除。`DATA_DIR/fxt2tg.sqlite3` 持久化白名单、预览草稿、消息映射、发布去重记录与 Telegraph 令牌缓存；`BOT_TOKEN` 与 `INGEST_TOKEN` 仅从环境变量读取，不写入数据库。
+- 下载的媒体文件与动图临时帧存放在系统临时目录，每次发送尝试结束后自动删除。`DATA_DIR/fxt2tg.sqlite3` 持久化白名单、预览草稿、消息映射、发布去重记录、Pixiv 动图 `file_id` 缓存与 Telegraph 令牌缓存；`BOT_TOKEN` 与 `INGEST_TOKEN` 仅从环境变量读取，不写入数据库。
 - 单独的 `https://x.com/i/article/<id>` 链接无法直接由上游帖子接口反查，请使用原推文的 `/status/<id>` 链接。
 - 请勿让多个运行实例共用同一个 `BOT_TOKEN` 同时轮询。
 

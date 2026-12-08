@@ -7,6 +7,7 @@ import httpx
 from fxt2tg.extractor import (
     ExtractError,
     FxTwitterClient,
+    PixivClient,
     PostReference,
     extract_post_reference,
     extract_status_id,
@@ -14,6 +15,7 @@ from fxt2tg.extractor import (
     parse_pixiv_post,
     parse_post,
 )
+from fxt2tg.models import UgoiraFrame, UgoiraMeta
 from fxt2tg.storage import Storage
 from fxt2tg.telegraph import TelegraphClient
 
@@ -272,12 +274,59 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual((post.media[0].width, post.media[0].height), (2048, 2720))
         self.assertEqual(post.media[0].referer, "https://www.pixiv.net/")
 
-    def test_parse_pixiv_post_rejects_ugoira(self) -> None:
+    def test_parse_pixiv_post_parses_ugoira_metadata(self) -> None:
+        post = parse_pixiv_post(
+            "10000002",
+            {
+                "error": False,
+                "body": {
+                    "illustType": 2,
+                    "title": "Animated Artwork",
+                    "description": "Looping scene",
+                    "userName": "Example Artist",
+                    "width": 800,
+                    "height": 600,
+                },
+            },
+            ugoira_payload={
+                "error": False,
+                "body": {
+                    "src": "https://i.pximg.net/img-zip-ugoira/10000002_ugoira600x600.zip",
+                    "originalSrc": "https://i.pximg.net/img-zip-ugoira/10000002_ugoira1920x1080.zip",
+                    "frames": [
+                        {"file": "000000.jpg", "delay": 100},
+                        {"file": "000001.jpg", "delay": 50},
+                    ],
+                },
+            },
+        )
+
+        self.assertEqual(post.status_id, "pixiv:10000002")
+        self.assertEqual(post.source_url, "https://www.pixiv.net/artworks/10000002")
+        self.assertEqual(post.author_name, "Example Artist")
+        self.assertEqual(post.text, "Animated Artwork\n\nLooping scene")
+        self.assertEqual(len(post.media), 1)
+        asset = post.media[0]
+        self.assertEqual(asset.kind, "animation")
+        self.assertEqual(
+            asset.url, "https://i.pximg.net/img-zip-ugoira/10000002_ugoira1920x1080.zip"
+        )
+        self.assertEqual((asset.width, asset.height), (800, 600))
+        self.assertEqual(asset.referer, "https://www.pixiv.net/")
+        self.assertEqual(
+            asset.ugoira,
+            UgoiraMeta(
+                frames=(UgoiraFrame("000000.jpg", 100), UgoiraFrame("000001.jpg", 50)),
+                fallback_url="https://i.pximg.net/img-zip-ugoira/10000002_ugoira600x600.zip",
+            ),
+        )
+
+    def test_parse_pixiv_post_rejects_invalid_ugoira_metadata(self) -> None:
         with self.assertRaisesRegex(ExtractError, "ugoira"):
             parse_pixiv_post(
                 "123",
                 {"error": False, "body": {"illustType": 2}},
-                {"error": False, "body": []},
+                ugoira_payload={"error": False, "body": {"originalSrc": "https://i.pximg.net/a.zip", "frames": []}},
             )
 
     def test_parse_post_formats_article_with_optional_extra_text(self) -> None:
@@ -359,6 +408,56 @@ class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
                 await fx.close()
                 await telegraph.close()
                 storage.close()
+
+
+class PixivClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pixiv_client_fetches_ugoira_meta_instead_of_pages_for_ugoira(self) -> None:
+        requested_paths: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requested_paths.append(request.url.path)
+            if request.url.path == "/ajax/illust/10000002":
+                return httpx.Response(
+                    200,
+                    json={
+                        "error": False,
+                        "body": {
+                            "illustType": 2,
+                            "title": "Ugoira Title",
+                            "description": "",
+                            "userName": "Artist",
+                            "width": 640,
+                            "height": 480,
+                        },
+                    },
+                )
+            if request.url.path == "/ajax/illust/10000002/ugoira_meta":
+                return httpx.Response(
+                    200,
+                    json={
+                        "error": False,
+                        "body": {
+                            "src": "https://i.pximg.net/small.zip",
+                            "originalSrc": "https://i.pximg.net/orig.zip",
+                            "frames": [{"file": "000000.jpg", "delay": 80}],
+                        },
+                    },
+                )
+            return httpx.Response(404)
+
+        client = PixivClient(transport=httpx.MockTransport(handler))
+        try:
+            post = await client.get_post("10000002")
+        finally:
+            await client.close()
+
+        self.assertEqual(
+            requested_paths,
+            ["/ajax/illust/10000002", "/ajax/illust/10000002/ugoira_meta"],
+        )
+        self.assertEqual(post.media[0].kind, "animation")
+        self.assertEqual(post.media[0].url, "https://i.pximg.net/orig.zip")
+        self.assertEqual(post.media[0].ugoira.fallback_url, "https://i.pximg.net/small.zip")
 
 
 if __name__ == "__main__":

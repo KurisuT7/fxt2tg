@@ -3,8 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from fxt2tg.models import MediaAsset, Post
-from fxt2tg.storage import Storage
+from fxt2tg.models import MediaAsset, Post, UgoiraFrame, UgoiraMeta
+from fxt2tg.storage import CachedUgoira, Storage
 
 
 class StorageTests(unittest.TestCase):
@@ -280,6 +280,48 @@ class StorageTests(unittest.TestCase):
             self.assertIsNone(legacy.get_draft(1).post.article_url)
         finally:
             legacy.close()
+
+    def test_ugoira_cache_and_ugoira_metadata_persist_across_reopen(self) -> None:
+        self.assertIsNone(self.storage.get_ugoira_cache("pixiv:10000002"))
+        self.storage.set_ugoira_cache(
+            "pixiv:10000002", "ugoira-file-1", width=800, height=600
+        )
+        ugoira_post = Post(
+            "pixiv:10000002",
+            "https://www.pixiv.net/artworks/10000002",
+            "Animated",
+            "Artist",
+            "",
+            (
+                MediaAsset(
+                    "animation",
+                    "https://i.pximg.net/orig.zip",
+                    800,
+                    600,
+                    referer="https://www.pixiv.net/",
+                    ugoira=UgoiraMeta(
+                        frames=(UgoiraFrame("000000.jpg", 100),),
+                        fallback_url="https://i.pximg.net/small.zip",
+                    ),
+                ),
+            ),
+        )
+        draft = self.storage.create_draft(42, ugoira_post, "clean")
+        self.storage.close()
+        self.storage = Storage(Path(self.temp.name) / "db.sqlite3")
+
+        self.assertEqual(
+            self.storage.get_ugoira_cache("pixiv:10000002"),
+            CachedUgoira(file_id="ugoira-file-1", width=800, height=600),
+        )
+        loaded = self.storage.get_draft(draft.id)
+        self.assertEqual(loaded.post.media[0].ugoira, ugoira_post.media[0].ugoira)
+
+        self.storage.set_ugoira_cache("pixiv:10000002", "ugoira-file-2", width=640, height=480)
+        self.assertEqual(
+            self.storage.get_ugoira_cache("pixiv:10000002"),
+            CachedUgoira(file_id="ugoira-file-2", width=640, height=480),
+        )
 
 
 if __name__ == "__main__":

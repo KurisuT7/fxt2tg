@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 from contextlib import AsyncExitStack, ExitStack, suppress
+from dataclasses import replace
 from html import escape
 from pathlib import Path
 from urllib.parse import urlparse
@@ -28,6 +29,7 @@ from .render import (
     should_use_slideshow,
     text_messages,
 )
+from .ugoira import FFMPEG_TIMEOUT_SECONDS, convert_ugoira_to_mp4
 
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 LOCAL_MAX_VIDEO_BYTES = 2_000_000_000
@@ -93,6 +95,7 @@ async def send_draft(
     silent: bool = False,
     spoiler: bool = False,
     local_bot_api: bool = False,
+    ugoira_timeout: float | None = None,
 ) -> tuple[list[Message], tuple[MediaAsset, ...]]:
     messages: list[Message] = []
     posts = draft.posts
@@ -155,7 +158,7 @@ async def send_draft(
                 )
 
         async with AsyncExitStack() as stack:
-            paths: list[Path] | None = None
+            paths: list[Path | None] | None = None
             if not all(item.file_id for item in media):
                 client = await stack.enter_async_context(
                     httpx.AsyncClient(
@@ -167,8 +170,25 @@ async def send_draft(
                 temp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="fxt2tg-"))
                 paths = []
                 for index, asset in enumerate(media):
+                    if asset.file_id:
+                        paths.append(None)
+                        continue
                     path = Path(temp_dir) / f"media-{index}{_temporary_suffix(asset)}"
-                    await _download(client, asset, path, local_bot_api=local_bot_api)
+                    if asset.ugoira is not None:
+                        limit = LOCAL_MAX_VIDEO_BYTES if local_bot_api else MAX_DOWNLOAD_BYTES
+                        await convert_ugoira_to_mp4(
+                            client,
+                            asset,
+                            path,
+                            max_bytes=limit,
+                            timeout=(
+                                ugoira_timeout
+                                if ugoira_timeout is not None
+                                else FFMPEG_TIMEOUT_SECONDS
+                            ),
+                        )
+                    else:
+                        await _download(client, asset, path, local_bot_api=local_bot_api)
                     paths.append(path)
             if rich:
                 file_ids = []
@@ -205,14 +225,7 @@ async def send_draft(
         if len(file_ids) != len(media):
             raise SendError("Telegram did not return a file ID for every media item")
         cached = tuple(
-            MediaAsset(
-                item.kind,
-                item.url,
-                item.width,
-                item.height,
-                file_id,
-                item.referer,
-            )
+            replace(item, file_id=file_id)
             for item, file_id in zip(media, file_ids, strict=True)
         )
         return messages, cached
@@ -229,7 +242,7 @@ async def _send_rich(
     posts: tuple[Post, ...],
     mode: DraftMode,
     media: tuple[MediaAsset, ...],
-    paths: list[Path] | None,
+    paths: list[Path | None] | None,
     *,
     silent: bool,
     media_spoilers: tuple[bool, ...],
@@ -241,7 +254,7 @@ async def _send_rich(
         for index, asset in enumerate(media):
             if asset.file_id:
                 value = asset.file_id
-            elif paths is not None:
+            elif paths is not None and paths[index] is not None:
                 # Uploaded as a separate multipart field and referenced from the block.
                 name = f"media{index}"
                 file = stack.enter_context(paths[index].open("rb"))
@@ -289,7 +302,7 @@ async def _send_media(
     chat_id: int | str,
     media: tuple[MediaAsset, ...],
     caption: str,
-    paths: list[Path] | None,
+    paths: list[Path | None] | None,
     *,
     silent: bool,
     spoiler: bool,
@@ -358,7 +371,7 @@ async def _send_media(
             value: object
             if asset.file_id:
                 value = asset.file_id
-            elif paths is not None:
+            elif paths is not None and paths[index] is not None:
                 file = stack.enter_context(paths[index].open("rb"))
                 value = InputFile(file, attach=len(media) > 1, read_file_handle=False)
             else:

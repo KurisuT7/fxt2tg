@@ -10,7 +10,7 @@ import httpx
 from telegram import InputFile, LinkPreviewOptions
 from telegram.request._requestparameter import RequestParameter
 
-from fxt2tg.models import Draft, MediaAsset, Post
+from fxt2tg.models import Draft, MediaAsset, Post, UgoiraFrame, UgoiraMeta
 from fxt2tg.sender import SendError, _download, _send_media, send_draft
 
 
@@ -792,6 +792,98 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             LinkPreviewOptions(url="https://telegra.ph/Example-Article-Title-01-01"),
         )
         self.assertIn("Author commentary", kwargs["text"])
+
+    async def test_ugoira_draft_converts_via_ffmpeg_and_sends_animation(self) -> None:
+        ugoira_asset = MediaAsset(
+            "animation",
+            "https://i.pximg.net/img-zip-ugoira/10000002_ugoira1920x1080.zip",
+            width=800,
+            height=600,
+            referer="https://www.pixiv.net/",
+            ugoira=UgoiraMeta(
+                frames=(UgoiraFrame("000000.jpg", 100), UgoiraFrame("000001.jpg", 100)),
+                fallback_url="https://i.pximg.net/img-zip-ugoira/10000002_ugoira600x600.zip",
+            ),
+        )
+        ugoira_post = Post(
+            "pixiv:10000002",
+            "https://www.pixiv.net/artworks/10000002",
+            "Animated",
+            "Artist",
+            "",
+            (ugoira_asset,),
+        )
+        ugoira_draft = Draft(1, 42, ugoira_post, "clean", "pending")
+        bot = FakeBot()
+
+        async def fake_convert(client, asset, destination, *, max_bytes, timeout):
+            self.assertEqual(asset, ugoira_asset)
+            self.assertEqual(destination.suffix, ".mp4")
+            destination.write_bytes(b"fake-mp4")
+
+        with patch("fxt2tg.sender.convert_ugoira_to_mp4", side_effect=fake_convert) as conv:
+            messages, cached = await send_draft(bot, 42, ugoira_draft)
+
+        conv.assert_awaited_once()
+        self.assertEqual([name for name, _ in bot.calls], ["animation"])
+        self.assertEqual(bot.calls[0][1]["width"], 800)
+        self.assertEqual(bot.calls[0][1]["height"], 600)
+        self.assertEqual(
+            bot.calls[0][1]["caption"],
+            '❙ <a href="https://www.pixiv.net/artworks/10000002">Source</a>',
+        )
+        self.assertEqual([msg.message_id for msg in messages], [11])
+        self.assertEqual(cached[0].file_id, "cached-animation")
+        self.assertEqual(cached[0].ugoira, ugoira_asset.ugoira)
+
+    async def test_cached_ugoira_skips_conversion_standalone_and_in_combined_draft(self) -> None:
+        cached_ugoira = MediaAsset(
+            "animation",
+            "https://i.pximg.net/orig.zip",
+            width=800,
+            height=600,
+            file_id="cached-ugoira-id",
+            referer="https://www.pixiv.net/",
+            ugoira=UgoiraMeta(frames=(UgoiraFrame("000000.jpg", 100),)),
+        )
+        ugoira_post = Post(
+            "pixiv:10000002",
+            "https://www.pixiv.net/artworks/10000002",
+            "Animated",
+            "Artist",
+            "",
+            (cached_ugoira,),
+        )
+        bot = FakeBot()
+        with patch("fxt2tg.sender.convert_ugoira_to_mp4") as conv:
+            await send_draft(bot, 42, Draft(1, 42, ugoira_post, "clean", "pending"))
+        conv.assert_not_called()
+        self.assertEqual(bot.calls[0][1]["animation"], "cached-ugoira-id")
+
+        # Combined with an uncached photo: only photo downloads, ugoira skips conversion.
+        uncached_photo = Post(
+            "999",
+            "https://x.com/a/status/999",
+            "photo",
+            "A",
+            "a",
+            (MediaAsset("photo", "https://pbs.twimg.com/a.jpg"),),
+        )
+        combined = Draft(1, 42, ugoira_post, "clean", "pending", other_posts=(uncached_photo,))
+        bot = FakeBot()
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, content=b"jpg"))
+        original = httpx.AsyncClient
+        with (
+            patch("fxt2tg.sender.httpx.AsyncClient", lambda **kw: original(transport=transport, **kw)),
+            patch("fxt2tg.sender.convert_ugoira_to_mp4") as conv,
+        ):
+            _, cached = await send_draft(bot, 42, combined)
+        conv.assert_not_called()
+        self.assertEqual([name for name, _ in bot.calls], ["rich"])
+        blocks = bot.calls[0][1]["rich_message"]["blocks"]
+        self.assertEqual(blocks[0]["animation"]["media"], "cached-ugoira-id")
+        self.assertEqual(blocks[1]["photo"]["media"], "attach://media1")
+        self.assertEqual(len(cached), 2)
 
 
 if __name__ == "__main__":

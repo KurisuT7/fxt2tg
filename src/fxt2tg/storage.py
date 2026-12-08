@@ -2,10 +2,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .models import Draft, DraftMode, MediaAsset, Post
+
+
+@dataclass(frozen=True, slots=True)
+class CachedUgoira:
+    file_id: str
+    width: int | None = None
+    height: int | None = None
 
 
 class Storage:
@@ -48,6 +55,13 @@ class Storage:
             CREATE TABLE IF NOT EXISTS telegraph_pages (
                 cache_key TEXT PRIMARY KEY,
                 url TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS ugoira_cache (
+                cache_key TEXT PRIMARY KEY,
+                file_id TEXT NOT NULL,
+                width INTEGER,
+                height INTEGER,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS draft_messages (
@@ -182,6 +196,34 @@ class Storage:
         self._connection.execute(
             "INSERT OR REPLACE INTO telegraph_pages (cache_key, url) VALUES (?, ?)",
             (cache_key, url),
+        )
+        self._connection.commit()
+
+    def get_ugoira_cache(self, cache_key: str) -> CachedUgoira | None:
+        row = self._connection.execute(
+            "SELECT file_id, width, height FROM ugoira_cache WHERE cache_key = ?",
+            (cache_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return CachedUgoira(
+            file_id=str(row["file_id"]),
+            width=int(row["width"]) if row["width"] is not None else None,
+            height=int(row["height"]) if row["height"] is not None else None,
+        )
+
+    def set_ugoira_cache(
+        self,
+        cache_key: str,
+        file_id: str,
+        *,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> None:
+        self._connection.execute(
+            "INSERT OR REPLACE INTO ugoira_cache (cache_key, file_id, width, height) "
+            "VALUES (?, ?, ?, ?)",
+            (cache_key, file_id, width, height),
         )
         self._connection.commit()
 

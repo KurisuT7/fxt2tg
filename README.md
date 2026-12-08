@@ -20,6 +20,9 @@ Prepare a host running Python 3.11 or newer that can reach `api.telegram.org`, `
 - A target Telegram channel where the bot is an administrator with **Post Messages** permission.
 - Your numeric Telegram user ID (`OWNER_ID`). Once the bot is running, any user can send `/id` to
   it in a private chat to inspect their user ID.
+- Optional: `ffmpeg` installed on `PATH` if you want to preview and publish animated Pixiv ugoira
+  artworks as looping Telegram MP4 animations. Static Pixiv illustrations and all X posts work
+  without `ffmpeg`.
 
 Optional BotFather settings depending on how you share in chats:
 
@@ -154,8 +157,11 @@ Available to `OWNER_ID` only:
 - X long-form Articles (accessed via `/status/<id>`) are converted into Telegraph pages and cached
   in SQLite so previews, guest replies, and channel posts render Instant View cards. Oversized
   articles split across linked Telegraph pages automatically.
-- X GIFs are sent as Telegram animations. Galleries fitting within two album rows use native media
-  groups; galleries exceeding two rows or mixing animations use Bot API 10.3 rich messages
+- X GIFs and Pixiv ugoira artworks are sent as Telegram animations. Pixiv ugoira frame archives are
+  converted locally into silent H.264 MP4 animations with `ffmpeg` and cached by Telegram `file_id`
+  in SQLite so repeat previews, `/spoiler`, `/combine`, `/publish`, Guest Mode, and Inline Mode
+  requests skip re-downloading and re-encoding. Galleries fitting within two album rows use native
+  media groups; galleries exceeding two rows or mixing animations use Bot API 10.3 rich messages
   (`slideshow` or `collage`, up to 50 items per message).
 - `/publish` deduplicates permanently by source ID across restarts. Deleting a channel post does
   not clear this record; use `/republish` when an intentional repost is needed.
@@ -219,10 +225,10 @@ step and a 10-minute cloud re-login cooldown.
 - X post metadata is fetched from `FX_API_BASE` ([FxEmbed](https://github.com/FxEmbed/FxEmbed));
   Pixiv metadata and images are fetched from `www.pixiv.net` and `i.pximg.net`; X Articles create
   unlisted pages on `telegra.ph`; media previews and channel posts are uploaded to Telegram.
-- Downloaded media files are written to temporary directories and deleted after each upload
-  attempt. SQLite state in `DATA_DIR/fxt2tg.sqlite3` persists allowlisted user IDs, drafts,
-  message mappings, publication records, and Telegraph tokens/URLs; bot and ingest tokens are read
-  only from environment variables.
+- Downloaded media files and temporary ugoira frames are written to temporary directories and
+  deleted after each upload attempt. SQLite state in `DATA_DIR/fxt2tg.sqlite3` persists allowlisted
+  user IDs, drafts, message mappings, publication records, cached Pixiv ugoira `file_id`s, and
+  Telegraph tokens/URLs; bot and ingest tokens are read only from environment variables.
 - Standalone `https://x.com/i/article/<id>` URLs are not resolved by the upstream status endpoint;
   share the parent `/status/<id>` post URL instead.
 - Do not run multiple polling instances with the same `BOT_TOKEN`.

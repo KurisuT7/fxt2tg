@@ -62,8 +62,11 @@ from .render import (
 from .sender import SendError, send_draft
 from .storage import Storage
 from .telegraph import TelegraphClient
+from .ugoira import FfmpegNotFoundError, UgoiraError
 
 LOGGER = logging.getLogger("fxt2tg")
+INLINE_UGOIRA_TIMEOUT_SECONDS = 8.0
+_FFMPEG_MISSING_MESSAGE = "服务器未安装 ffmpeg，无法转换 Pixiv 动图（ugoira）。"
 
 
 class RedactingFormatter(logging.Formatter):
@@ -98,6 +101,44 @@ class FxT2TGBot:
         self.pixiv = PixivClient()
         self._ingest_server: asyncio.AbstractServer | None = None
         self._ingest_tasks: set[asyncio.Task[None]] = set()
+
+    def _hydrate_ugoira_cache(self, post: Post) -> Post:
+        if len(post.media) != 1 or post.media[0].ugoira is None or post.media[0].file_id:
+            return post
+        cached = self.storage.get_ugoira_cache(post.status_id)
+        if cached is None:
+            return post
+        asset = post.media[0]
+        return replace(
+            post,
+            media=(
+                replace(
+                    asset,
+                    file_id=cached.file_id,
+                    width=cached.width if cached.width is not None else asset.width,
+                    height=cached.height if cached.height is not None else asset.height,
+                ),
+            ),
+        )
+
+    def _store_ugoira_cache(self, posts: Sequence[Post], media: Sequence[MediaAsset]) -> None:
+        offset = 0
+        for post in posts:
+            end = offset + len(post.media)
+            post_media = media[offset:end]
+            offset = end
+            if (
+                len(post_media) == 1
+                and post_media[0].ugoira is not None
+                and post_media[0].file_id
+            ):
+                asset = post_media[0]
+                self.storage.set_ugoira_cache(
+                    post.status_id,
+                    asset.file_id,
+                    width=asset.width,
+                    height=asset.height,
+                )
 
     def authorized(self, update: Update) -> bool:
         user = update.effective_user
@@ -218,22 +259,36 @@ class FxT2TGBot:
                     LOGGER.info("Guest extraction failed for %s:%s: %s", reference.provider, reference.post_id, exc)
                     result = self._guest_notice("无法读取这条内容。")
                 else:
+                    post = self._hydrate_ugoira_cache(post)
                     if post.media:
                         staged: list[Message] = []
                         try:
-                            staged, media = await send_draft(
-                                context.bot,
-                                user.id,
-                                Draft(0, user.id, post, "clean", "pending"),
-                                silent=True,
-                                spoiler=spoiler,
-                                local_bot_api=bool(self.config.bot_api_base),
-                            )
+                            if (
+                                len(post.media) == 1
+                                and post.media[0].ugoira is not None
+                                and post.media[0].file_id
+                            ):
+                                media = post.media
+                            else:
+                                staged, media = await send_draft(
+                                    context.bot,
+                                    user.id,
+                                    Draft(0, user.id, post, "clean", "pending"),
+                                    silent=True,
+                                    spoiler=spoiler,
+                                    local_bot_api=bool(self.config.bot_api_base),
+                                )
+                                self._store_ugoira_cache((post,), media)
                             result = self._guest_media_result(
                                 post, media, mode=mode, spoiler=spoiler
                             )
                             await context.bot.answer_guest_query(message.guest_query_id, result)
-                        except (TelegramError, SendError, httpx.HTTPError) as exc:
+                        except FfmpegNotFoundError:
+                            LOGGER.warning("Guest ugoira conversion failed: ffmpeg not installed")
+                            await self._answer_guest_notice(
+                                context, message.guest_query_id, _FFMPEG_MISSING_MESSAGE
+                            )
+                        except (TelegramError, SendError, UgoiraError, httpx.HTTPError) as exc:
                             detail = str(exc) if isinstance(exc, TelegramError) else type(exc).__name__
                             LOGGER.warning(
                                 "Guest media reply failed after %.1fs: %s",
@@ -295,23 +350,37 @@ class FxT2TGBot:
             await self._answer_inline(inline_query, [])
             return
 
+        post = self._hydrate_ugoira_cache(post)
         clean_link = self._clean_link_result(post)
         if post.media:
             staged: list[Message] = []
             try:
-                staged, media = await send_draft(
-                    context.bot,
-                    user.id,
-                    Draft(0, user.id, post, "clean", "pending"),
-                    silent=True,
-                    spoiler=spoiler,
-                    local_bot_api=bool(self.config.bot_api_base),
-                )
+                if (
+                    len(post.media) == 1
+                    and post.media[0].ugoira is not None
+                    and post.media[0].file_id
+                ):
+                    media = post.media
+                else:
+                    send_kwargs: dict[str, object] = {
+                        "silent": True,
+                        "spoiler": spoiler,
+                        "local_bot_api": bool(self.config.bot_api_base),
+                    }
+                    if any(item.ugoira is not None and not item.file_id for item in post.media):
+                        send_kwargs["ugoira_timeout"] = INLINE_UGOIRA_TIMEOUT_SECONDS
+                    staged, media = await send_draft(
+                        context.bot,
+                        user.id,
+                        Draft(0, user.id, post, "clean", "pending"),
+                        **send_kwargs,
+                    )
+                    self._store_ugoira_cache((post,), media)
                 media_result = self._guest_media_result(
                     post, media, mode=mode, spoiler=spoiler
                 )
                 await self._answer_inline(inline_query, [media_result, clean_link])
-            except (TelegramError, SendError, httpx.HTTPError) as exc:
+            except (TelegramError, SendError, UgoiraError, httpx.HTTPError) as exc:
                 detail = str(exc) if isinstance(exc, TelegramError) else type(exc).__name__
                 LOGGER.warning(
                     "Inline media reply failed after %.1fs: %s",
@@ -660,13 +729,18 @@ class FxT2TGBot:
                 spoiler=True,
                 local_bot_api=bool(self.config.bot_api_base),
             )
-        except (TelegramError, SendError, httpx.HTTPError) as exc:
+        except FfmpegNotFoundError:
+            LOGGER.warning("Spoiler preview failed for draft %s: ffmpeg not installed", draft.id)
+            await message.reply_text(_FFMPEG_MISSING_MESSAGE)
+            return
+        except (TelegramError, SendError, UgoiraError, httpx.HTTPError) as exc:
             LOGGER.warning(
                 "Spoiler preview failed for draft %s: %s", draft.id, type(exc).__name__
             )
             await message.reply_text("遮罩预览生成失败，媒体下载或 Telegram 上传没有成功。")
             return
 
+        self._store_ugoira_cache(draft.posts, cached_media)
         draft = self.storage.update_media(draft.id, cached_media)
         self.storage.map_messages(
             draft.id, message.chat_id, [item.message_id for item in sent], spoiler=True
@@ -710,7 +784,7 @@ class FxT2TGBot:
         has_spoiler = spoiler or self.replied_preview_has_spoiler(message, draft)
 
         try:
-            sent, _ = await send_draft(
+            sent, cached_media = await send_draft(
                 context.bot,
                 self.config.channel_username,
                 draft,
@@ -718,7 +792,13 @@ class FxT2TGBot:
                 spoiler=has_spoiler,
                 local_bot_api=bool(self.config.bot_api_base),
             )
-        except (TelegramError, SendError, httpx.HTTPError) as exc:
+        except FfmpegNotFoundError:
+            if not repeat:
+                self.storage.publish_failed(draft.id)
+            LOGGER.warning("Publish failed for draft %s: ffmpeg not installed", draft.id)
+            await message.reply_text(_FFMPEG_MISSING_MESSAGE)
+            return
+        except (TelegramError, SendError, UgoiraError, httpx.HTTPError) as exc:
             if not repeat:
                 self.storage.publish_failed(draft.id)
             LOGGER.warning("Publish failed for draft %s: %s", draft.id, type(exc).__name__)
@@ -728,6 +808,8 @@ class FxT2TGBot:
                 else "发布失败，频道权限或媒体上传可能有问题；没有记录为已发布，可以重试。"
             )
             return
+
+        self._store_ugoira_cache(draft.posts, cached_media)
 
         channel_ids = [item.message_id for item in sent]
         if repeat:
@@ -767,6 +849,7 @@ class FxT2TGBot:
             )
             await update.effective_message.reply_text("无法读取这条内容。")
             return
+        post = self._hydrate_ugoira_cache(post)
         await self._create_and_send(update, context, post, mode)
 
     async def _create_and_send(
@@ -795,11 +878,17 @@ class FxT2TGBot:
                 spoiler=spoiler,
                 local_bot_api=bool(self.config.bot_api_base),
             )
-        except (TelegramError, SendError, httpx.HTTPError) as exc:
+        except FfmpegNotFoundError:
+            self.storage.delete_pending_draft(draft.id)
+            LOGGER.warning("Preview failed for draft %s: ffmpeg not installed", draft.id)
+            await update.effective_message.reply_text(_FFMPEG_MISSING_MESSAGE)
+            return False
+        except (TelegramError, SendError, UgoiraError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
             LOGGER.warning("Preview failed for draft %s: %s", draft.id, type(exc).__name__)
             await update.effective_message.reply_text("预览生成失败，媒体下载或 Telegram 上传没有成功。")
             return False
+        self._store_ugoira_cache(draft.posts, cached_media)
         draft = self.storage.update_media(draft.id, cached_media)
         self.storage.map_messages(
             draft.id,
@@ -998,6 +1087,7 @@ class FxT2TGBot:
                 pass
             return
 
+        post = self._hydrate_ugoira_cache(post)
         draft = self.storage.create_draft(owner_id, post, mode)
         try:
             sent, cached_media = await send_draft(
@@ -1008,7 +1098,19 @@ class FxT2TGBot:
                 spoiler=spoiler,
                 local_bot_api=bool(self.config.bot_api_base),
             )
-        except (TelegramError, SendError, httpx.HTTPError) as exc:
+        except FfmpegNotFoundError:
+            self.storage.delete_pending_draft(draft.id)
+            LOGGER.warning("Ingest preview failed for draft %s: ffmpeg not installed", draft.id)
+            try:
+                await bot.send_message(
+                    owner_id,
+                    _FFMPEG_MISSING_MESSAGE,
+                    disable_notification=True,
+                )
+            except TelegramError:
+                pass
+            return
+        except (TelegramError, SendError, UgoiraError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
             LOGGER.warning("Ingest preview failed for draft %s: %s", draft.id, type(exc).__name__)
             try:
@@ -1020,6 +1122,7 @@ class FxT2TGBot:
             except TelegramError:
                 pass
             return
+        self._store_ugoira_cache(draft.posts, cached_media)
         draft = self.storage.update_media(draft.id, cached_media)
         self.storage.map_messages(
             draft.id,

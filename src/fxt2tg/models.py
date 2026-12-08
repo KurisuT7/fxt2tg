@@ -8,6 +8,38 @@ DraftMode = Literal["clean", "text"]
 
 
 @dataclass(frozen=True, slots=True)
+class UgoiraFrame:
+    file: str
+    delay: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"file": self.file, "delay": self.delay}
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> UgoiraFrame:
+        return cls(file=str(value["file"]), delay=int(value["delay"]))
+
+
+@dataclass(frozen=True, slots=True)
+class UgoiraMeta:
+    frames: tuple[UgoiraFrame, ...]
+    fallback_url: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "frames": [frame.to_dict() for frame in self.frames],
+            "fallback_url": self.fallback_url,
+        }
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> UgoiraMeta:
+        return cls(
+            frames=tuple(UgoiraFrame.from_dict(item) for item in value["frames"]),
+            fallback_url=value.get("fallback_url"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class MediaAsset:
     kind: MediaKind
     url: str
@@ -15,12 +47,17 @@ class MediaAsset:
     height: int | None = None
     file_id: str | None = None
     referer: str | None = None
+    ugoira: UgoiraMeta | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.ugoira is None:
+            data.pop("ugoira", None)
+        return data
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> MediaAsset:
+        raw_ugoira = value.get("ugoira")
         return cls(
             kind=value["kind"],
             url=value["url"],
@@ -28,6 +65,7 @@ class MediaAsset:
             height=value.get("height"),
             file_id=value.get("file_id"),
             referer=value.get("referer"),
+            ugoira=UgoiraMeta.from_dict(raw_ugoira) if isinstance(raw_ugoira, dict) else None,
         )
 
 
