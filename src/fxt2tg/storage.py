@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from dataclasses import replace
 from pathlib import Path
 
 from .models import Draft, DraftMode, MediaAsset, Post
+
+COMBINE_SELECTION_TTL_SECONDS = 24 * 60 * 60
 
 
 class Storage:
@@ -76,7 +79,8 @@ class Storage:
             CREATE INDEX IF NOT EXISTS draft_sources_status ON draft_sources(status_id);
             CREATE TABLE IF NOT EXISTS combine_selections (
                 owner_id INTEGER PRIMARY KEY,
-                selections_json TEXT NOT NULL
+                selections_json TEXT NOT NULL,
+                updated_at REAL
             );
             CREATE UNIQUE INDEX IF NOT EXISTS one_published_status
                 ON drafts(status_id) WHERE state = 'published';
@@ -116,6 +120,17 @@ class Storage:
             self._connection.execute(
                 "ALTER TABLE draft_messages ADD COLUMN has_spoiler INTEGER NOT NULL DEFAULT 0"
             )
+        combine_columns = {
+            row["name"] for row in self._connection.execute("PRAGMA table_info(combine_selections)")
+        }
+        if "updated_at" not in combine_columns:
+            self._connection.execute(
+                "ALTER TABLE combine_selections ADD COLUMN updated_at REAL"
+            )
+        self._connection.execute(
+            "UPDATE combine_selections SET updated_at = ? WHERE updated_at IS NULL",
+            (time.time(),),
+        )
         self._migrate_legacy_gifs()
         self._connection.commit()
 
@@ -282,26 +297,48 @@ class Storage:
         ).fetchone()
         return self.get_draft(int(row["draft_id"])) if row else None
 
-    def get_combine_selection(self, owner_id: int) -> list[tuple[Draft, tuple[bool, ...]]]:
+    def load_combine_selection(
+        self,
+        owner_id: int,
+        *,
+        ttl_seconds: float | None = COMBINE_SELECTION_TTL_SECONDS,
+        now: float | None = None,
+    ) -> tuple[list[tuple[Draft, tuple[bool, ...]]], bool]:
         row = self._connection.execute(
-            "SELECT selections_json FROM combine_selections WHERE owner_id = ?",
+            "SELECT selections_json, updated_at FROM combine_selections WHERE owner_id = ?",
             (owner_id,),
         ).fetchone()
         if row is None:
-            return []
+            return [], False
+        updated_at = row["updated_at"]
+        if ttl_seconds is not None and updated_at is not None:
+            current = time.time() if now is None else now
+            if current - float(updated_at) >= ttl_seconds:
+                self.clear_combine_selection(owner_id)
+                return [], True
         return [
             (self.get_draft(item["draft_id"]), tuple(item["media_spoilers"]))
             for item in json.loads(row["selections_json"])
-        ]
+        ], False
+
+    def get_combine_selection(self, owner_id: int) -> list[tuple[Draft, tuple[bool, ...]]]:
+        selections, _ = self.load_combine_selection(owner_id)
+        return selections
 
     def set_combine_selection(
-        self, owner_id: int, selections: list[tuple[Draft, tuple[bool, ...]]]
+        self,
+        owner_id: int,
+        selections: list[tuple[Draft, tuple[bool, ...]]],
+        *,
+        now: float | None = None,
     ) -> None:
         if not selections:
             self.clear_combine_selection(owner_id)
             return
+        timestamp = time.time() if now is None else now
         self._connection.execute(
-            "INSERT OR REPLACE INTO combine_selections (owner_id, selections_json) VALUES (?, ?)",
+            "INSERT OR REPLACE INTO combine_selections (owner_id, selections_json, updated_at) "
+            "VALUES (?, ?, ?)",
             (
                 owner_id,
                 json.dumps(
@@ -310,6 +347,7 @@ class Storage:
                         for draft, spoilers in selections
                     ]
                 ),
+                timestamp,
             ),
         )
         self._connection.commit()

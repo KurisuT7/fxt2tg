@@ -164,7 +164,9 @@ class FxT2TGBot:
             "/text <链接>：生成带原帖文字的预览\n"
             "/text：回复预览后生成带文字版\n"
             "/spoiler：回复预览后添加遮罩\n"
-            "/combine：依次回复至少两个预览，再单独发送一次生成合并预览\n"
+            "/combine：依次回复至少两个预览加入队列，再单独发送 /combine 合并（自动保留 /text 文字模式，可用 /combine clean 或 /combine text 指定模式；队列 24 小时无操作自动过期）\n"
+            "/combine list：查看当前合并队列（同 /combine status）\n"
+            "/cancel：取消当前合并队列（同 /combine cancel、/combine clear）\n"
             "/id：查看自己的 Telegram 用户 ID\n\n"
             "在其他聊天中提及本 bot 并附上 X 或 Pixiv 链接，可获取访客预览；加 s 可添加媒体遮罩，加 t 可附带原帖文字。"
             + (
@@ -565,13 +567,154 @@ class FxT2TGBot:
             spoiler=self.replied_media_spoilers(message, draft)[index - 1],
         )
 
+    @staticmethod
+    def _format_combine_item(index: int, draft: Draft, masks: tuple[bool, ...]) -> str:
+        post = draft.post
+        author = f"@{post.author_handle}" if post.author_handle else post.author_name
+        label = f"{author} ({post.status_id})" if author else post.status_id
+        if len(draft.posts) > 1:
+            label = f"{label} 等 {len(draft.posts)} 条"
+        media_count = sum(len(item.media) for item in draft.posts)
+        if masks and all(masks):
+            spoiler_label = "遮罩"
+        elif any(masks):
+            spoiler_label = "部分遮罩"
+        else:
+            spoiler_label = "无遮罩"
+        mode_label = "带文字" if draft.mode == "text" else "干净"
+        return f"{index}. {label}｜{media_count} 项媒体｜{spoiler_label}｜{mode_label}"
+
+    @classmethod
+    def _format_combine_summary(
+        cls, header: str, selected: list[tuple[Draft, tuple[bool, ...]]]
+    ) -> str:
+        lines = [header]
+        lines.extend(
+            cls._format_combine_item(index, draft, masks)
+            for index, (draft, masks) in enumerate(selected, start=1)
+        )
+        if len(selected) >= 2:
+            lines.append(
+                "继续回复其他预览可追加，直接发送 /combine 生成合并预览"
+                "（可用 /combine clean 或 /combine text 指定模式），发送 /combine cancel 或 /cancel 可取消。"
+            )
+        else:
+            lines.append("继续回复其他预览发送 /combine 加入队列；发送 /combine cancel 或 /cancel 可取消。")
+        return "\n".join(lines)
+
+    async def _merge_combine_selection(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        selected: list[tuple[Draft, tuple[bool, ...]]],
+        *,
+        mode_override: DraftMode | None = None,
+    ) -> None:
+        message = update.effective_message
+        if self.owner_only(update) and any(
+            self.storage.published_for_draft(draft) for draft, _ in selected
+        ):
+            await message.reply_text("所选内容已有发布记录，请移除后再生成合并预览。")
+            return
+        posts = tuple(post for draft, _ in selected for post in draft.posts)
+        media_spoilers = tuple(mask for _, masks in selected for mask in masks)
+        if mode_override is not None:
+            mode: DraftMode = mode_override
+        elif any(draft.mode == "text" for draft, _ in selected):
+            mode = "text"
+        else:
+            mode = "clean"
+        created = await self._create_and_send(
+            update,
+            context,
+            posts[0],
+            mode,
+            other_posts=posts[1:],
+            media_spoilers=media_spoilers,
+        )
+        if created:
+            self.storage.clear_combine_selection(update.effective_user.id)
+
+    async def cancel_combine(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if await self.reject_if_needed(update):
+            return
+        message = update.effective_message
+        selected, expired = self.storage.load_combine_selection(update.effective_user.id)
+        if expired:
+            await message.reply_text("先前的合并队列已超过 24 小时未操作，已自动清空。")
+            return
+        if not selected:
+            await message.reply_text("当前没有待合并的预览。")
+            return
+        self.storage.clear_combine_selection(update.effective_user.id)
+        await message.reply_text(f"已取消合并选择（共清除 {len(selected)} 份预览）。")
+
     async def combine(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self.reject_if_needed(update):
             return
 
         message = update.effective_message
         reply = message.reply_to_message
-        selected = self.storage.get_combine_selection(update.effective_user.id)
+        args = getattr(context, "args", None) or []
+        selected, expired = self.storage.load_combine_selection(update.effective_user.id)
+        expired_prefix = (
+            "先前的合并队列已超过 24 小时未操作，已自动清空。\n\n" if expired else ""
+        )
+
+        if args:
+            subcommand = args[0].lower() if len(args) == 1 else ""
+            if subcommand in ("cancel", "clear"):
+                if expired:
+                    await message.reply_text("先前的合并队列已超过 24 小时未操作，已自动清空。")
+                    return
+                if not selected:
+                    await message.reply_text("当前没有待合并的预览。")
+                    return
+                self.storage.clear_combine_selection(update.effective_user.id)
+                await message.reply_text(f"已取消合并选择（共清除 {len(selected)} 份预览）。")
+                return
+            if subcommand in ("list", "status"):
+                if not selected:
+                    await message.reply_text(
+                        f"{expired_prefix}当前没有待合并的预览。依次回复至少两个预览发送 /combine 即可加入队列。"
+                    )
+                    return
+                await message.reply_text(
+                    self._format_combine_summary(
+                        f"当前合并队列（共 {len(selected)} 份）：", selected
+                    )
+                )
+                return
+            if subcommand in ("clean", "text"):
+                if reply:
+                    await message.reply_text(
+                        f"{expired_prefix}请直接发送 /combine {subcommand} 合并当前队列，无需回复消息。"
+                    )
+                    return
+                if len(selected) < 2:
+                    if selected:
+                        await message.reply_text(
+                            self._format_combine_summary(
+                                f"至少需要 2 份预览才能合并，当前队列（共 {len(selected)} 份）：",
+                                selected,
+                            )
+                        )
+                    else:
+                        await message.reply_text(
+                            f"{expired_prefix}当前没有可合并的预览。请先依次回复至少两个预览发送 /combine。"
+                        )
+                    return
+                await self._merge_combine_selection(
+                    update, context, selected, mode_override=subcommand
+                )
+                return
+            await message.reply_text(
+                f"{expired_prefix}用法：回复预览发送 /combine 加入或移出队列；"
+                "直接发送 /combine 合并，/combine list 查看队列，/combine clean 或 /combine text 指定模式合并，"
+                "/combine cancel 或 /cancel 取消。"
+            )
+            return
+
         if not reply:
             if len(selected) < 2:
                 if selected:
@@ -579,49 +722,47 @@ class FxT2TGBot:
                     await message.reply_text("已取消合并选择。")
                 else:
                     await message.reply_text(
-                        "请依次回复至少两个预览发送 /combine，选完后直接发送 /combine 生成预览。"
+                        f"{expired_prefix}请依次回复至少两个预览发送 /combine，选完后直接发送 /combine 生成预览。"
+                        "可用 /combine list 查看队列，/combine cancel 或 /cancel 取消。"
                     )
                 return
 
-            posts = tuple(post for draft, _ in selected for post in draft.posts)
-            media_spoilers = tuple(mask for _, masks in selected for mask in masks)
-            if any(self.storage.published_for_draft(draft) for draft, _ in selected):
-                await message.reply_text("所选内容已有发布记录，请移除后再生成合并预览。")
-                return
-            created = await self._create_and_send(
-                update,
-                context,
-                posts[0],
-                "clean",
-                other_posts=posts[1:],
-                media_spoilers=media_spoilers,
-            )
-            if created:
-                self.storage.clear_combine_selection(update.effective_user.id)
+            await self._merge_combine_selection(update, context, selected)
             return
 
         draft = self.storage.find_by_message(message.chat_id, reply.message_id)
         if draft is None or draft.owner_id != update.effective_user.id:
-            await message.reply_text("这不是可合并的预览。")
+            await message.reply_text(f"{expired_prefix}这不是可合并的预览。")
             return
 
         if any(item.id == draft.id for item, _ in selected):
             selected = [(item, masks) for item, masks in selected if item.id != draft.id]
             self.storage.set_combine_selection(update.effective_user.id, selected)
-            await message.reply_text(f"已移除这份预览，当前选中 {len(selected)} 份。")
+            if not selected:
+                await message.reply_text("已移除这份预览，当前队列已空。")
+            else:
+                await message.reply_text(
+                    self._format_combine_summary(
+                        f"已移除这份预览，当前合并队列（共 {len(selected)} 份）：", selected
+                    )
+                )
             return
         statuses = {post.status_id for item, _ in selected for post in item.posts}
         if any(post.status_id in statuses for post in draft.posts):
             await message.reply_text("这份预览与已选内容包含相同来源，请选择不同的内容。")
             return
-        if self.storage.published_for_draft(draft):
-            await message.reply_text("所选内容已有发布记录，无法合并为新的待发布投稿。")
+        if self.owner_only(update) and self.storage.published_for_draft(draft):
+            await message.reply_text(
+                f"{expired_prefix}所选内容已有发布记录，无法合并为新的待发布投稿。"
+            )
             return
         selected.append((draft, self.replied_media_spoilers(message, draft)))
         self.storage.set_combine_selection(update.effective_user.id, selected)
         await message.reply_text(
-            f"已选中 {len(selected)} 份预览。继续回复其他预览发送 /combine；"
-            "选完后直接发送 /combine 生成合并预览。"
+            f"{expired_prefix}"
+            + self._format_combine_summary(
+                f"已加入合并队列（当前 {len(selected)} 份）：", selected
+            )
         )
 
     async def publish(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -813,7 +954,8 @@ class FxT2TGBot:
         commands = [
             BotCommand("text", "生成带原帖文字的预览"),
             BotCommand("spoiler", "回复预览并添加遮罩"),
-            BotCommand("combine", "选取至少两个预览并组合"),
+            BotCommand("combine", "组合多个预览（支持 list/cancel/clean/text）"),
+            BotCommand("cancel", "取消当前合并选择"),
         ]
         await application.bot.set_my_commands(commands)
         await application.bot.set_my_commands(
@@ -1062,6 +1204,7 @@ def build_application(config: Config) -> Application:
     application.add_handler(CommandHandler("text", service.text_preview))
     application.add_handler(CommandHandler("pick", service.pick))
     application.add_handler(CommandHandler("combine", service.combine))
+    application.add_handler(CommandHandler("cancel", service.cancel_combine))
     application.add_handler(CommandHandler("publish_spoiler", service.publish_spoiler))
     application.add_handler(CommandHandler("republish", service.republish))
     application.add_handler(CommandHandler("spoiler", service.spoiler))

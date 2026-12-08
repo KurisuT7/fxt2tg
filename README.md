@@ -120,9 +120,15 @@ Available to `OWNER_ID` and allowlisted users:
   text (or Pixiv title and description).
 - Reply `/spoiler` to an existing preview: generate a copy with media spoiler masks.
 - Reply `/combine` to at least two previews in order, then send `/combine` alone: combine their
-  media and source links into one draft while keeping per-item spoiler masks. Reply `/combine` to a
-  selected preview again to remove it, or send `/combine` with fewer than two items selected to
-  cancel. Reply `/text` to a combined preview to include each post's text.
+  media and source links into one draft while keeping per-item spoiler masks. Each add or remove
+  reply displays the numbered queue with author, source ID, media count, spoiler status, and text
+  mode. If any queued preview uses `/text` mode, the merged draft preserves `/text` mode
+  automatically; send `/combine clean` or `/combine text` to override the merged mode explicitly.
+  Use `/combine list` (or `/combine status`) to inspect the queue without merging, reply `/combine`
+  to a selected preview again to remove it, or send `/combine cancel` (`/combine clear`, `/cancel`)
+  to clear the queue at any item count. Inactive queues expire automatically after 24 hours. Reply
+  `/text` to a combined preview to include each post's text.
+- `/cancel`: cancel the active `/combine` queue.
 - `/help`: show command summary.
 - `/id`: show the caller's numeric Telegram user ID (also available to unlisted users).
 

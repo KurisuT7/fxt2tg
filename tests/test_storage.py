@@ -281,6 +281,71 @@ class StorageTests(unittest.TestCase):
         finally:
             legacy.close()
 
+    def test_combine_selection_migrates_legacy_table_and_expires_after_ttl(self) -> None:
+        draft = self.storage.create_draft(42, self.post, "clean")
+        self.storage.set_combine_selection(42, [(draft, (False,))], now=1000.0)
+
+        selections, expired = self.storage.load_combine_selection(42, now=1000.0 + 3600)
+        self.assertFalse(expired)
+        self.assertEqual(selections, [(draft, (False,))])
+
+        selections, expired = self.storage.load_combine_selection(42, now=1000.0 + 24 * 60 * 60)
+        self.assertTrue(expired)
+        self.assertEqual(selections, [])
+        self.assertEqual(self.storage.load_combine_selection(42, now=1000.0 + 24 * 60 * 60), ([], False))
+
+        legacy_path = Path(self.temp.name) / "legacy-combine.sqlite3"
+        connection = sqlite3.connect(legacy_path)
+        try:
+            connection.executescript(
+                """
+                CREATE TABLE drafts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_id INTEGER NOT NULL,
+                    status_id TEXT NOT NULL,
+                    source_url TEXT NOT NULL,
+                    post_text TEXT NOT NULL,
+                    author_name TEXT NOT NULL,
+                    author_handle TEXT NOT NULL,
+                    media_json TEXT NOT NULL,
+                    mode TEXT NOT NULL CHECK (mode IN ('clean', 'text')),
+                    state TEXT NOT NULL DEFAULT 'pending',
+                    published_message_ids TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    published_at TEXT
+                );
+                CREATE TABLE combine_selections (
+                    owner_id INTEGER PRIMARY KEY,
+                    selections_json TEXT NOT NULL
+                );
+                """
+            )
+            connection.execute(
+                "INSERT INTO drafts (owner_id, status_id, source_url, post_text, author_name, "
+                "author_handle, media_json, mode) VALUES (42, '1', 'https://x.com/a/status/1', "
+                "'hi', 'A', 'a', '[]', 'clean')"
+            )
+            connection.execute(
+                "INSERT INTO combine_selections (owner_id, selections_json) VALUES (42, ?)",
+                ('[{"draft_id": 1, "media_spoilers": []}]',),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        legacy = Storage(legacy_path)
+        try:
+            row = legacy._connection.execute(
+                "SELECT updated_at FROM combine_selections WHERE owner_id = 42"
+            ).fetchone()
+            self.assertIsNotNone(row["updated_at"])
+            selections, expired = legacy.load_combine_selection(42)
+            self.assertFalse(expired)
+            self.assertEqual(len(selections), 1)
+            self.assertEqual(selections[0][0].id, 1)
+        finally:
+            legacy.close()
+
 
 if __name__ == "__main__":
     unittest.main()

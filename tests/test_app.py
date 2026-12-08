@@ -346,6 +346,242 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         message.reply_text.assert_awaited_once_with("无权限。")
         self.assertEqual(self.service.storage.get_combine_selection(99), [])
 
+    async def test_combine_cancel_and_top_level_cancel_work_at_any_count(self) -> None:
+        second = Post(
+            "987654321",
+            "https://x.com/b/status/987654321",
+            "第二条",
+            "B",
+            "b",
+            (MediaAsset("photo", "https://pbs.twimg.com/b.jpg", file_id="b-file"),),
+        )
+        third = Post(
+            "111222333",
+            "https://x.com/c/status/111222333",
+            "第三条",
+            "C",
+            "c",
+            (MediaAsset("photo", "https://pbs.twimg.com/c.jpg", file_id="c-file"),),
+        )
+        second_draft = self.service.storage.create_draft(42, second, "clean")
+        third_draft = self.service.storage.create_draft(42, third, "text")
+        self.service.storage.map_messages(second_draft.id, 42, [200])
+        self.service.storage.map_messages(third_draft.id, 42, [300])
+
+        # Cancel 1-item queue via /combine clear
+        add_one, _ = self.update_for(42, "/combine", SimpleNamespace(message_id=100))
+        await self.service.combine(add_one, SimpleNamespace(bot=object(), args=[]))
+        clear_one, clear_one_msg = self.update_for(42, "/combine clear")
+        await self.service.combine(clear_one, SimpleNamespace(bot=object(), args=["clear"]))
+        self.assertEqual(self.service.storage.get_combine_selection(42), [])
+        self.assertIn("已取消合并选择", clear_one_msg.reply_text.await_args.args[0])
+        self.assertIn("1", clear_one_msg.reply_text.await_args.args[0])
+
+        # Cancel 2-item queue via /combine cancel
+        for mid in (100, 200):
+            upd, _ = self.update_for(42, "/combine", SimpleNamespace(message_id=mid))
+            await self.service.combine(upd, SimpleNamespace(bot=object(), args=[]))
+        cancel_two, cancel_two_msg = self.update_for(42, "/combine cancel")
+        await self.service.combine(cancel_two, SimpleNamespace(bot=object(), args=["cancel"]))
+        self.assertEqual(self.service.storage.get_combine_selection(42), [])
+        self.assertIn("已取消合并选择", cancel_two_msg.reply_text.await_args.args[0])
+        self.assertIn("2", cancel_two_msg.reply_text.await_args.args[0])
+
+        # Cancel 3-item queue via top-level /cancel
+        for mid in (100, 200, 300):
+            upd, _ = self.update_for(42, "/combine", SimpleNamespace(message_id=mid))
+            await self.service.combine(upd, SimpleNamespace(bot=object(), args=[]))
+        cancel_three, cancel_three_msg = self.update_for(42, "/cancel")
+        await self.service.cancel_combine(cancel_three, SimpleNamespace(bot=object(), args=[]))
+        self.assertEqual(self.service.storage.get_combine_selection(42), [])
+        self.assertIn("已取消合并选择", cancel_three_msg.reply_text.await_args.args[0])
+        self.assertIn("3", cancel_three_msg.reply_text.await_args.args[0])
+
+    async def test_combine_list_status_and_add_remove_show_ordered_summary(self) -> None:
+        pixiv = Post(
+            "pixiv:123",
+            "https://www.pixiv.net/artworks/123",
+            "作品说明",
+            "Artist",
+            "",
+            (
+                MediaAsset("photo", "https://i.pximg.net/1.jpg", file_id="p1"),
+                MediaAsset("photo", "https://i.pximg.net/2.jpg", file_id="p2"),
+            ),
+        )
+        pixiv_draft = self.service.storage.create_draft(42, pixiv, "text")
+        self.service.storage.map_messages(self.draft.id, 42, [101], spoiler=True)
+        self.service.storage.map_messages(pixiv_draft.id, 42, [200])
+
+        add1, add1_msg = self.update_for(42, "/combine", SimpleNamespace(message_id=101))
+        await self.service.combine(add1, SimpleNamespace(bot=object(), args=[]))
+        reply1 = add1_msg.reply_text.await_args.args[0]
+        self.assertIn("1. @a (1234567890123456789)", reply1)
+        self.assertIn("1 项媒体", reply1)
+        self.assertIn("遮罩", reply1)
+        self.assertIn("干净", reply1)
+        self.assertIn("/combine cancel", reply1)
+
+        add2, add2_msg = self.update_for(42, "/combine", SimpleNamespace(message_id=200))
+        await self.service.combine(add2, SimpleNamespace(bot=object(), args=[]))
+        reply2 = add2_msg.reply_text.await_args.args[0]
+        self.assertIn("1. @a (1234567890123456789)", reply2)
+        self.assertIn("2. Artist (pixiv:123)", reply2)
+        self.assertIn("2 项媒体", reply2)
+        self.assertIn("无遮罩", reply2)
+        self.assertIn("带文字", reply2)
+        self.assertLess(reply2.index("1. @a"), reply2.index("2. Artist"))
+
+        # /combine list and /combine status show the same ordered summary without merging or clearing
+        for subcommand in ("list", "status"):
+            status_upd, status_msg = self.update_for(42, f"/combine {subcommand}")
+            with patch.object(self.service, "_create_and_send", AsyncMock()) as create_and_send:
+                await self.service.combine(status_upd, SimpleNamespace(bot=object(), args=[subcommand]))
+            create_and_send.assert_not_awaited()
+            status_text = status_msg.reply_text.await_args.args[0]
+            self.assertIn("1. @a (1234567890123456789)", status_text)
+            self.assertIn("2. Artist (pixiv:123)", status_text)
+            self.assertEqual(len(self.service.storage.get_combine_selection(42)), 2)
+
+        # Removing the first item updates the numbered summary
+        rem1, rem1_msg = self.update_for(42, "/combine", SimpleNamespace(message_id=101))
+        await self.service.combine(rem1, SimpleNamespace(bot=object(), args=[]))
+        rem1_text = rem1_msg.reply_text.await_args.args[0]
+        self.assertNotIn("1234567890123456789", rem1_text)
+        self.assertIn("1. Artist (pixiv:123)", rem1_text)
+        self.assertIn("带文字", rem1_text)
+
+    async def test_combine_preserves_text_mode_and_supports_clean_and_text_overrides(self) -> None:
+        other = Post(
+            "987654321",
+            "https://x.com/b/status/987654321",
+            "第二条正文",
+            "B",
+            "b",
+            (MediaAsset("photo", "https://pbs.twimg.com/b.jpg", file_id="b-file"),),
+        )
+        text_draft = self.service.storage.create_draft(42, other, "text")
+        clean_draft = self.service.storage.create_draft(42, other, "clean")
+        self.service.storage.map_messages(text_draft.id, 42, [200])
+        self.service.storage.map_messages(clean_draft.id, 42, [201])
+        context = SimpleNamespace(bot=object(), args=[])
+
+        # Default bare /combine keeps "text" mode when any queued preview uses "text" mode
+        for mid in (100, 200):
+            upd, _ = self.update_for(42, "/combine", SimpleNamespace(message_id=mid))
+            await self.service.combine(upd, context)
+        merge_upd, _ = self.update_for(42, "/combine")
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=500)], (*self.post.media, *other.media))),
+        ):
+            await self.service.combine(merge_upd, context)
+        self.assertEqual(self.service.storage.find_by_message(42, 500).mode, "text")
+
+        # /combine clean forces "clean" mode even when a queued preview uses "text" mode
+        for mid in (100, 200):
+            upd, _ = self.update_for(42, "/combine", SimpleNamespace(message_id=mid))
+            await self.service.combine(upd, context)
+        clean_merge, _ = self.update_for(42, "/combine clean")
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=501)], (*self.post.media, *other.media))),
+        ):
+            await self.service.combine(clean_merge, SimpleNamespace(bot=object(), args=["clean"]))
+        self.assertEqual(self.service.storage.find_by_message(42, 501).mode, "clean")
+
+        # /combine text forces "text" mode even when all queued previews are "clean"
+        for mid in (100, 201):
+            upd, _ = self.update_for(42, "/combine", SimpleNamespace(message_id=mid))
+            await self.service.combine(upd, context)
+        text_merge, _ = self.update_for(42, "/combine text")
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=502)], (*self.post.media, *other.media))),
+        ):
+            await self.service.combine(text_merge, SimpleNamespace(bot=object(), args=["text"]))
+        self.assertEqual(self.service.storage.find_by_message(42, 502).mode, "text")
+
+    async def test_combine_expires_stale_queue_after_24_hours(self) -> None:
+        other = Post(
+            "987654321",
+            "https://x.com/b/status/987654321",
+            "第二条",
+            "B",
+            "b",
+            (MediaAsset("photo", "https://pbs.twimg.com/b.jpg", file_id="b-file"),),
+        )
+        other_draft = self.service.storage.create_draft(42, other, "clean")
+        self.service.storage.map_messages(other_draft.id, 42, [200])
+
+        # Seed a stale selection older than 24 hours
+        self.service.storage.set_combine_selection(
+            42, [(self.draft, (False,))], now=1.0
+        )
+
+        add_fresh, add_fresh_msg = self.update_for(42, "/combine", SimpleNamespace(message_id=200))
+        await self.service.combine(add_fresh, SimpleNamespace(bot=object(), args=[]))
+        reply_text = add_fresh_msg.reply_text.await_args.args[0]
+        self.assertIn("24 小时", reply_text)
+        self.assertIn("987654321", reply_text)
+        self.assertNotIn("1234567890123456789", reply_text)
+        self.assertEqual(
+            [draft.id for draft, _ in self.service.storage.get_combine_selection(42)],
+            [other_draft.id],
+        )
+
+    async def test_allowlisted_user_combines_owner_published_posts_while_owner_is_guarded(self) -> None:
+        self.service.storage.allow_user(99)
+        other = Post(
+            "987654321",
+            "https://x.com/c/status/987654321",
+            "第二条",
+            "C",
+            "c",
+            (MediaAsset("photo", "https://pbs.twimg.com/c.jpg", file_id="other-file"),),
+        )
+        owner_second = self.service.storage.create_draft(42, other, "clean")
+        self.service.storage.map_messages(owner_second.id, 42, [200])
+
+        # Owner publishes self.post
+        self.assertTrue(self.service.storage.claim_publish(self.draft.id))
+        self.service.storage.publish_succeeded(self.draft.id, [900])
+
+        # Owner is still blocked when trying to combine an already-published post
+        owner_add, owner_msg = self.update_for(42, "/combine", SimpleNamespace(message_id=100))
+        await self.service.combine(owner_add, SimpleNamespace(bot=object(), args=[]))
+        self.assertIn("发布记录", owner_msg.reply_text.await_args.args[0])
+        self.assertEqual(self.service.storage.get_combine_selection(42), [])
+
+        # Allowlisted user previews both posts and combines them without publish errors
+        guest_first = self.service.storage.create_draft(99, self.post, "clean")
+        guest_second = self.service.storage.create_draft(99, other, "clean")
+        self.service.storage.map_messages(guest_first.id, 99, [500])
+        self.service.storage.map_messages(guest_second.id, 99, [600])
+
+        for mid in (500, 600):
+            upd, msg = self.update_for(99, "/combine", SimpleNamespace(message_id=mid))
+            await self.service.combine(upd, SimpleNamespace(bot=object(), args=[]))
+            self.assertNotIn("发布", msg.reply_text.await_args.args[0])
+
+        finish, finish_msg = self.update_for(99, "/combine")
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(
+                return_value=(
+                    [SimpleNamespace(message_id=700), SimpleNamespace(message_id=701)],
+                    (*self.post.media, *other.media),
+                )
+            ),
+        ):
+            await self.service.combine(finish, SimpleNamespace(bot=object(), args=[]))
+
+        finish_msg.reply_text.assert_not_awaited()
+        combined = self.service.storage.find_by_message(99, 700)
+        self.assertEqual(combined.owner_id, 99)
+        self.assertEqual(combined.posts, (self.post, other))
+        self.assertEqual(self.service.storage.get_combine_selection(99), [])
+
     async def test_only_owner_can_manage_whitelist(self) -> None:
         owner, message = self.update_for(text="/allow 99")
         await self.service.manage_access(owner, SimpleNamespace(args=["99"]))
@@ -902,6 +1138,8 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("/republish", help_text)
         self.assertNotIn("/pick", help_text)
         self.assertIn("/combine", help_text)
+        self.assertIn("/combine list", help_text)
+        self.assertIn("/cancel", help_text)
 
         bot = AsyncMock(username="testbot")
         bot.get_me.return_value = SimpleNamespace(id=123, username="testbot")
@@ -909,7 +1147,10 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.set_my_commands.await_count, 2)
         guest_commands = bot.set_my_commands.await_args_list[0].args[0]
         owner_commands = bot.set_my_commands.await_args_list[1].args[0]
-        self.assertEqual([command.command for command in guest_commands], ["text", "spoiler", "combine"])
+        self.assertEqual(
+            [command.command for command in guest_commands],
+            ["text", "spoiler", "combine", "cancel"],
+        )
         self.assertEqual(guest_commands[1].description, "回复预览并添加遮罩")
         self.assertIn("publish", [command.command for command in owner_commands])
         self.assertIn("republish", [command.command for command in owner_commands])
