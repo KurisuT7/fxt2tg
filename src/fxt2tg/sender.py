@@ -96,7 +96,7 @@ async def send_draft(
 ) -> tuple[list[Message], tuple[MediaAsset, ...]]:
     messages: list[Message] = []
     posts = draft.posts
-    media = tuple(asset for post in posts for asset in post.media)
+    media = tuple(asset for post in posts for asset in post.all_media)
     media_spoilers = (
         (True,) * len(media) if spoiler else draft.media_spoilers or (False,) * len(media)
     )
@@ -142,7 +142,11 @@ async def send_draft(
                 text_before, caption = combined_media_caption(posts, draft.mode)
             else:
                 before, caption = media_caption(draft.post, draft.mode)
-                text_before = text_messages(draft.post, include_source=False) if before else []
+                text_before = (
+                    text_messages(draft.post, include_source=False, mode=draft.mode)
+                    if before
+                    else []
+                )
             for chunk in text_before:
                 messages.append(
                     await bot.send_message(

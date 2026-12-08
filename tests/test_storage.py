@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from fxt2tg.models import MediaAsset, Post
+from fxt2tg.models import MediaAsset, Poll, PollChoice, Post, QuotedPost
 from fxt2tg.storage import Storage
 
 
@@ -278,8 +278,78 @@ class StorageTests(unittest.TestCase):
         legacy = Storage(legacy_path)
         try:
             self.assertIsNone(legacy.get_draft(1).post.article_url)
+            self.assertIsNone(legacy.get_draft(1).post.quote)
+            self.assertIsNone(legacy.get_draft(1).post.poll)
         finally:
             legacy.close()
+
+    def test_quote_and_poll_persist_cache_quoted_media_and_keep_dedup_top_level(self) -> None:
+        quoted = QuotedPost(
+            status_id="999000111",
+            source_url="https://x.com/bob/status/999000111",
+            text="Quoted body",
+            author_name="Bob",
+            author_handle="bob",
+            media=(MediaAsset("photo", "https://pbs.twimg.com/quoted.jpg"),),
+            poll=Poll(
+                choices=(PollChoice("Opt 1", 5, 50.0), PollChoice("Opt 2", 5, 50.0)),
+                total_votes=10,
+                time_left="Final results",
+            ),
+        )
+        poll = Poll(
+            choices=(PollChoice("Yes", 2, 100.0),),
+            total_votes=2,
+            ends_at="2026-01-02T00:00:00Z",
+            time_left="1 hour left",
+        )
+        quote_tweet = Post(
+            "999000222",
+            "https://x.com/alice/status/999000222",
+            "Quoting Bob",
+            "Alice",
+            "alice",
+            (MediaAsset("photo", "https://pbs.twimg.com/primary.jpg"),),
+            quote=quoted,
+            poll=poll,
+        )
+
+        draft = self.storage.create_draft(42, quote_tweet, "text", media_spoilers=(True, False))
+        updated = self.storage.update_media(
+            draft.id,
+            (
+                MediaAsset("photo", "https://pbs.twimg.com/primary.jpg", file_id="primary-fid"),
+                MediaAsset("photo", "https://pbs.twimg.com/quoted.jpg", file_id="quoted-fid"),
+            ),
+        )
+        self.assertEqual(updated.post.media[0].file_id, "primary-fid")
+        self.assertEqual(updated.post.quote.media[0].file_id, "quoted-fid")
+
+        self.storage.close()
+        self.storage = Storage(Path(self.temp.name) / "db.sqlite3")
+        reloaded = self.storage.get_draft(draft.id)
+        self.assertEqual(reloaded.post.media[0].file_id, "primary-fid")
+        self.assertEqual(reloaded.post.quote.media[0].file_id, "quoted-fid")
+        self.assertEqual(reloaded.post.quote.poll, quoted.poll)
+        self.assertEqual(reloaded.post.poll, poll)
+        self.assertEqual(reloaded.media_spoilers, (True, False))
+
+        # Publish the quote tweet; the original quoted status_id must remain publishable.
+        self.assertTrue(self.storage.claim_publish(draft.id))
+        self.storage.publish_succeeded(draft.id, [900, 901])
+        self.assertIsNotNone(self.storage.published_for_status("999000222"))
+        self.assertIsNone(self.storage.published_for_status("999000111"))
+
+        standalone_quoted = Post(
+            "999000111",
+            "https://x.com/bob/status/999000111",
+            "Quoted body",
+            "Bob",
+            "bob",
+            quoted.media,
+        )
+        quoted_draft = self.storage.create_draft(42, standalone_quoted, "clean")
+        self.assertTrue(self.storage.claim_publish(quoted_draft.id))
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
-from .models import Draft, DraftMode, MediaAsset, Post
+from .models import Draft, DraftMode, MediaAsset, Poll, Post, QuotedPost
 
 
 class Storage:
@@ -33,6 +33,8 @@ class Storage:
                 author_handle TEXT NOT NULL,
                 media_json TEXT NOT NULL,
                 article_url TEXT,
+                quote_json TEXT,
+                poll_json TEXT,
                 other_posts_json TEXT NOT NULL DEFAULT '[]',
                 media_spoilers_json TEXT NOT NULL DEFAULT '[]',
                 mode TEXT NOT NULL CHECK (mode IN ('clean', 'text')),
@@ -98,6 +100,10 @@ class Storage:
             )
         if "article_url" not in draft_columns:
             self._connection.execute("ALTER TABLE drafts ADD COLUMN article_url TEXT")
+        if "quote_json" not in draft_columns:
+            self._connection.execute("ALTER TABLE drafts ADD COLUMN quote_json TEXT")
+        if "poll_json" not in draft_columns:
+            self._connection.execute("ALTER TABLE drafts ADD COLUMN poll_json TEXT")
         self._connection.execute(
             "INSERT OR IGNORE INTO draft_sources (draft_id, status_id) "
             "SELECT id, status_id FROM drafts"
@@ -145,7 +151,7 @@ class Storage:
         return [int(row["user_id"]) for row in rows]
 
     def _migrate_legacy_gifs(self) -> None:
-        rows = self._connection.execute("SELECT id, media_json FROM drafts").fetchall()
+        rows = self._connection.execute("SELECT id, media_json, quote_json FROM drafts").fetchall()
         for row in rows:
             media = json.loads(row["media_json"])
             changed = False
@@ -154,10 +160,22 @@ class Storage:
                     item["kind"] = "animation"
                     item["file_id"] = None
                     changed = True
-            if changed:
+            quote = json.loads(row["quote_json"]) if row["quote_json"] else None
+            quote_changed = False
+            if isinstance(quote, dict) and isinstance(quote.get("media"), list):
+                for item in quote["media"]:
+                    if item.get("kind") == "video" and "/tweet_video/" in item.get("url", ""):
+                        item["kind"] = "animation"
+                        item["file_id"] = None
+                        quote_changed = True
+            if changed or quote_changed:
                 self._connection.execute(
-                    "UPDATE drafts SET media_json = ? WHERE id = ?",
-                    (json.dumps(media, ensure_ascii=False), row["id"]),
+                    "UPDATE drafts SET media_json = ?, quote_json = ? WHERE id = ?",
+                    (
+                        json.dumps(media, ensure_ascii=False),
+                        json.dumps(quote, ensure_ascii=False) if quote is not None else None,
+                        row["id"],
+                    ),
                 )
 
     def get_setting(self, key: str) -> str | None:
@@ -197,14 +215,15 @@ class Storage:
         posts = (post, *other_posts)
         if len({item.status_id for item in posts}) != len(posts):
             raise ValueError("A combined draft cannot contain the same source twice")
-        if media_spoilers and len(media_spoilers) != sum(len(item.media) for item in posts):
+        if media_spoilers and len(media_spoilers) != sum(len(item.all_media) for item in posts):
             raise ValueError("Media spoiler count does not match the draft")
         cursor = self._connection.execute(
             """
             INSERT INTO drafts (
                 owner_id, status_id, source_url, post_text, author_name,
-                author_handle, media_json, article_url, other_posts_json, media_spoilers_json, mode
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                author_handle, media_json, article_url, quote_json, poll_json,
+                other_posts_json, media_spoilers_json, mode
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 owner_id,
@@ -215,6 +234,8 @@ class Storage:
                 post.author_handle,
                 json.dumps([item.to_dict() for item in post.media], ensure_ascii=False),
                 post.article_url,
+                json.dumps(post.quote.to_dict(), ensure_ascii=False) if post.quote else None,
+                json.dumps(post.poll.to_dict(), ensure_ascii=False) if post.poll else None,
                 json.dumps([item.to_dict() for item in other_posts], ensure_ascii=False),
                 json.dumps(media_spoilers),
                 mode,
@@ -230,18 +251,29 @@ class Storage:
 
     def update_media(self, draft_id: int, media: tuple[MediaAsset, ...]) -> Draft:
         draft = self.get_draft(draft_id)
-        if len(media) != sum(len(post.media) for post in draft.posts):
+        if len(media) != sum(len(post.all_media) for post in draft.posts):
             raise ValueError("Cached media count does not match the draft")
         offset = 0
         updated_posts = []
         for post in draft.posts:
-            end = offset + len(post.media)
-            updated_posts.append(replace(post, media=media[offset:end]))
-            offset = end
+            primary_end = offset + len(post.media)
+            primary_media = media[offset:primary_end]
+            offset = primary_end
+            updated_quote = post.quote
+            if post.quote is not None:
+                quote_end = offset + len(post.quote.media)
+                updated_quote = replace(post.quote, media=media[offset:quote_end])
+                offset = quote_end
+            updated_posts.append(replace(post, media=primary_media, quote=updated_quote))
         self._connection.execute(
-            "UPDATE drafts SET media_json = ?, other_posts_json = ? WHERE id = ?",
+            "UPDATE drafts SET media_json = ?, quote_json = ?, other_posts_json = ? WHERE id = ?",
             (
                 json.dumps([item.to_dict() for item in updated_posts[0].media], ensure_ascii=False),
+                (
+                    json.dumps(updated_posts[0].quote.to_dict(), ensure_ascii=False)
+                    if updated_posts[0].quote is not None
+                    else None
+                ),
                 json.dumps([item.to_dict() for item in updated_posts[1:]], ensure_ascii=False),
                 draft_id,
             ),
@@ -325,6 +357,8 @@ class Storage:
         if row is None:
             raise KeyError(draft_id)
         media = tuple(MediaAsset.from_dict(item) for item in json.loads(row["media_json"]))
+        quote = QuotedPost.from_dict(json.loads(row["quote_json"])) if row["quote_json"] else None
+        poll = Poll.from_dict(json.loads(row["poll_json"])) if row["poll_json"] else None
         post = Post(
             status_id=row["status_id"],
             source_url=row["source_url"],
@@ -333,6 +367,8 @@ class Storage:
             author_handle=row["author_handle"],
             media=media,
             article_url=row["article_url"],
+            quote=quote,
+            poll=poll,
         )
         return Draft(
             id=int(row["id"]),

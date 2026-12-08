@@ -309,6 +309,139 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(post.media, ())
         self.assertEqual(post.text, "Example Article Title\n\nMy thoughts example.com/ref")
 
+    def test_parse_post_extracts_quote_with_media_typed_links_and_caps_depth(self) -> None:
+        payload = {
+            "code": 200,
+            "status": {
+                "id": "1000000000000000040",
+                "url": "https://twitter.com/alice/status/1000000000000000040",
+                "text": "Great thread",
+                "author": {"name": "Alice", "screen_name": "alice"},
+                "media": {
+                    "all": [
+                        {
+                            "type": "photo",
+                            "url": "https://pbs.twimg.com/media/primary.jpg?name=large",
+                            "width": 1000,
+                            "height": 800,
+                        }
+                    ]
+                },
+                "quote": {
+                    "id": "1000000000000000041",
+                    "url": "https://twitter.com/bob/status/1000000000000000041",
+                    "text": "Check http://example.com/demo",
+                    "raw_text": {
+                        "facets": [{"type": "url", "replacement": "http://example.com/demo"}]
+                    },
+                    "author": {"name": "Bob", "screen_name": "bob"},
+                    "media": {
+                        "all": [
+                            {
+                                "type": "photo",
+                                "url": "https://pbs.twimg.com/media/quoted.jpg?name=small",
+                                "width": 800,
+                                "height": 600,
+                            },
+                            {
+                                "type": "gif",
+                                "url": "https://video.twimg.com/tweet_video/quoted.mp4",
+                                "width": 400,
+                                "height": 400,
+                            },
+                        ]
+                    },
+                    "poll": {
+                        "choices": [
+                            {"label": "Yes", "count": 30, "percentage": 75.0},
+                            {"label": "No", "count": 10, "percentage": 25.0},
+                        ],
+                        "total_votes": 40,
+                        "time_left_en": "Final results",
+                    },
+                    "quote": {
+                        "id": "1000000000000000042",
+                        "url": "https://x.com/charlie/status/1000000000000000042",
+                        "text": "Nested quote should be ignored",
+                        "author": {"name": "Charlie", "screen_name": "charlie"},
+                    },
+                },
+            },
+        }
+        post = parse_post(payload)
+        self.assertIsNotNone(post.quote)
+        assert post.quote is not None
+        self.assertEqual(post.quote.status_id, "1000000000000000041")
+        self.assertEqual(post.quote.source_url, "https://x.com/bob/status/1000000000000000041")
+        self.assertEqual(post.quote.author_name, "Bob")
+        self.assertEqual(post.quote.author_handle, "bob")
+        self.assertEqual(post.quote.text, "Check example.com/demo")
+        self.assertEqual([item.kind for item in post.quote.media], ["photo", "animation"])
+        self.assertTrue(post.quote.media[0].url.endswith("name=orig"))
+        self.assertEqual(len(post.all_media), 3)
+        self.assertEqual(post.all_media[0], post.media[0])
+        self.assertEqual(post.all_media[1:], post.quote.media)
+        self.assertIsNotNone(post.quote.poll)
+        assert post.quote.poll is not None
+        self.assertEqual(post.quote.poll.total_votes, 40)
+        self.assertEqual(post.quote.poll.time_left, "Final results")
+        self.assertFalse(hasattr(post.quote, "quote"))
+
+    def test_parse_post_extracts_active_and_closed_polls(self) -> None:
+        active = parse_post(
+            {
+                "code": 200,
+                "status": {
+                    "id": "1000000000000000050",
+                    "url": "https://x.com/voter/status/1000000000000000050",
+                    "text": "Pick a language",
+                    "author": {"name": "Voter", "screen_name": "voter"},
+                    "poll": {
+                        "choices": [
+                            {"label": "Python", "count": 120, "percentage": 60.0},
+                            {"label": "Rust", "count": 80, "percentage": 40.0},
+                        ],
+                        "total_votes": 200,
+                        "ends_at": "2026-01-02T12:00:00Z",
+                        "time_left_en": "2 hours left",
+                    },
+                },
+            }
+        )
+        self.assertIsNotNone(active.poll)
+        assert active.poll is not None
+        self.assertEqual(len(active.poll.choices), 2)
+        self.assertEqual(active.poll.choices[0].label, "Python")
+        self.assertEqual(active.poll.choices[0].count, 120)
+        self.assertEqual(active.poll.choices[0].percentage, 60.0)
+        self.assertEqual(active.poll.total_votes, 200)
+        self.assertEqual(active.poll.ends_at, "2026-01-02T12:00:00Z")
+        self.assertEqual(active.poll.time_left, "2 hours left")
+
+        closed = parse_post(
+            {
+                "code": 200,
+                "status": {
+                    "id": "1000000000000000051",
+                    "url": "https://x.com/voter/status/1000000000000000051",
+                    "text": "Closed poll",
+                    "author": {"name": "Voter", "screen_name": "voter"},
+                    "poll": {
+                        "choices": [
+                            {"label": "A", "count": 1},
+                            {"label": "B", "count": 3},
+                        ],
+                        "time_left_en": "Final results",
+                    },
+                },
+            }
+        )
+        assert closed.poll is not None
+        self.assertEqual(closed.poll.total_votes, 4)
+        self.assertEqual(closed.poll.choices[0].percentage, 25.0)
+        self.assertEqual(closed.poll.choices[1].percentage, 75.0)
+        self.assertEqual(closed.poll.time_left, "Final results")
+
 
 class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_fxtwitter_client_publishes_article_to_telegraph(self) -> None:

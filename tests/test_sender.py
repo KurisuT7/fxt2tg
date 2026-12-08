@@ -10,7 +10,7 @@ import httpx
 from telegram import InputFile, LinkPreviewOptions
 from telegram.request._requestparameter import RequestParameter
 
-from fxt2tg.models import Draft, MediaAsset, Post
+from fxt2tg.models import Draft, MediaAsset, Poll, PollChoice, Post, QuotedPost
 from fxt2tg.sender import SendError, _download, _send_media, send_draft
 
 
@@ -792,6 +792,85 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             LinkPreviewOptions(url="https://telegra.ph/Example-Article-Title-01-01"),
         )
         self.assertIn("Author commentary", kwargs["text"])
+
+    async def test_quote_tweet_sends_primary_and_quoted_media_in_order(self) -> None:
+        quoted = QuotedPost(
+            status_id="222",
+            source_url="https://x.com/bob/status/222",
+            text="Original photo",
+            author_name="Bob",
+            author_handle="bob",
+            media=(MediaAsset("photo", "https://pbs.twimg.com/q.jpg", file_id="quoted-fid"),),
+        )
+        post = Post(
+            "111",
+            "https://x.com/alice/status/111",
+            "Look at this",
+            "Alice",
+            "alice",
+            (MediaAsset("photo", "https://pbs.twimg.com/p.jpg", file_id="primary-fid"),),
+            quote=quoted,
+        )
+        bot = FakeBot()
+        messages, cached = await send_draft(bot, 42, Draft(1, 42, post, "text", "pending"))
+        self.assertEqual([name for name, _ in bot.calls], ["media_group"])
+        album = bot.calls[0][1]["media"]
+        self.assertEqual([item.media for item in album], ["primary-fid", "quoted-fid"])
+        self.assertIn("Look at this", album[0].caption)
+        self.assertIn("Original photo", album[0].caption)
+        self.assertIn("https://x.com/bob/status/222", album[0].caption)
+        self.assertEqual(len(messages), 2)
+        self.assertEqual([item.file_id for item in cached], ["cached-photo-1", "cached-photo-2"])
+
+    async def test_text_only_quote_tweet_quoting_media_sends_quoted_media(self) -> None:
+        quoted = QuotedPost(
+            status_id="222",
+            source_url="https://x.com/bob/status/222",
+            text="Quoted media post",
+            author_name="Bob",
+            author_handle="bob",
+            media=(MediaAsset("photo", "https://pbs.twimg.com/q.jpg", file_id="quoted-fid"),),
+        )
+        post = Post(
+            "111",
+            "https://x.com/alice/status/111",
+            "Commentary",
+            "Alice",
+            "alice",
+            (),
+            quote=quoted,
+        )
+        bot = FakeBot()
+        _, cached = await send_draft(bot, 42, Draft(1, 42, post, "text", "pending"))
+        self.assertEqual([name for name, _ in bot.calls], ["photo"])
+        self.assertEqual(bot.calls[0][1]["photo"], "quoted-fid")
+        self.assertIn("Commentary", bot.calls[0][1]["caption"])
+        self.assertIn("Quoted media post", bot.calls[0][1]["caption"])
+        self.assertEqual(cached[0].file_id, "cached-photo")
+
+    async def test_text_only_poll_sends_formatted_summary(self) -> None:
+        poll_post = Post(
+            "333",
+            "https://x.com/voter/status/333",
+            "Best editor?",
+            "Voter",
+            "voter",
+            (),
+            poll=Poll(
+                choices=(PollChoice("Vim", 60, 60.0), PollChoice("Emacs", 40, 40.0)),
+                total_votes=100,
+                time_left="Final results",
+            ),
+        )
+        bot = FakeBot()
+        _, cached = await send_draft(bot, 42, Draft(1, 42, poll_post, "clean", "pending"))
+        self.assertEqual([name for name, _ in bot.calls], ["message"])
+        text = bot.calls[0][1]["text"]
+        self.assertIn("Best editor?", text)
+        self.assertIn("• Vim — 60% (60)", text)
+        self.assertIn("• Emacs — 40% (40)", text)
+        self.assertIn("100 votes · Final results", text)
+        self.assertEqual(cached, ())
 
 
 if __name__ == "__main__":

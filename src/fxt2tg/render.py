@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from html import escape
 from unicodedata import east_asian_width
 
-from .models import DraftMode, MediaAsset, Post
+from .models import DraftMode, MediaAsset, Poll, Post, QuotedPost
 
 CAPTION_LIMIT = 1024
 MESSAGE_LIMIT = 4096
@@ -45,17 +45,99 @@ def article_link(post: Post) -> str:
     return f'<a href="{escape(post.article_url, quote=True)}">{escape(title)}</a>'
 
 
+def _author_link(author_name: str, author_handle: str) -> str:
+    name = escape(author_name or author_handle or "X")
+    if not author_handle:
+        return name
+    handle = escape(author_handle.lstrip("@"))
+    profile_url = escape(f"https://x.com/{handle}", quote=True)
+    return f'<a href="{profile_url}">{name}</a>'
+
+
 def source_link(post: Post) -> str:
     return f'❙ <a href="{escape(post.source_url, quote=True)}">Source</a>'
 
 
+def clean_source_line(post: Post) -> str:
+    source = source_link(post)
+    if post.quote and post.quote.source_url:
+        return f'{source} · <a href="{escape(post.quote.source_url, quote=True)}">Quoted</a>'
+    return source
+
+
 def author_line(post: Post) -> str:
-    name = escape(post.author_name or post.author_handle or "X")
-    if not post.author_handle:
-        return f"{name}:"
-    handle = escape(post.author_handle.lstrip("@"))
-    profile_url = escape(f"https://x.com/{handle}", quote=True)
-    return f'<a href="{profile_url}">{name}</a>:'
+    return f"{_author_link(post.author_name, post.author_handle)}:"
+
+
+def _format_percentage(value: float) -> str:
+    return f"{value:.1f}".rstrip("0").rstrip(".")
+
+
+def format_poll_lines(poll: Poll) -> list[str]:
+    lines = ["Poll:"]
+    for choice in poll.choices:
+        lines.append(
+            f"• {choice.label} — {_format_percentage(choice.percentage)}% ({choice.count:,})"
+        )
+    vote_label = "1 vote" if poll.total_votes == 1 else f"{poll.total_votes:,} votes"
+    if poll.time_left:
+        lines.append(f"{vote_label} · {poll.time_left}")
+    elif poll.ends_at:
+        lines.append(f"{vote_label} · Ends {poll.ends_at}")
+    else:
+        lines.append(vote_label)
+    return lines
+
+
+def poll_html(poll: Poll) -> str:
+    return escape("\n".join(format_poll_lines(poll)))
+
+
+def quote_html_blocks(quote: QuotedPost, limit: int = 3500) -> list[str]:
+    header = f"Quoted {_author_link(quote.author_name, quote.author_handle)}:"
+    footer_parts: list[str] = []
+    if quote.poll:
+        footer_parts.append(poll_html(quote.poll))
+    if quote.source_url:
+        footer_parts.append(f'❙ <a href="{escape(quote.source_url, quote=True)}">Quoted Source</a>')
+
+    plain_parts: list[str] = []
+    if quote.text:
+        plain_parts.append(quote.text)
+    if quote.poll:
+        plain_parts.append("\n".join(format_poll_lines(quote.poll)))
+    expandable = is_long_text("\n\n".join(plain_parts)) if plain_parts else False
+    open_tag = "<blockquote expandable>" if expandable else "<blockquote>"
+
+    chunks = split_message(quote.text, limit) if quote.text else [""]
+    blocks: list[str] = []
+    for index, chunk in enumerate(chunks):
+        parts: list[str] = []
+        if index == 0:
+            parts.append(header)
+        if chunk:
+            parts.append(escape(chunk))
+        if index == len(chunks) - 1:
+            parts.extend(footer_parts)
+        joined = "\n\n".join(parts)
+        blocks.append(f"{open_tag}{joined}</blockquote>")
+    return blocks
+
+
+def _pack_html_messages(parts: list[str], limit: int = MESSAGE_LIMIT) -> list[str]:
+    messages: list[str] = []
+    current = ""
+    for part in parts:
+        if not part:
+            continue
+        if current and len(current) + 2 + len(part) > limit:
+            messages.append(current)
+            current = part
+        else:
+            current = f"{current}\n\n{part}" if current else part
+    if current:
+        messages.append(current)
+    return messages
 
 
 def text_messages(
@@ -64,43 +146,49 @@ def text_messages(
     if post.article_url:
         _, note = article_title_and_note(post)
         body_note = note if mode == "text" else ""
-        if not body_note:
-            parts = [author_line(post), article_link(post)]
-            if include_source:
-                parts.append(source_link(post))
-            return ["\n\n".join(parts)]
-        chunks = split_message(body_note, 3500)
-        fold = is_long_text(body_note)
-        rendered: list[str] = []
-        for index, chunk in enumerate(chunks):
-            parts = [author_line(post), article_link(post)] if index == 0 else []
-            parts.append(text_body(chunk, fold=fold))
-            if include_source and index == len(chunks) - 1:
-                parts.append(source_link(post))
-            rendered.append("\n\n".join(parts))
-        return rendered
-
-    chunks = split_message(post.text, 3500) if post.text else [""]
-    fold = is_long_text(post.text)
-    rendered = []
-    for index, chunk in enumerate(chunks):
-        parts = []
-        if index == 0:
-            parts.append(author_line(post))
-        if chunk:
-            parts.append(text_body(chunk, fold=fold))
-        if include_source and index == len(chunks) - 1:
+        parts: list[str] = [author_line(post), article_link(post)]
+        if body_note:
+            fold = is_long_text(body_note)
+            for chunk in split_message(body_note, 3500):
+                parts.append(text_body(chunk, fold=fold))
+        if mode == "text" and post.poll:
+            parts.append(poll_html(post.poll))
+        if mode == "text" and post.quote:
+            parts.extend(quote_html_blocks(post.quote))
+        if include_source:
             parts.append(source_link(post))
-        rendered.append("\n\n".join(parts))
-    return rendered
+        return _pack_html_messages(parts)
+
+    parts = [author_line(post)]
+    if post.text:
+        fold = is_long_text(post.text)
+        for chunk in split_message(post.text, 3500):
+            parts.append(text_body(chunk, fold=fold))
+    if post.poll:
+        parts.append(poll_html(post.poll))
+    if post.quote:
+        parts.extend(quote_html_blocks(post.quote))
+    if include_source:
+        parts.append(source_link(post))
+    return _pack_html_messages(parts)
 
 
 def media_caption(post: Post, mode: DraftMode) -> tuple[str | None, str]:
+    if mode == "clean":
+        return None, clean_source_line(post)
+
     source = source_link(post)
-    if mode == "clean" or not post.text:
+    if not (post.text or post.poll or post.quote):
         return None, source
 
-    body = f"{author_line(post)}\n\n{text_body(post.text)}"
+    parts = [author_line(post)]
+    if post.text:
+        parts.append(text_body(post.text))
+    if post.poll:
+        parts.append(poll_html(post.poll))
+    if post.quote:
+        parts.extend(quote_html_blocks(post.quote))
+    body = "\n\n".join(parts)
     full = f"{body}\n\n{source}"
     if len(full) <= CAPTION_LIMIT:
         return None, full
@@ -132,8 +220,10 @@ def combined_source_messages(posts: tuple[Post, ...]) -> list[str]:
                 f'❙ <a href="{escape(post.article_url, quote=True)}">{escape(title)}</a>'
                 f' · <a href="{escape(post.source_url, quote=True)}">Source</a>'
             )
+            if post.quote and post.quote.source_url:
+                block = f'{block} · <a href="{escape(post.quote.source_url, quote=True)}">Quoted</a>'
         else:
-            block = source_link(post)
+            block = clean_source_line(post)
         if current and len(current) + 1 + len(block) > MESSAGE_LIMIT:
             messages.append(current)
             current = ""
@@ -169,6 +259,45 @@ def _append_rich_text_blocks(blocks: list[dict[str, object]], text: str) -> None
             {"type": "paragraph", "text": line}
             for line in text.splitlines()
             if line.strip()
+        )
+
+
+def _append_rich_poll_blocks(blocks: list[dict[str, object]], poll: Poll) -> None:
+    blocks.extend({"type": "paragraph", "text": line} for line in format_poll_lines(poll))
+
+
+def _append_rich_quote_blocks(blocks: list[dict[str, object]], quote: QuotedPost) -> None:
+    name = quote.author_name or quote.author_handle or "X"
+    handle = quote.author_handle.lstrip("@")
+    if handle:
+        blocks.append(
+            {
+                "type": "paragraph",
+                "text": [
+                    "Quoted ",
+                    {"type": "url", "text": name, "url": f"https://x.com/{handle}"},
+                    ":",
+                ],
+            }
+        )
+    else:
+        blocks.append({"type": "paragraph", "text": f"Quoted {name}:"})
+
+    body_parts: list[str] = []
+    if quote.text:
+        body_parts.append(quote.text)
+    if quote.poll:
+        body_parts.append("\n".join(format_poll_lines(quote.poll)))
+    if body_parts:
+        quote_body = "\n\n".join(body_parts)
+        block_type = "expandable_blockquote" if is_long_text(quote_body) else "blockquote"
+        blocks.append({"type": block_type, "text": quote_body})
+    if quote.source_url:
+        blocks.append(
+            {
+                "type": "paragraph",
+                "text": {"type": "url", "text": "❙ Quoted Source", "url": quote.source_url},
+            }
         )
 
 
@@ -275,7 +404,7 @@ def rich_message_blocks(
         if len(media) <= 1:
             slideshow = False
         else:
-            post_media = [asset for post in posts for asset in post.media]
+            post_media = [asset for post in posts for asset in post.all_media]
             if len(post_media) == len(media):
                 slideshow = should_use_slideshow(post_media)
             else:
@@ -329,23 +458,48 @@ def rich_message_blocks(
                 blocks.append(_rich_author_block(post, index, numbered=len(posts) > 1))
                 if note:
                     _append_rich_text_blocks(blocks, note)
+                if post.poll:
+                    _append_rich_poll_blocks(blocks, post.poll)
+                if post.quote:
+                    _append_rich_quote_blocks(blocks, post.quote)
+            article_links: list[object] = [
+                {"type": "url", "text": f"❙ {title}", "url": post.article_url},
+                " · ",
+                {"type": "url", "text": "Source", "url": post.source_url},
+            ]
+            if mode == "clean" and post.quote and post.quote.source_url:
+                article_links += [
+                    " · ",
+                    {"type": "url", "text": "Quoted", "url": post.quote.source_url},
+                ]
+            blocks.append({"type": "paragraph", "text": article_links})
+            continue
+        if mode == "text" and (post.text or post.poll or post.quote):
+            blocks.append(_rich_author_block(post, index, numbered=len(posts) > 1))
+            if post.text:
+                _append_rich_text_blocks(blocks, post.text)
+            if post.poll:
+                _append_rich_poll_blocks(blocks, post.poll)
+            if post.quote:
+                _append_rich_quote_blocks(blocks, post.quote)
+        if mode == "clean" and post.quote and post.quote.source_url:
             blocks.append(
                 {
                     "type": "paragraph",
                     "text": [
-                        {"type": "url", "text": f"❙ {title}", "url": post.article_url},
+                        {"type": "url", "text": "❙ Source", "url": post.source_url},
                         " · ",
-                        {"type": "url", "text": "Source", "url": post.source_url},
+                        {"type": "url", "text": "Quoted", "url": post.quote.source_url},
                     ],
                 }
             )
-            continue
-        if mode == "text" and post.text:
-            blocks.append(_rich_author_block(post, index, numbered=len(posts) > 1))
-            _append_rich_text_blocks(blocks, post.text)
-        blocks.append(
-            {"type": "paragraph", "text": {"type": "url", "text": "❙ Source", "url": post.source_url}}
-        )
+        else:
+            blocks.append(
+                {
+                    "type": "paragraph",
+                    "text": {"type": "url", "text": "❙ Source", "url": post.source_url},
+                }
+            )
     return blocks
 
 

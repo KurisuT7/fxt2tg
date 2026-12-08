@@ -51,12 +51,9 @@ from .extractor import (
 from .models import Draft, DraftMode, MediaAsset, Post
 from .render import (
     article_title_and_note,
-    author_line,
     media_caption,
     rich_message_blocks,
     should_use_slideshow,
-    source_link,
-    text_body,
     text_messages,
 )
 from .sender import SendError, send_draft
@@ -129,7 +126,7 @@ class FxT2TGBot:
         )
 
     def replied_media_spoilers(self, message: Message, draft: Draft) -> tuple[bool, ...]:
-        count = sum(len(post.media) for post in draft.posts)
+        count = sum(len(post.all_media) for post in draft.posts)
         if self.replied_preview_has_spoiler(message, draft):
             return (True,) * count
         return draft.media_spoilers or (False,) * count
@@ -218,7 +215,7 @@ class FxT2TGBot:
                     LOGGER.info("Guest extraction failed for %s:%s: %s", reference.provider, reference.post_id, exc)
                     result = self._guest_notice("无法读取这条内容。")
                 else:
-                    if post.media:
+                    if post.all_media:
                         staged: list[Message] = []
                         try:
                             staged, media = await send_draft(
@@ -296,7 +293,7 @@ class FxT2TGBot:
             return
 
         clean_link = self._clean_link_result(post)
-        if post.media:
+        if post.all_media:
             staged: list[Message] = []
             try:
                 staged, media = await send_draft(
@@ -391,19 +388,28 @@ class FxT2TGBot:
                 ),
             )
 
-        parts = [author_line(post)]
-        if post.text:
-            body = post.text[:3000]
-            if len(post.text) > 3000:
-                body += "…"
-            parts.append(text_body(body))
-        parts.append(source_link(post))
+        rendered_post = post
+        text_limit = 1800 if post.quote else 3000
+        if len(rendered_post.text) > text_limit:
+            rendered_post = replace(rendered_post, text=f"{rendered_post.text[:text_limit]}…")
+        if rendered_post.quote and len(rendered_post.quote.text) > 1200:
+            rendered_post = replace(
+                rendered_post,
+                quote=replace(rendered_post.quote, text=f"{rendered_post.quote.text[:1200]}…"),
+            )
+        message_text = text_messages(rendered_post, include_source=True, mode=mode)[0]
+        description = (
+            post.text[:100]
+            or (post.quote.text[:100] if post.quote and post.quote.text else "")
+            or (post.poll.choices[0].label[:100] if post.poll and post.poll.choices else "")
+            or post.source_url
+        )
         return InlineQueryResultArticle(
             id=post.status_id,
             title=post.author_name or post.author_handle or "作品预览",
-            description=post.text[:100] or post.source_url,
+            description=description,
             input_message_content=InputTextMessageContent(
-                "\n\n".join(parts),
+                message_text,
                 parse_mode=ParseMode.HTML,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             ),
@@ -417,7 +423,7 @@ class FxT2TGBot:
         mode: DraftMode = "clean",
         spoiler: bool = False,
     ) -> InlineQueryResult:
-        if len(media) != len(post.media) or any(not item.file_id for item in media):
+        if len(media) != len(post.all_media) or any(not item.file_id for item in media):
             raise SendError("Guest media has no reusable Telegram file IDs")
 
         text_before, caption = media_caption(post, mode)
@@ -542,7 +548,7 @@ class FxT2TGBot:
         if draft is None or draft.owner_id != update.effective_user.id:
             await message.reply_text("这不是可选取媒体的预览。")
             return
-        media = [(post, asset) for post in draft.posts for asset in post.media]
+        media = [(post, asset) for post in draft.posts for asset in post.all_media]
         if len(media) < 2:
             await message.reply_text("这条预览没有多个媒体，无需选取。")
             return
@@ -556,7 +562,11 @@ class FxT2TGBot:
             return
 
         source_post, asset = media[index - 1]
-        selected_post = replace(source_post, media=(asset,))
+        selected_post = replace(
+            source_post,
+            media=(asset,),
+            quote=replace(source_post.quote, media=()) if source_post.quote else None,
+        )
         await self._create_and_send(
             update,
             context,
@@ -648,7 +658,7 @@ class FxT2TGBot:
         if draft is None or draft.owner_id != update.effective_user.id:
             await message.reply_text("这不是可添加遮罩的预览。")
             return
-        if not any(post.media for post in draft.posts):
+        if not any(post.all_media for post in draft.posts):
             await message.reply_text("这条预览没有媒体，无法添加遮罩。")
             return
 

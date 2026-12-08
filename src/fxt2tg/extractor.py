@@ -10,7 +10,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import httpx
 
 from . import __version__
-from .models import MediaAsset, Post
+from .models import MediaAsset, Poll, PollChoice, Post, QuotedPost
 from .telegraph import TelegraphClient, TelegraphError, parse_article
 
 _STATUS_RE = re.compile(
@@ -84,6 +84,138 @@ def _positive_int(value: object) -> int | None:
     return None
 
 
+def _non_negative_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and value >= 0:
+        return int(value)
+    return None
+
+
+def _parse_media(status: dict[str, object]) -> tuple[MediaAsset, ...]:
+    media_container = status.get("media") if isinstance(status.get("media"), dict) else {}
+    all_media = media_container.get("all") if isinstance(media_container, dict) else None
+    if not isinstance(all_media, list):
+        return ()
+
+    media: list[MediaAsset] = []
+    for raw in all_media:
+        if not isinstance(raw, dict):
+            continue
+        media_type = raw.get("type")
+        if media_type == "photo":
+            url = raw.get("url")
+            if isinstance(url, str) and url:
+                media.append(
+                    MediaAsset(
+                        "photo",
+                        original_photo_url(url),
+                        _positive_int(raw.get("width")),
+                        _positive_int(raw.get("height")),
+                    )
+                )
+        elif media_type in {"video", "gif"}:
+            url = _best_video_url(raw)
+            if url:
+                media.append(
+                    MediaAsset(
+                        "animation" if media_type == "gif" else "video",
+                        url,
+                        _positive_int(raw.get("width")),
+                        _positive_int(raw.get("height")),
+                    )
+                )
+    return tuple(media)
+
+
+def _parse_poll(raw_poll: object) -> Poll | None:
+    if not isinstance(raw_poll, dict):
+        return None
+    raw_choices = raw_poll.get("choices")
+    if not isinstance(raw_choices, list):
+        return None
+
+    parsed_rows: list[tuple[str, int, float | None]] = []
+    for item in raw_choices:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "").strip()
+        if not label:
+            continue
+        count = _non_negative_int(item.get("count"))
+        raw_pct = item.get("percentage")
+        pct: float | None = None
+        if not isinstance(raw_pct, bool) and isinstance(raw_pct, (int, float)):
+            pct = float(raw_pct)
+        parsed_rows.append((label, count if count is not None else 0, pct))
+
+    if not parsed_rows:
+        return None
+
+    total_votes = _non_negative_int(raw_poll.get("total_votes"))
+    if total_votes is None:
+        total_votes = sum(count for _, count, _ in parsed_rows)
+
+    choices = tuple(
+        PollChoice(
+            label=label,
+            count=count,
+            percentage=(
+                pct
+                if pct is not None
+                else (round(count / total_votes * 100.0, 1) if total_votes > 0 else 0.0)
+            ),
+        )
+        for label, count, pct in parsed_rows
+    )
+
+    ends_at_raw = raw_poll.get("ends_at")
+    ends_at = ends_at_raw.strip() if isinstance(ends_at_raw, str) and ends_at_raw.strip() else None
+
+    time_left: str | None = None
+    for key in ("time_left_en", "time_left", "status"):
+        candidate = raw_poll.get(key)
+        if isinstance(candidate, str) and candidate.strip():
+            time_left = candidate.strip()
+            break
+
+    return Poll(
+        choices=choices,
+        total_votes=total_votes,
+        ends_at=ends_at,
+        time_left=time_left,
+    )
+
+
+def _parse_quote(raw_quote: object, *, depth: int = 1) -> QuotedPost | None:
+    if depth <= 0 or not isinstance(raw_quote, dict):
+        return None
+
+    status_id = str(raw_quote.get("id") or "").strip()
+    source_url = (
+        str(raw_quote.get("url") or "").strip().replace("https://twitter.com/", "https://x.com/")
+    )
+    author = raw_quote.get("author") if isinstance(raw_quote.get("author"), dict) else {}
+    author_name = str(author.get("name") or "").strip()
+    author_handle = str(author.get("screen_name") or "").strip()
+    text = _typed_links(str(raw_quote.get("text") or ""), raw_quote.get("raw_text")).strip()
+    media = _parse_media(raw_quote)
+    poll = _parse_poll(raw_quote.get("poll"))
+
+    if not any((text, media, poll, source_url, author_name, author_handle)):
+        return None
+
+    return QuotedPost(
+        status_id=status_id,
+        source_url=source_url,
+        text=text,
+        author_name=author_name,
+        author_handle=author_handle,
+        media=media,
+        poll=poll,
+    )
+
+
 def _best_video_url(item: dict[str, object]) -> str | None:
     formats = item.get("formats")
     candidates: list[dict[str, object]] = []
@@ -147,6 +279,8 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
         raise ExtractError("FxTwitter returned an incomplete post")
 
     author = status.get("author") if isinstance(status.get("author"), dict) else {}
+    quote = _parse_quote(status.get("quote"), depth=1)
+    poll = _parse_poll(status.get("poll"))
     article = parse_article(status)
     if article is not None and article_url:
         extra = _typed_links(article.extra_text, status.get("raw_text")).strip()
@@ -159,40 +293,9 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
             author_handle=str(author.get("screen_name") or "").strip(),
             media=(),
             article_url=article_url,
+            quote=quote,
+            poll=poll,
         )
-
-    media_container = status.get("media") if isinstance(status.get("media"), dict) else {}
-    all_media = media_container.get("all") if isinstance(media_container, dict) else None
-    if not isinstance(all_media, list):
-        all_media = []
-
-    media: list[MediaAsset] = []
-    for raw in all_media:
-        if not isinstance(raw, dict):
-            continue
-        media_type = raw.get("type")
-        if media_type == "photo":
-            url = raw.get("url")
-            if isinstance(url, str) and url:
-                media.append(
-                    MediaAsset(
-                        "photo",
-                        original_photo_url(url),
-                        _positive_int(raw.get("width")),
-                        _positive_int(raw.get("height")),
-                    )
-                )
-        elif media_type in {"video", "gif"}:
-            url = _best_video_url(raw)
-            if url:
-                media.append(
-                    MediaAsset(
-                        "animation" if media_type == "gif" else "video",
-                        url,
-                        _positive_int(raw.get("width")),
-                        _positive_int(raw.get("height")),
-                    )
-                )
 
     return Post(
         status_id=status_id,
@@ -200,7 +303,9 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
         text=_typed_links(str(status.get("text") or ""), status.get("raw_text")).strip(),
         author_name=str(author.get("name") or "").strip(),
         author_handle=str(author.get("screen_name") or "").strip(),
-        media=tuple(media),
+        media=_parse_media(status),
+        quote=quote,
+        poll=poll,
     )
 
 

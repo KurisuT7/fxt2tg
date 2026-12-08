@@ -151,14 +151,21 @@ Available to `OWNER_ID` only:
 
 - Text-only posts include author, body, and `❙ Source`. Post bodies estimated to exceed six phone
   lines are wrapped in an expandable quote (`<blockquote expandable>`).
+- X quote tweets preserve quoted author, text, source link, quoted media (appended after primary
+  media in one preview and supported by `/pick`, `/spoiler`, and `/combine`), and any nested poll up
+  to one level deep. Clean media captions stay concise with source attribution, while `/text` and
+  text-only previews show the full attributed quote block.
+- X polls render all choices, vote percentages, vote counts, total votes, and remaining time or
+  final status in text-only previews and `/text` mode (interactive Telegram voting is not used).
 - X long-form Articles (accessed via `/status/<id>`) are converted into Telegraph pages and cached
   in SQLite so previews, guest replies, and channel posts render Instant View cards. Oversized
   articles split across linked Telegraph pages automatically.
 - X GIFs are sent as Telegram animations. Galleries fitting within two album rows use native media
   groups; galleries exceeding two rows or mixing animations use Bot API 10.3 rich messages
   (`slideshow` or `collage`, up to 50 items per message).
-- `/publish` deduplicates permanently by source ID across restarts. Deleting a channel post does
-  not clear this record; use `/republish` when an intentional repost is needed.
+- `/publish` deduplicates permanently by top-level source ID across restarts (publishing a quote
+  tweet does not block publishing the quoted post separately). Deleting a channel post does not
+  clear this record; use `/republish` when an intentional repost is needed.
 
 ## Optional integrations
 

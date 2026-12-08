@@ -1,8 +1,9 @@
 import unittest
 
-from fxt2tg.models import MediaAsset, Post
+from fxt2tg.models import MediaAsset, Poll, PollChoice, Post, QuotedPost
 from fxt2tg.render import (
     CAPTION_LIMIT,
+    MESSAGE_LIMIT,
     album_row_count,
     combined_source_messages,
     combined_text_messages,
@@ -217,6 +218,118 @@ class RenderTests(unittest.TestCase):
         seven_blocks = rich_message_blocks((seven,), "clean", seven_payloads)
         self.assertEqual(seven_blocks[0]["type"], "slideshow")
         self.assertEqual(len(seven_blocks[0]["blocks"]), 7)
+
+    def test_quote_and_poll_render_across_modes_and_rich_blocks(self) -> None:
+        poll = Poll(
+            choices=(
+                PollChoice("Python", 120, 60.0),
+                PollChoice("Rust", 80, 40.0),
+            ),
+            total_votes=200,
+            ends_at="2026-01-02T12:00:00Z",
+            time_left="2 hours left",
+        )
+        quoted = QuotedPost(
+            status_id="222",
+            source_url="https://x.com/bob/status/222",
+            text="Quoted <text>",
+            author_name="Bob",
+            author_handle="bob",
+            media=(MediaAsset("photo", "https://pbs.twimg.com/quoted.jpg", 900, 1200),),
+            poll=Poll(
+                choices=(PollChoice("Yes", 3, 75.0), PollChoice("No", 1, 25.0)),
+                total_votes=4,
+                time_left="Final results",
+            ),
+        )
+        quoted_post = Post(
+            "111",
+            "https://x.com/alice/status/111",
+            "My comment",
+            "Alice",
+            "alice",
+            (MediaAsset("photo", "https://pbs.twimg.com/primary.jpg", 900, 1200),),
+            quote=quoted,
+            poll=poll,
+        )
+
+        before, clean_caption = media_caption(quoted_post, "clean")
+        self.assertIsNone(before)
+        self.assertEqual(
+            clean_caption,
+            '❙ <a href="https://x.com/alice/status/111">Source</a> · '
+            '<a href="https://x.com/bob/status/222">Quoted</a>',
+        )
+
+        before, text_caption = media_caption(quoted_post, "text")
+        self.assertIsNone(before)
+        self.assertIn("My comment", text_caption)
+        self.assertIn("• Python — 60% (120)", text_caption)
+        self.assertIn("200 votes · 2 hours left", text_caption)
+        self.assertIn('<blockquote>Quoted <a href="https://x.com/bob">Bob</a>:', text_caption)
+        self.assertIn("Quoted &lt;text&gt;", text_caption)
+        self.assertIn("• Yes — 75% (3)", text_caption)
+        self.assertIn('❙ <a href="https://x.com/bob/status/222">Quoted Source</a></blockquote>', text_caption)
+
+        combined_sources = combined_source_messages((quoted_post,))
+        self.assertEqual(combined_sources, [clean_caption])
+        combined_texts = combined_text_messages((quoted_post,))
+        self.assertIn("• Python — 60% (120)", combined_texts[0])
+        self.assertIn("Quoted Source", combined_texts[0])
+
+        payloads = [{"type": "photo", "media": "p1"}, {"type": "photo", "media": "p2"}]
+        clean_blocks = rich_message_blocks((quoted_post,), "clean", payloads)
+        self.assertEqual(clean_blocks[0]["type"], "collage")
+        self.assertEqual(
+            clean_blocks[1],
+            {
+                "type": "paragraph",
+                "text": [
+                    {"type": "url", "text": "❙ Source", "url": "https://x.com/alice/status/111"},
+                    " · ",
+                    {"type": "url", "text": "Quoted", "url": "https://x.com/bob/status/222"},
+                ],
+            },
+        )
+
+        text_blocks = rich_message_blocks((quoted_post,), "text", payloads)
+        self.assertTrue(any(block.get("text") == "• Python — 60% (120)" for block in text_blocks))
+        self.assertTrue(any(block.get("type") == "blockquote" for block in text_blocks))
+        self.assertTrue(
+            any(
+                isinstance(block.get("text"), dict)
+                and block["text"].get("url") == "https://x.com/bob/status/222"
+                for block in text_blocks
+            )
+        )
+
+    def test_long_quote_splits_within_message_limit_and_overflows_caption(self) -> None:
+        long_quote = QuotedPost(
+            status_id="333",
+            source_url="https://x.com/bob/status/333",
+            text="引" * 4000,
+            author_name="Bob",
+            author_handle="bob",
+        )
+        long_post = Post(
+            "332",
+            "https://x.com/alice/status/332",
+            "主" * 3000,
+            "Alice",
+            "alice",
+            (MediaAsset("photo", "https://pbs.twimg.com/a.jpg"),),
+            quote=long_quote,
+        )
+        before, caption = media_caption(long_post, "text")
+        self.assertIsNotNone(before)
+        self.assertEqual(caption, '❙ <a href="https://x.com/alice/status/332">Source</a>')
+
+        messages = text_messages(long_post, include_source=True, mode="text")
+        self.assertGreaterEqual(len(messages), 2)
+        for message in messages:
+            self.assertLessEqual(len(message), MESSAGE_LIMIT)
+        self.assertIn("Quoted Source", messages[-1])
+        self.assertIn("https://x.com/alice/status/332", messages[-1])
 
 
 if __name__ == "__main__":
