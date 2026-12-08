@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from dataclasses import replace
@@ -1073,6 +1074,58 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     await service.telegraph.close()
                     service.storage.close()
 
+    async def test_http_ingest_rejects_non_ascii_bearer_token(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = FxT2TGBot(
+                Config(
+                    bot_token="123:token",
+                    owner_id=42,
+                    channel_username="@channel",
+                    data_dir=Path(temp_dir),
+                    fx_api_base="https://api.fxtwitter.com",
+                    ingest_listen=("127.0.0.1", 0),
+                    ingest_token="secret-ingest-token-1234",
+                )
+            )
+            bot = AsyncMock()
+            loop = asyncio.get_running_loop()
+            loop_exceptions: list[dict[str, object]] = []
+            previous_handler = loop.get_exception_handler()
+            loop.set_exception_handler(lambda _loop, context: loop_exceptions.append(context))
+            try:
+                await service.start_ingest_server(bot)
+                assert service._ingest_server is not None
+                port = service._ingest_server.sockets[0].getsockname()[1]
+
+                for auth_header in (b"Bearer wrong-token", b"Bearer test\xff"):
+                    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                    try:
+                        request = (
+                            b"POST /ingest HTTP/1.1\r\n"
+                            b"Host: 127.0.0.1\r\n"
+                            b"Authorization: " + auth_header + b"\r\n"
+                            b"Content-Length: 0\r\n\r\n"
+                        )
+                        writer.write(request)
+                        await writer.drain()
+                        response = await asyncio.wait_for(reader.read(), timeout=5.0)
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+                    self.assertTrue(response.startswith(b"HTTP/1.1 401 "))
+                    self.assertIn(b'"unauthorized"', response)
+
+                await asyncio.sleep(0)
+                self.assertEqual(loop_exceptions, [])
+            finally:
+                loop.set_exception_handler(previous_handler)
+                if service._ingest_server is not None:
+                    await service.post_shutdown(SimpleNamespace())
+                else:
+                    await service.fx.close()
+                    await service.pixiv.close()
+                    await service.telegraph.close()
+                    service.storage.close()
 
     def test_cli_version_exits_cleanly_without_env(self) -> None:
         import io
