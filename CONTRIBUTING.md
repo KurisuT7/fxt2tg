@@ -33,3 +33,29 @@ type(optional-scope): concise imperative summary
 
 Record user-visible changes under `Unreleased` in [CHANGELOG.md](CHANGELOG.md). By contributing,
 you agree that your contribution is licensed under the [MIT License](LICENSE).
+
+## Releases
+
+Python wheel and source distribution releases are automated by
+[`.github/workflows/release.yml`](.github/workflows/release.yml) on `v*.*.*` tags:
+
+1. Update the version to `X.Y.Z` in `pyproject.toml`, `src/fxt2tg/__init__.py`, and a dated
+   `## [X.Y.Z] - YYYY-MM-DD` section in `CHANGELOG.md`.
+2. Run local release verification before tagging:
+
+   ```bash
+   python scripts/verify_release.py --tag vX.Y.Z
+   ruff check src tests
+   python -m unittest discover -s tests
+   rm -rf dist && python -m build && python -m twine check dist/*
+   (cd dist && sha256sum -- * > ../SHA256SUMS.txt) && mv SHA256SUMS.txt dist/SHA256SUMS.txt
+   (cd dist && sha256sum -c SHA256SUMS.txt)
+   ```
+
+3. Push the annotated or lightweight tag `vX.Y.Z` (or trigger the **Release** workflow via
+   `workflow_dispatch` for a dry-run validation).
+4. Review the generated draft GitHub Release containing the `.whl`, `.tar.gz`, `SHA256SUMS.txt`,
+   and SLSA build provenance attestations. If companion shortcuts changed, compile and attach the
+   pre-signed `.shortcut` bundles manually following [shortcuts/README.md](shortcuts/README.md),
+   then publish the release.
+

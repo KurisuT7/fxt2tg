@@ -35,5 +35,13 @@
 - Unit tests: `PYTHONPATH=src python -m unittest discover -s tests`
 - Packaging (when `pyproject.toml`, entry points, or included files change):
   `python -m build && python -m twine check dist/*`
+- Release verification (before tagging `vX.Y.Z`):
+  - Check version parity across git tag, `pyproject.toml`, `src/fxt2tg/__init__.py`, and
+    `CHANGELOG.md`: `python scripts/verify_release.py --tag vX.Y.Z`
+  - Build distributions, verify metadata, smoke-test wheel installation (`fxt2tg --version`), and
+    generate `dist/SHA256SUMS.txt`.
+  - Pushing a `v*.*.*` tag runs `.github/workflows/release.yml` to validate parity, run tests and
+    packaging checks, attach SLSA build provenance, and create a draft GitHub Release (where
+    optional pre-signed `.shortcut` bundles may be attached before publishing).
 - Keep `README.md`, `README.zh-CN.md`, `docs/`, and `shortcuts/` synchronized whenever user-facing
   behavior or configuration changes.
