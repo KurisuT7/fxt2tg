@@ -31,6 +31,7 @@
 
 ## Validation
 
+- Pre-commit hooks: `pre-commit run --all-files`
 - Lint: `ruff check src tests`
 - Unit tests: `PYTHONPATH=src python -m unittest discover -s tests`
 - Packaging (when `pyproject.toml`, entry points, or included files change):

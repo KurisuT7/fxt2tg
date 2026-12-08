@@ -9,6 +9,8 @@ deployment architecture.
 python3 -m venv .venv
 . .venv/bin/activate             # Windows PowerShell: .venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"
+pre-commit install
+pre-commit run --all-files
 ruff check src tests
 python -m unittest discover -s tests
 python -m build

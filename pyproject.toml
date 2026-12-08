@@ -31,6 +31,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "build>=1.2,<2",
+    "pre-commit>=4,<5",
     "ruff>=0.9,<1",
     "twine>=6,<8",
 ]
