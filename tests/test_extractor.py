@@ -13,7 +13,9 @@ from fxt2tg.extractor import (
     original_photo_url,
     parse_pixiv_post,
     parse_post,
+    with_file_ids,
 )
+from fxt2tg.models import MediaAsset
 from fxt2tg.storage import Storage
 from fxt2tg.telegraph import TelegraphClient
 
@@ -271,6 +273,73 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(len(post.media), 2)
         self.assertEqual((post.media[0].width, post.media[0].height), (2048, 2720))
         self.assertEqual(post.media[0].referer, "https://www.pixiv.net/")
+        self.assertIsNone(post.media[0].fallback_url)
+
+    def test_parse_pixiv_post_captures_regular_or_small_fallback_url(self) -> None:
+        post = parse_pixiv_post(
+            "10000002",
+            {
+                "error": False,
+                "body": {
+                    "illustType": 0,
+                    "title": "Large Artwork",
+                    "description": "",
+                    "userName": "Example Artist",
+                },
+            },
+            {
+                "error": False,
+                "body": [
+                    {
+                        "urls": {
+                            "original": "https://i.pximg.net/original-1.png",
+                            "regular": "https://i.pximg.net/regular-1.jpg",
+                            "small": "https://i.pximg.net/small-1.jpg",
+                        },
+                        "width": 4000,
+                        "height": 6000,
+                    },
+                    {
+                        "urls": {
+                            "original": "https://i.pximg.net/original-2.png",
+                            "small": "https://i.pximg.net/small-2.jpg",
+                        },
+                        "width": 3000,
+                        "height": 3000,
+                    },
+                    {
+                        "urls": {
+                            "original": "https://i.pximg.net/same.jpg",
+                            "regular": "https://i.pximg.net/same.jpg",
+                        },
+                        "width": 1200,
+                        "height": 900,
+                    },
+                ],
+            },
+        )
+
+        self.assertEqual(post.media[0].fallback_url, "https://i.pximg.net/regular-1.jpg")
+        self.assertEqual(post.media[1].fallback_url, "https://i.pximg.net/small-2.jpg")
+        self.assertIsNone(post.media[2].fallback_url)
+
+        cached = with_file_ids(post.media, ["f1", "f2", "f3"])
+        self.assertEqual(cached[0].file_id, "f1")
+        self.assertEqual(cached[0].fallback_url, "https://i.pximg.net/regular-1.jpg")
+        self.assertEqual(cached[1].fallback_url, "https://i.pximg.net/small-2.jpg")
+        self.assertIsNone(cached[2].fallback_url)
+
+        legacy = MediaAsset.from_dict(
+            {
+                "kind": "photo",
+                "url": "https://i.pximg.net/legacy.png",
+                "width": 1000,
+                "height": 1000,
+                "file_id": None,
+                "referer": "https://www.pixiv.net/",
+            }
+        )
+        self.assertIsNone(legacy.fallback_url)
 
     def test_parse_pixiv_post_rejects_ugoira(self) -> None:
         with self.assertRaisesRegex(ExtractError, "ugoira"):

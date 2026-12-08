@@ -18,6 +18,7 @@ from telegram import (
     BotCommandScopeChat,
     InlineQueryResult,
     InlineQueryResultArticle,
+    InlineQueryResultCachedDocument,
     InlineQueryResultCachedMpeg4Gif,
     InlineQueryResultCachedPhoto,
     InlineQueryResultCachedVideo,
@@ -421,7 +422,7 @@ class FxT2TGBot:
             raise SendError("Guest media has no reusable Telegram file IDs")
 
         text_before, caption = media_caption(post, mode)
-        if len(media) == 1 and not spoiler and text_before is None:
+        if len(media) == 1 and text_before is None and (not spoiler or media[0].kind == "document"):
             item = media[0]
             if item.kind == "photo":
                 return InlineQueryResultCachedPhoto(
@@ -434,6 +435,12 @@ class FxT2TGBot:
                     title=post.author_name or "视频预览",
                     caption=caption, parse_mode=ParseMode.HTML,
                 )
+            if item.kind == "document":
+                return InlineQueryResultCachedDocument(
+                    id=post.status_id, document_file_id=item.file_id,
+                    title=post.author_name or "文件预览",
+                    caption=caption, parse_mode=ParseMode.HTML,
+                )
             return InlineQueryResultCachedMpeg4Gif(
                 id=post.status_id, mpeg4_file_id=item.file_id,
                 caption=caption, parse_mode=ParseMode.HTML,
@@ -442,7 +449,7 @@ class FxT2TGBot:
         payloads: list[dict[str, object]] = []
         for item in media:
             payload: dict[str, object] = {"type": item.kind, "media": item.file_id}
-            if spoiler:
+            if spoiler and item.kind != "document":
                 payload["has_spoiler"] = True
             payloads.append(payload)
         blocks = rich_message_blocks(

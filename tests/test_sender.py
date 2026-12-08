@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
-from telegram import InputFile, LinkPreviewOptions
+from telegram import InputFile, InputMediaDocument, LinkPreviewOptions
 from telegram.request._requestparameter import RequestParameter
 
 from fxt2tg.models import Draft, MediaAsset, Post
@@ -27,6 +27,7 @@ class FakeBot:
             photo=[SimpleNamespace(file_id="cached-photo")],
             video=None,
             animation=None,
+            document=None,
         )
 
     async def send_video(self, **kwargs):
@@ -36,6 +37,7 @@ class FakeBot:
             photo=None,
             video=SimpleNamespace(file_id="cached-video"),
             animation=None,
+            document=None,
         )
 
     async def send_animation(self, **kwargs):
@@ -45,6 +47,17 @@ class FakeBot:
             photo=None,
             video=None,
             animation=SimpleNamespace(file_id="cached-animation"),
+            document=None,
+        )
+
+    async def send_document(self, **kwargs):
+        self.calls.append(("document", kwargs))
+        return SimpleNamespace(
+            message_id=15,
+            photo=None,
+            video=None,
+            animation=None,
+            document=SimpleNamespace(file_id="cached-document"),
         )
 
     async def send_media_group(self, **kwargs):
@@ -54,15 +67,31 @@ class FakeBot:
             if name == "media_group"
         )
         self.calls.append(("media_group", kwargs))
-        return [
-            SimpleNamespace(
-                message_id=12 + prior_media + index,
-                photo=[SimpleNamespace(file_id=f"cached-photo-{prior_media + index + 1}")],
-                video=None,
-                animation=None,
-            )
-            for index, _ in enumerate(kwargs["media"])
-        ]
+        messages = []
+        for index, item in enumerate(kwargs["media"]):
+            if isinstance(item, InputMediaDocument):
+                messages.append(
+                    SimpleNamespace(
+                        message_id=12 + prior_media + index,
+                        photo=None,
+                        video=None,
+                        animation=None,
+                        document=SimpleNamespace(
+                            file_id=f"cached-document-{prior_media + index + 1}"
+                        ),
+                    )
+                )
+            else:
+                messages.append(
+                    SimpleNamespace(
+                        message_id=12 + prior_media + index,
+                        photo=[SimpleNamespace(file_id=f"cached-photo-{prior_media + index + 1}")],
+                        video=None,
+                        animation=None,
+                        document=None,
+                    )
+                )
+        return messages
 
     async def send_message(self, **kwargs):
         self.calls.append(("message", kwargs))
@@ -242,6 +271,202 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(destination.read_bytes(), b"image")
 
         self.assertEqual(seen_referer, "https://www.pixiv.net/")
+
+    async def test_photo_over_10_mb_switches_to_fallback_url_as_photo(self) -> None:
+        requested: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requested.append(str(request.url))
+            if request.url.path.endswith("original.png"):
+                return httpx.Response(200, headers={"content-length": str(12 * 1024 * 1024)})
+            return httpx.Response(200, content=b"regular-jpg")
+
+        asset = MediaAsset(
+            "photo",
+            "https://i.pximg.net/original.png",
+            2000,
+            3000,
+            referer="https://www.pixiv.net/",
+            fallback_url="https://i.pximg.net/regular.jpg",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            destination = Path(temp_dir) / "photo.png"
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                resolved = await _download(client, asset, destination)
+            self.assertEqual(destination.read_bytes(), b"regular-jpg")
+
+        self.assertEqual(
+            requested,
+            ["https://i.pximg.net/original.png", "https://i.pximg.net/regular.jpg"],
+        )
+        self.assertEqual(resolved.kind, "photo")
+        self.assertEqual(resolved.url, "https://i.pximg.net/regular.jpg")
+
+    async def test_photo_over_10_mb_without_fallback_downgrades_to_document(self) -> None:
+        chunk = b"a" * (1024 * 1024)
+
+        class ElevenMbStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for _ in range(11):
+                    yield chunk
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-length": str(11 * 1024 * 1024)},
+                stream=ElevenMbStream(),
+            )
+
+        asset = MediaAsset("photo", "https://i.pximg.net/huge.png", 2000, 2000)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            destination = Path(temp_dir) / "huge.png"
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                resolved = await _download(client, asset, destination)
+            self.assertEqual(destination.stat().st_size, 11 * 1024 * 1024)
+
+        self.assertEqual(resolved.kind, "document")
+        self.assertEqual(resolved.url, "https://i.pximg.net/huge.png")
+
+    async def test_photo_fallback_over_50_mb_still_raises_send_error(self) -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("original.png"):
+                return httpx.Response(200, headers={"content-length": str(12 * 1024 * 1024)})
+            return httpx.Response(200, headers={"content-length": str(51 * 1024 * 1024)})
+
+        asset = MediaAsset(
+            "photo",
+            "https://i.pximg.net/original.png",
+            2000,
+            2000,
+            fallback_url="https://i.pximg.net/regular.png",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                with self.assertRaisesRegex(SendError, "50 MB"):
+                    await _download(client, asset, Path(temp_dir) / "photo.png")
+
+    async def test_dimension_sum_over_10000_uses_fallback_url_without_fetching_original(self) -> None:
+        requested: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requested.append(str(request.url))
+            return httpx.Response(200, content=b"regular-bytes")
+
+        asset = MediaAsset(
+            "photo",
+            "https://i.pximg.net/original.png",
+            6000,
+            5000,
+            referer="https://www.pixiv.net/",
+            fallback_url="https://i.pximg.net/regular.jpg",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            destination = Path(temp_dir) / "photo.png"
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                resolved = await _download(client, asset, destination)
+            self.assertEqual(destination.read_bytes(), b"regular-bytes")
+
+        self.assertEqual(requested, ["https://i.pximg.net/regular.jpg"])
+        self.assertEqual(resolved.kind, "photo")
+        self.assertEqual(resolved.url, "https://i.pximg.net/regular.jpg")
+
+    async def test_tall_aspect_ratio_downgrades_to_document_and_caches_file_id(self) -> None:
+        requested: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requested.append(str(request.url))
+            return httpx.Response(200, content=b"tall-manga")
+
+        value = draft()
+        tall_post = Post(
+            "pixiv:999",
+            "https://www.pixiv.net/artworks/999",
+            "Tall Manga",
+            "Artist",
+            "",
+            (
+                MediaAsset(
+                    "photo",
+                    "https://i.pximg.net/tall.png",
+                    500,
+                    12000,
+                    referer="https://www.pixiv.net/",
+                    fallback_url="https://i.pximg.net/tall_regular.jpg",
+                ),
+            ),
+        )
+        bot = FakeBot()
+        transport = httpx.MockTransport(handler)
+        original_client = httpx.AsyncClient
+
+        def client_factory(**kwargs):
+            return original_client(transport=transport, **kwargs)
+
+        with patch("fxt2tg.sender.httpx.AsyncClient", client_factory):
+            _, cached = await send_draft(
+                bot, 42, replace(value, post=tall_post), spoiler=True
+            )
+
+        self.assertEqual(requested, ["https://i.pximg.net/tall_regular.jpg"])
+        self.assertEqual([name for name, _ in bot.calls], ["document"])
+        self.assertNotIn("has_spoiler", bot.calls[0][1])
+        self.assertEqual(cached[0].kind, "document")
+        self.assertEqual(cached[0].file_id, "cached-document")
+        self.assertEqual(cached[0].url, "https://i.pximg.net/tall_regular.jpg")
+        self.assertEqual(cached[0].fallback_url, "https://i.pximg.net/tall_regular.jpg")
+
+        # Re-sending with the cached document file_id skips download and sends as document.
+        cached_bot = FakeBot()
+        await send_draft(
+            cached_bot, 42, replace(value, post=replace(tall_post, media=cached)), spoiler=True
+        )
+        self.assertEqual([name for name, _ in cached_bot.calls], ["document"])
+        self.assertEqual(cached_bot.calls[0][1]["document"], "cached-document")
+        self.assertNotIn("has_spoiler", cached_bot.calls[0][1])
+
+    async def test_mixed_photo_and_document_batch_bypasses_rich_and_sends_individually(self) -> None:
+        value = draft()
+        mixed_assets = (
+            MediaAsset("photo", "https://i.pximg.net/1.jpg", 900, 1200, file_id="p-1"),
+            MediaAsset("document", "https://i.pximg.net/2.png", 500, 12000, file_id="d-2"),
+            MediaAsset("photo", "https://i.pximg.net/3.jpg", 900, 1200, file_id="p-3"),
+            MediaAsset("photo", "https://i.pximg.net/4.jpg", 900, 1200, file_id="p-4"),
+            MediaAsset("photo", "https://i.pximg.net/5.jpg", 900, 1200, file_id="p-5"),
+            MediaAsset("photo", "https://i.pximg.net/6.jpg", 900, 1200, file_id="p-6"),
+            MediaAsset("photo", "https://i.pximg.net/7.jpg", 900, 1200, file_id="p-7"),
+        )
+        bot = FakeBot()
+        messages, cached = await send_draft(
+            bot, 42, replace(value, post=replace(value.post, media=mixed_assets)), spoiler=True
+        )
+
+        self.assertEqual(
+            [name for name, _ in bot.calls],
+            ["photo", "document", "photo", "photo", "photo", "photo", "photo"],
+        )
+        self.assertTrue(bot.calls[0][1]["has_spoiler"])
+        self.assertNotIn("has_spoiler", bot.calls[1][1])
+        self.assertEqual(len(messages), 7)
+        self.assertEqual(cached[1].kind, "document")
+        self.assertEqual(cached[1].file_id, "cached-document")
+
+    async def test_all_document_batch_uses_media_group_with_input_media_document(self) -> None:
+        value = draft()
+        docs = (
+            MediaAsset("document", "https://i.pximg.net/1.png", 500, 12000, file_id="doc-1"),
+            MediaAsset("document", "https://i.pximg.net/2.png", 500, 12000, file_id="doc-2"),
+        )
+        bot = FakeBot()
+        messages, cached = await send_draft(
+            bot, 42, replace(value, post=replace(value.post, media=docs)), spoiler=True
+        )
+
+        self.assertEqual([name for name, _ in bot.calls], ["media_group"])
+        album = bot.calls[0][1]["media"]
+        self.assertTrue(all(isinstance(item, InputMediaDocument) for item in album))
+        self.assertEqual([item.media for item in album], ["doc-1", "doc-2"])
+        self.assertEqual(len(messages), 2)
+        self.assertEqual([item.file_id for item in cached], ["cached-document-1", "cached-document-2"])
 
     async def test_cached_clean_preview_is_media_plus_source(self) -> None:
         bot = FakeBot()

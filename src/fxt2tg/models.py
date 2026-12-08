@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
-MediaKind = Literal["photo", "video", "animation"]
+MediaKind = Literal["photo", "video", "animation", "document"]
 DraftMode = Literal["clean", "text"]
 
 
@@ -15,6 +15,7 @@ class MediaAsset:
     height: int | None = None
     file_id: str | None = None
     referer: str | None = None
+    fallback_url: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -28,6 +29,7 @@ class MediaAsset:
             height=value.get("height"),
             file_id=value.get("file_id"),
             referer=value.get("referer"),
+            fallback_url=value.get("fallback_url"),
         )
 
 

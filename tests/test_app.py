@@ -822,6 +822,18 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.type, expected_type)
             self.assertEqual(getattr(result, field), "cached-id")
 
+    async def test_guest_single_document_uses_cached_document(self) -> None:
+        asset = MediaAsset(
+            "document", "https://i.pximg.net/tall.png", 500, 12000, file_id="doc-file-id"
+        )
+        post = Post("pixiv:999", "https://www.pixiv.net/artworks/999", "", "Artist", "", (asset,))
+        for spoiler in (False, True):
+            result = self.service._guest_media_result(post, (asset,), spoiler=spoiler)
+            self.assertEqual(result.type, "document")
+            self.assertEqual(result.document_file_id, "doc-file-id")
+            self.assertEqual(result.title, "Artist")
+            self.assertIn(post.source_url, result.caption)
+
     async def test_guest_large_pixiv_work_keeps_every_page(self) -> None:
         media = tuple(
             MediaAsset(

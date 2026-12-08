@@ -242,6 +242,16 @@ def parse_pixiv_post(
             continue
         original = urls.get("original")
         if isinstance(original, str) and original:
+            fallback_url = next(
+                (
+                    candidate
+                    for key in ("regular", "small")
+                    if isinstance((candidate := urls.get(key)), str)
+                    and candidate
+                    and candidate != original
+                ),
+                None,
+            )
             media.append(
                 MediaAsset(
                     "photo",
@@ -249,6 +259,7 @@ def parse_pixiv_post(
                     _positive_int(raw.get("width")),
                     _positive_int(raw.get("height")),
                     referer="https://www.pixiv.net/",
+                    fallback_url=fallback_url,
                 )
             )
     if not media:
@@ -345,6 +356,14 @@ class PixivClient:
 
 def with_file_ids(media: Iterable[MediaAsset], file_ids: Iterable[str]) -> tuple[MediaAsset, ...]:
     return tuple(
-        MediaAsset(item.kind, item.url, item.width, item.height, file_id, item.referer)
+        MediaAsset(
+            item.kind,
+            item.url,
+            item.width,
+            item.height,
+            file_id,
+            item.referer,
+            item.fallback_url,
+        )
         for item, file_id in zip(media, file_ids, strict=True)
     )

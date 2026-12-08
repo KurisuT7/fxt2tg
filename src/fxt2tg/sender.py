@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 from contextlib import AsyncExitStack, ExitStack, suppress
+from dataclasses import replace
 from html import escape
 from pathlib import Path
 from urllib.parse import urlparse
@@ -10,6 +11,7 @@ import httpx
 from telegram import (
     Bot,
     InputFile,
+    InputMediaDocument,
     InputMediaPhoto,
     InputMediaVideo,
     LinkPreviewOptions,
@@ -30,6 +32,9 @@ from .render import (
 )
 
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+MAX_PHOTO_BYTES = 10 * 1024 * 1024
+MAX_PHOTO_DIMENSION_SUM = 10_000
+MAX_PHOTO_ASPECT_RATIO = 20
 LOCAL_MAX_VIDEO_BYTES = 2_000_000_000
 ALBUM_LIMIT = 10
 RICH_MEDIA_LIMIT = 50
@@ -39,11 +44,30 @@ class SendError(RuntimeError):
     pass
 
 
-def _temporary_suffix(asset: MediaAsset) -> str:
-    if asset.kind != "photo":
+class _FileTooLargeError(SendError):
+    pass
+
+
+def _temporary_suffix(asset: MediaAsset, *, url: str | None = None) -> str:
+    if asset.kind in {"video", "animation"}:
         return ".mp4"
-    suffix = Path(urlparse(asset.url).path).suffix.lower()
-    return suffix if suffix in {".jpg", ".jpeg", ".png"} else ".jpg"
+    suffix = Path(urlparse(url or asset.url).path).suffix.lower()
+    return suffix if suffix in {".jpg", ".jpeg", ".png", ".webp", ".gif"} else ".jpg"
+
+
+def _exceeds_photo_dimension_sum(asset: MediaAsset) -> bool:
+    return (
+        asset.kind == "photo"
+        and asset.width is not None
+        and asset.height is not None
+        and asset.width + asset.height > MAX_PHOTO_DIMENSION_SUM
+    )
+
+
+def _exceeds_photo_aspect_ratio(asset: MediaAsset) -> bool:
+    if asset.kind != "photo" or not asset.width or not asset.height:
+        return False
+    return max(asset.width, asset.height) > min(asset.width, asset.height) * MAX_PHOTO_ASPECT_RATIO
 
 
 def _message_file_id(message: Message) -> str:
@@ -53,7 +77,33 @@ def _message_file_id(message: Message) -> str:
         return message.video.file_id
     if message.animation:
         return message.animation.file_id
+    if getattr(message, "document", None):
+        return message.document.file_id
     raise SendError("Telegram did not return a reusable media file ID")
+
+
+async def _stream_to_path(
+    client: httpx.AsyncClient,
+    url: str,
+    destination: Path,
+    *,
+    limit: int,
+    limit_label: str,
+    headers: dict[str, str] | None,
+) -> int:
+    total = 0
+    async with client.stream("GET", url, headers=headers) as response:
+        response.raise_for_status()
+        declared = response.headers.get("content-length")
+        if declared and int(declared) > limit:
+            raise _FileTooLargeError(f"Media is larger than the {limit_label} limit")
+        with destination.open("wb") as output:
+            async for chunk in response.aiter_bytes():
+                total += len(chunk)
+                if total > limit:
+                    raise _FileTooLargeError(f"Media is larger than the {limit_label} limit")
+                output.write(chunk)
+    return total
 
 
 async def _download(
@@ -62,27 +112,95 @@ async def _download(
     destination: Path,
     *,
     local_bot_api: bool = False,
-) -> None:
-    total = 0
-    limit = LOCAL_MAX_VIDEO_BYTES if local_bot_api and asset.kind != "photo" else MAX_DOWNLOAD_BYTES
-    if limit == LOCAL_MAX_VIDEO_BYTES:
-        limit_label = "2000 MB local Bot API"
-    elif local_bot_api:
-        limit_label = "50 MB photo download"
-    else:
-        limit_label = "50 MB cloud Bot API"
+) -> MediaAsset:
     headers = {"Referer": asset.referer} if asset.referer else None
-    async with client.stream("GET", asset.url, headers=headers) as response:
-        response.raise_for_status()
-        declared = response.headers.get("content-length")
-        if declared and int(declared) > limit:
-            raise SendError(f"Media is larger than the {limit_label} limit")
-        with destination.open("wb") as output:
-            async for chunk in response.aiter_bytes():
-                total += len(chunk)
-                if total > limit:
-                    raise SendError(f"Media is larger than the {limit_label} limit")
-                output.write(chunk)
+
+    if asset.kind != "photo":
+        limit = (
+            LOCAL_MAX_VIDEO_BYTES
+            if local_bot_api and asset.kind in {"video", "animation"}
+            else MAX_DOWNLOAD_BYTES
+        )
+        if limit == LOCAL_MAX_VIDEO_BYTES:
+            limit_label = "2000 MB local Bot API"
+        elif local_bot_api:
+            limit_label = "50 MB document download"
+        else:
+            limit_label = "50 MB cloud Bot API"
+        await _stream_to_path(
+            client,
+            asset.url,
+            destination,
+            limit=limit,
+            limit_label=limit_label,
+            headers=headers,
+        )
+        return asset
+
+    download_limit_label = (
+        "50 MB photo download" if local_bot_api else "50 MB cloud Bot API"
+    )
+    exceeds_sum = _exceeds_photo_dimension_sum(asset)
+    exceeds_ratio = _exceeds_photo_aspect_ratio(asset)
+
+    if exceeds_sum or exceeds_ratio:
+        if asset.fallback_url:
+            size = await _stream_to_path(
+                client,
+                asset.fallback_url,
+                destination,
+                limit=MAX_DOWNLOAD_BYTES,
+                limit_label=download_limit_label,
+                headers=headers,
+            )
+            if exceeds_ratio or size > MAX_PHOTO_BYTES:
+                return replace(asset, kind="document", url=asset.fallback_url)
+            return replace(asset, url=asset.fallback_url)
+        await _stream_to_path(
+            client,
+            asset.url,
+            destination,
+            limit=MAX_DOWNLOAD_BYTES,
+            limit_label=download_limit_label,
+            headers=headers,
+        )
+        return replace(asset, kind="document")
+
+    if asset.fallback_url:
+        try:
+            await _stream_to_path(
+                client,
+                asset.url,
+                destination,
+                limit=MAX_PHOTO_BYTES,
+                limit_label="10 MB photo",
+                headers=headers,
+            )
+            return asset
+        except _FileTooLargeError:
+            size = await _stream_to_path(
+                client,
+                asset.fallback_url,
+                destination,
+                limit=MAX_DOWNLOAD_BYTES,
+                limit_label=download_limit_label,
+                headers=headers,
+            )
+            if size > MAX_PHOTO_BYTES:
+                return replace(asset, kind="document", url=asset.fallback_url)
+            return replace(asset, url=asset.fallback_url)
+
+    size = await _stream_to_path(
+        client,
+        asset.url,
+        destination,
+        limit=MAX_DOWNLOAD_BYTES,
+        limit_label=download_limit_label,
+        headers=headers,
+    )
+    if size > MAX_PHOTO_BYTES:
+        return replace(asset, kind="document")
+    return asset
 
 
 async def send_draft(
@@ -132,30 +250,8 @@ async def send_draft(
                 messages.append(await bot.send_message(**send_kwargs))
             return messages, ()
 
-        # Keep native albums to two rows; deeper galleries and GIF mixes use rich messages.
-        slideshow = should_use_slideshow(media)
-        rich = len(media) > 1 and (
-            slideshow or any(item.kind == "animation" for item in media)
-        )
-        if not rich:
-            if len(posts) > 1:
-                text_before, caption = combined_media_caption(posts, draft.mode)
-            else:
-                before, caption = media_caption(draft.post, draft.mode)
-                text_before = text_messages(draft.post, include_source=False) if before else []
-            for chunk in text_before:
-                messages.append(
-                    await bot.send_message(
-                        chat_id=chat_id,
-                        text=chunk,
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                        disable_notification=silent,
-                    )
-                )
-
         async with AsyncExitStack() as stack:
-            paths: list[Path] | None = None
+            paths: list[Path | None] | None = None
             if not all(item.file_id for item in media):
                 client = await stack.enter_async_context(
                     httpx.AsyncClient(
@@ -166,10 +262,49 @@ async def send_draft(
                 )
                 temp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="fxt2tg-"))
                 paths = []
+                resolved_media: list[MediaAsset] = []
                 for index, asset in enumerate(media):
+                    if asset.file_id:
+                        resolved_media.append(asset)
+                        paths.append(None)
+                        continue
                     path = Path(temp_dir) / f"media-{index}{_temporary_suffix(asset)}"
-                    await _download(client, asset, path, local_bot_api=local_bot_api)
+                    resolved = await _download(client, asset, path, local_bot_api=local_bot_api)
+                    resolved_suffix = _temporary_suffix(resolved)
+                    if resolved_suffix != path.suffix:
+                        renamed = path.with_suffix(resolved_suffix)
+                        path.rename(renamed)
+                        path = renamed
+                    resolved_media.append(resolved)
                     paths.append(path)
+                media = tuple(resolved_media)
+
+            # Keep native albums to two rows; deeper galleries and GIF mixes use rich messages,
+            # except when any item is a document (which rich messages do not support).
+            has_document = any(item.kind == "document" for item in media)
+            slideshow = should_use_slideshow(media)
+            rich = (
+                not has_document
+                and len(media) > 1
+                and (slideshow or any(item.kind == "animation" for item in media))
+            )
+            if not rich:
+                if len(posts) > 1:
+                    text_before, caption = combined_media_caption(posts, draft.mode)
+                else:
+                    before, caption = media_caption(draft.post, draft.mode)
+                    text_before = text_messages(draft.post, include_source=False) if before else []
+                for chunk in text_before:
+                    messages.append(
+                        await bot.send_message(
+                            chat_id=chat_id,
+                            text=chunk,
+                            parse_mode=ParseMode.HTML,
+                            disable_web_page_preview=True,
+                            disable_notification=silent,
+                        )
+                    )
+
             if rich:
                 file_ids = []
                 for offset in range(0, len(media), RICH_MEDIA_LIMIT):
@@ -212,6 +347,7 @@ async def send_draft(
                 item.height,
                 file_id,
                 item.referer,
+                item.fallback_url,
             )
             for item, file_id in zip(media, file_ids, strict=True)
         )
@@ -229,7 +365,7 @@ async def _send_rich(
     posts: tuple[Post, ...],
     mode: DraftMode,
     media: tuple[MediaAsset, ...],
-    paths: list[Path] | None,
+    paths: list[Path | None] | None,
     *,
     silent: bool,
     media_spoilers: tuple[bool, ...],
@@ -241,7 +377,7 @@ async def _send_rich(
         for index, asset in enumerate(media):
             if asset.file_id:
                 value = asset.file_id
-            elif paths is not None:
+            elif paths is not None and paths[index] is not None:
                 # Uploaded as a separate multipart field and referenced from the block.
                 name = f"media{index}"
                 file = stack.enter_context(paths[index].open("rb"))
@@ -289,7 +425,7 @@ async def _send_media(
     chat_id: int | str,
     media: tuple[MediaAsset, ...],
     caption: str,
-    paths: list[Path] | None,
+    paths: list[Path | None] | None,
     *,
     silent: bool,
     spoiler: bool,
@@ -323,7 +459,10 @@ async def _send_media(
             raise
         return messages
 
-    if len(media) > 1 and any(asset.kind == "animation" for asset in media):
+    has_animation = any(asset.kind == "animation" for asset in media)
+    has_document = any(asset.kind == "document" for asset in media)
+    all_documents = all(asset.kind == "document" for asset in media)
+    if len(media) > 1 and (has_animation or (has_document and not all_documents)):
         messages: list[Message] = []
         try:
             for index, asset in enumerate(media):
@@ -358,7 +497,7 @@ async def _send_media(
             value: object
             if asset.file_id:
                 value = asset.file_id
-            elif paths is not None:
+            elif paths is not None and paths[index] is not None:
                 file = stack.enter_context(paths[index].open("rb"))
                 value = InputFile(file, attach=len(media) > 1, read_file_handle=False)
             else:
@@ -384,6 +523,14 @@ async def _send_media(
                         height=asset.height,
                         supports_streaming=True,
                         has_spoiler=item_spoiler,
+                    )
+                )
+            elif asset.kind == "document":
+                payloads.append(
+                    InputMediaDocument(
+                        value,
+                        caption=item_caption,
+                        parse_mode=ParseMode.HTML,
                     )
                 )
             else:
@@ -413,6 +560,14 @@ async def _send_media(
                     supports_streaming=True,
                     disable_notification=silent,
                     has_spoiler=item_spoiler,
+                )
+            elif asset.kind == "document":
+                message = await bot.send_document(
+                    chat_id=chat_id,
+                    document=value,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    disable_notification=silent,
                 )
             else:
                 message = await bot.send_animation(
