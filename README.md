@@ -115,10 +115,14 @@ sudo systemctl status fxt2tg.service
 
 Available to `OWNER_ID` and allowlisted users:
 
-- Send a link or shorthand directly: generate a clean preview (`media + ❙ Source`).
+- Send a link or shorthand directly: generate a clean preview (`media + ❙ Source`). Sensitive X
+  posts (`possibly_sensitive`) and Pixiv R-18/R-18G artworks (`xRestrict > 0`) are automatically
+  masked with media spoilers.
 - `/text <link>` or reply `/text` to an existing preview: include author link and original post
   text (or Pixiv title and description).
 - Reply `/spoiler` to an existing preview: generate a copy with media spoiler masks.
+- Reply `/unspoiler` to an existing preview: generate an unmasked copy (useful for overriding
+  automatic masking on false-positive sensitivity flags).
 - Reply `/combine` to at least two previews in order, then send `/combine` alone: combine their
   media and source links into one draft while keeping per-item spoiler masks. Reply `/combine` to a
   selected preview again to remove it, or send `/combine` with fewer than two items selected to
@@ -140,12 +144,15 @@ Available to `OWNER_ID` only:
 ### Guest Mode and Inline Mode
 
 - **Guest Mode**: send `@bot <link>` in any chat, or mention `@bot` while replying to a message
-  containing a link. Add standalone token `s` for media spoilers, `t` for post text, or both
-  (`@bot s t <link>`). Guest Mode uploads media silently in the caller's private chat with the bot
-  to obtain reusable Telegram file IDs and deletes the staging messages immediately after answering;
-  the caller must already have an open private chat with the bot.
-- **Inline Mode**: type `@bot [s] [t] <link>` in the chat input box to choose between sending the
-  rendered media preview or sending the clean canonical URL with web preview disabled.
+  containing a link. Sensitive media is automatically masked by default; add standalone token `s`
+  to force media spoilers, `ns` to disable automatic masking, `t` for post text, or combine them
+  (`@bot s t <link>` or `@bot ns t <link>`). Guest Mode uploads media silently in the caller's
+  private chat with the bot to obtain reusable Telegram file IDs and deletes the staging messages
+  immediately after answering; the caller must already have an open private chat with the bot.
+- **Inline Mode**: type `@bot [s|ns] [t] <link>` in the chat input box to choose between sending the
+  rendered media preview or sending the clean canonical URL with web preview disabled. Sensitive
+  media is masked automatically unless `ns` is passed; login-gated Pixiv R-18 artworks fall back to
+  the clean URL result with web preview disabled.
 
 ### Formatting and deduplication rules
 
@@ -190,8 +197,9 @@ curl -X POST http://127.0.0.1:8082/fxt2tg/ingest \
 ```
 
 Both `/ingest` and `/fxt2tg/ingest` are accepted. Valid requests return `202 Accepted` immediately
-and deliver a silent preview draft to `OWNER_ID`. Pass `"mode": "text"` or `"spoiler": true` in the
-JSON body (or `?mode=text&spoiler=1`) when needed.
+and deliver a silent preview draft to `OWNER_ID`. Sensitive media is masked automatically by
+default; pass `"mode": "text"` or `"spoiler": true`/`false` in the JSON body (or
+`?mode=text&spoiler=1`/`0`) when needed.
 
 ### Videos larger than 50 MB
 
@@ -225,6 +233,8 @@ step and a 10-minute cloud re-login cooldown.
   only from environment variables.
 - Standalone `https://x.com/i/article/<id>` URLs are not resolved by the upstream status endpoint;
   share the parent `/status/<id>` post URL instead.
+- Pixiv requests stay unauthenticated and stateless; login-gated Pixiv R-18 artworks return a clear
+  restriction notice instead of media (and offer a clean link fallback in Inline Mode).
 - Do not run multiple polling instances with the same `BOT_TOKEN`.
 
 ## Contributing and security

@@ -46,6 +46,10 @@ class UnsupportedContentError(ExtractError):
     pass
 
 
+class RestrictedContentError(ExtractError):
+    pass
+
+
 def extract_status_id(text: str) -> str | None:
     matches = [
         (match.start(), match.group(1))
@@ -147,6 +151,7 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
         raise ExtractError("FxTwitter returned an incomplete post")
 
     author = status.get("author") if isinstance(status.get("author"), dict) else {}
+    is_sensitive = status.get("possibly_sensitive") is True
     article = parse_article(status)
     if article is not None and article_url:
         extra = _typed_links(article.extra_text, status.get("raw_text")).strip()
@@ -159,6 +164,7 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
             author_handle=str(author.get("screen_name") or "").strip(),
             media=(),
             article_url=article_url,
+            is_sensitive=is_sensitive,
         )
 
     media_container = status.get("media") if isinstance(status.get("media"), dict) else {}
@@ -201,7 +207,29 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
         author_name=str(author.get("name") or "").strip(),
         author_handle=str(author.get("screen_name") or "").strip(),
         media=tuple(media),
+        is_sensitive=is_sensitive,
     )
+
+
+_PIXIV_RESTRICTED_MARKERS = (
+    "r-18",
+    "r18",
+    "login",
+    "log in",
+    "ログイン",
+    "年齢制限",
+    "18歳",
+    "登录",
+    "restricted",
+)
+
+
+def _is_pixiv_restricted_message(payload: dict[str, object]) -> bool:
+    message = payload.get("message")
+    if not isinstance(message, str) or not message:
+        return False
+    lowered = message.lower()
+    return any(marker in lowered for marker in _PIXIV_RESTRICTED_MARKERS)
 
 
 def _plain_text(value: object) -> str:
@@ -220,18 +248,22 @@ def parse_pixiv_post(
 ) -> Post:
     detail = detail_payload.get("body")
     pages = pages_payload.get("body")
-    if (
-        detail_payload.get("error") is not False
-        or pages_payload.get("error") is not False
-        or not isinstance(detail, dict)
-        or not isinstance(pages, list)
-    ):
+    is_sensitive = isinstance(detail, dict) and _positive_int(detail.get("xRestrict")) is not None
+
+    if detail_payload.get("error") is not False or not isinstance(detail, dict):
+        if _is_pixiv_restricted_message(detail_payload):
+            raise RestrictedContentError("Pixiv R-18 artwork requires login")
         raise ExtractError("Pixiv could not read this artwork")
 
     if detail.get("illustType") == 2:
         raise UnsupportedContentError("Pixiv ugoira is not supported")
     if detail.get("illustType") not in (0, 1):
         raise ExtractError("Pixiv returned an unsupported artwork type")
+
+    if pages_payload.get("error") is not False or not isinstance(pages, list):
+        if is_sensitive or _is_pixiv_restricted_message(pages_payload):
+            raise RestrictedContentError("Pixiv R-18 artwork requires login")
+        raise ExtractError("Pixiv could not read this artwork")
 
     media: list[MediaAsset] = []
     for raw in pages:
@@ -252,6 +284,8 @@ def parse_pixiv_post(
                 )
             )
     if not media:
+        if is_sensitive:
+            raise RestrictedContentError("Pixiv R-18 artwork requires login")
         raise ExtractError("Pixiv returned no downloadable images")
 
     title = str(detail.get("title") or detail.get("illustTitle") or "").strip()
@@ -267,6 +301,7 @@ def parse_pixiv_post(
         author_name=str(detail.get("userName") or "").strip(),
         author_handle="",
         media=tuple(media),
+        is_sensitive=is_sensitive,
     )
 
 
@@ -314,11 +349,17 @@ class FxTwitterClient:
 
 
 class PixivClient:
-    def __init__(self, *, timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        *,
+        timeout: float = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self._client = httpx.AsyncClient(
             base_url="https://www.pixiv.net",
             timeout=httpx.Timeout(timeout),
             follow_redirects=True,
+            transport=transport,
             headers={
                 "User-Agent": f"FxT2TG/{__version__} (+Telegram bot)",
                 "Referer": "https://www.pixiv.net/",
@@ -328,14 +369,26 @@ class PixivClient:
     async def close(self) -> None:
         await self._client.aclose()
 
+    @staticmethod
+    def _decode_response(response: httpx.Response) -> object:
+        if response.status_code in (400, 401, 403):
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and "error" in payload:
+                return payload
+            if response.status_code in (401, 403):
+                return {"error": True, "message": ""}
+        response.raise_for_status()
+        return response.json()
+
     async def get_post(self, artwork_id: str) -> Post:
         try:
             detail_response = await self._client.get(f"/ajax/illust/{artwork_id}")
             pages_response = await self._client.get(f"/ajax/illust/{artwork_id}/pages")
-            detail_response.raise_for_status()
-            pages_response.raise_for_status()
-            detail_payload = detail_response.json()
-            pages_payload = pages_response.json()
+            detail_payload = self._decode_response(detail_response)
+            pages_payload = self._decode_response(pages_response)
         except (httpx.HTTPError, ValueError) as exc:
             raise ExtractError("Could not reach Pixiv") from exc
         if not isinstance(detail_payload, dict) or not isinstance(pages_payload, dict):

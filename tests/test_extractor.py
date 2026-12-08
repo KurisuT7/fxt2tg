@@ -7,7 +7,9 @@ import httpx
 from fxt2tg.extractor import (
     ExtractError,
     FxTwitterClient,
+    PixivClient,
     PostReference,
+    RestrictedContentError,
     extract_post_reference,
     extract_status_id,
     original_photo_url,
@@ -280,6 +282,89 @@ class ExtractorTests(unittest.TestCase):
                 {"error": False, "body": []},
             )
 
+    def test_parse_post_reads_possibly_sensitive(self) -> None:
+        base_status = {
+            "id": "1000000000000000099",
+            "url": "https://x.com/user/status/1000000000000000099",
+            "text": "sensitive",
+            "author": {"name": "User", "screen_name": "user"},
+            "media": {
+                "all": [
+                    {
+                        "type": "photo",
+                        "url": "https://pbs.twimg.com/media/s.jpg?name=large",
+                        "width": 800,
+                        "height": 600,
+                    }
+                ]
+            },
+        }
+        sensitive_post = parse_post(
+            {"code": 200, "status": {**base_status, "possibly_sensitive": True}}
+        )
+        benign_post = parse_post(
+            {"code": 200, "status": {**base_status, "possibly_sensitive": False}}
+        )
+        omitted_post = parse_post({"code": 200, "status": base_status})
+        self.assertTrue(sensitive_post.is_sensitive)
+        self.assertFalse(benign_post.is_sensitive)
+        self.assertFalse(omitted_post.is_sensitive)
+
+    def test_parse_pixiv_post_reads_x_restrict_and_detects_login_gated_r18(self) -> None:
+        pages_ok = {
+            "error": False,
+            "body": [
+                {
+                    "urls": {"original": "https://i.pximg.net/r18-1.png"},
+                    "width": 1000,
+                    "height": 1200,
+                }
+            ],
+        }
+        for restrict_value, expected in ((0, False), (1, True), (2, True)):
+            post = parse_pixiv_post(
+                "20000001",
+                {
+                    "error": False,
+                    "body": {
+                        "illustType": 0,
+                        "xRestrict": restrict_value,
+                        "title": "Sample",
+                        "userName": "Artist",
+                    },
+                },
+                pages_ok,
+            )
+            self.assertEqual(post.is_sensitive, expected)
+
+        with self.assertRaises(RestrictedContentError):
+            parse_pixiv_post(
+                "20000002",
+                {"error": False, "body": {"illustType": 0, "xRestrict": 1, "title": "R18"}},
+                {"error": False, "body": []},
+            )
+
+        with self.assertRaises(RestrictedContentError):
+            parse_pixiv_post(
+                "20000003",
+                {"error": False, "body": {"illustType": 0, "xRestrict": 2, "title": "R18G"}},
+                {"error": True, "message": "Login required"},
+            )
+
+        with self.assertRaises(RestrictedContentError):
+            parse_pixiv_post(
+                "20000004",
+                {"error": True, "message": "R-18作品の閲覧にはログインが必要です"},
+                {"error": True, "message": ""},
+            )
+
+        with self.assertRaises(RestrictedContentError):
+            parse_pixiv_post(
+                "20000005",
+                {"error": False, "body": {"illustType": 0, "xRestrict": 1, "title": "R18"}},
+                {"error": False, "body": [{"urls": {"original": None}}]},
+            )
+
     def test_parse_post_formats_article_with_optional_extra_text(self) -> None:
         payload = {
             "code": 200,
@@ -359,6 +444,25 @@ class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
                 await fx.close()
                 await telegraph.close()
                 storage.close()
+
+    async def test_pixiv_client_raises_restricted_error_on_403_r18_pages(self) -> None:
+        async def pixiv_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/ajax/illust/20000009":
+                return httpx.Response(
+                    200,
+                    json={
+                        "error": False,
+                        "body": {"illustType": 0, "xRestrict": 1, "title": "R18"},
+                    },
+                )
+            return httpx.Response(403, json={"error": True, "message": "Login required"})
+
+        client = PixivClient(transport=httpx.MockTransport(pixiv_handler))
+        try:
+            with self.assertRaises(RestrictedContentError):
+                await client.get_post("20000009")
+        finally:
+            await client.close()
 
 
 if __name__ == "__main__":

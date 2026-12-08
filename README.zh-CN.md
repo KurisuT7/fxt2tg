@@ -92,9 +92,10 @@ sudo systemctl status fxt2tg.service
 
 管理员（`OWNER_ID`）与白名单用户可用：
 
-- 直接发送链接或短标识：生成仅含媒体与 `❙ Source` 的干净预览。
+- 直接发送链接或短标识：生成仅含媒体与 `❙ Source` 的干净预览。敏感 X 帖子（`possibly_sensitive`）与 Pixiv R-18/R-18G 作品（`xRestrict > 0`）会自动添加媒体遮罩。
 - `/text <链接>` 或回复已有预览发送 `/text`：生成带作者链接与原帖正文（或 Pixiv 标题及说明）的预览。
 - 回复已有预览发送 `/spoiler`：生成带媒体遮罩的新预览。
+- 回复已有预览发送 `/unspoiler`：生成移除媒体遮罩的新预览（用于取消误判的自动遮罩）。
 - 依次回复至少两份预览发送 `/combine`，选完后单独发送 `/combine`：按选取顺序合成一份仅含媒体与来源链接的合并预览，保留各媒体原有的遮罩状态。再次回复已选预览发送 `/combine` 可移出选择；选中不足两份时单独发送 `/combine` 取消选择；回复合并预览发送 `/text` 可附上各条原文。
 - `/help`：查看命令说明。
 - `/id`：查看自己的 Telegram 数字用户 ID（未授权用户也可调用）。
@@ -109,8 +110,8 @@ sudo systemctl status fxt2tg.service
 
 ### 访客模式与内联模式
 
-- **访客模式**：在其他私聊或群聊发送 `@bot <链接>`，或在回复含链接消息时提及 `@bot`。可附加独立参数 `s`（添加遮罩）和 `t`（附带正文），例如 `@bot s t <链接>`。访客模式会先在调用者与 Bot 的私聊中静默上传媒体换取 Telegram 文件 ID，发出回复后立即清理临时消息，因此调用者须先与 Bot 建立过私聊。
-- **内联模式**：在输入框输入 `@bot [s] [t] <链接>`，可点选发送解析后的媒体预览，或发送已关闭网页预览的干净原帖链接。
+- **访客模式**：在其他私聊或群聊发送 `@bot <链接>`，或在回复含链接消息时提及 `@bot`。敏感内容默认自动添加遮罩；可附加独立参数 `s`（强制添加遮罩）、`ns`（取消自动遮罩）和 `t`（附带正文），例如 `@bot s t <链接>` 或 `@bot ns t <链接>`。访客模式会先在调用者与 Bot 的私聊中静默上传媒体换取 Telegram 文件 ID，发出回复后立即清理临时消息，因此调用者须先与 Bot 建立过私聊。
+- **内联模式**：在输入框输入 `@bot [s|ns] [t] <链接>`，可点选发送解析后的媒体预览，或发送已关闭网页预览的干净原帖链接。敏感内容默认自动加遮罩（加 `ns` 可取消）；需登录查看的 Pixiv R-18 作品会回退为关闭网页预览的干净链接选项。
 
 ### 排版与去重规则
 
@@ -145,7 +146,7 @@ curl -X POST http://127.0.0.1:8082/fxt2tg/ingest \
   -d '{"url": "https://x.com/example/status/1000000000000000001?s=12"}'
 ```
 
-路径支持 `/ingest` 与 `/fxt2tg/ingest`。鉴权通过后立即返回 `202 Accepted`，并在后台静默将预览草稿发给 `OWNER_ID`。可通过 JSON 字段 `"mode": "text"`、`"spoiler": true`（或查询参数 `?mode=text&spoiler=1`）指定附加模式。
+路径支持 `/ingest` 与 `/fxt2tg/ingest`。鉴权通过后立即返回 `202 Accepted`，并在后台静默将预览草稿发给 `OWNER_ID`。敏感内容默认自动加遮罩；可通过 JSON 字段 `"mode": "text"`、`"spoiler": true`/`false`（或查询参数 `?mode=text&spoiler=1`/`0`）指定或覆盖附加模式。
 
 ### 上传大于 50 MB 的视频
 
@@ -169,6 +170,7 @@ Telegram 云端 Bot API 的新视频上传上限为 50 MB。在同一台机器�
 - X 帖子元数据请求 `FX_API_BASE`（默认由 [FxEmbed](https://github.com/FxEmbed/FxEmbed) 提供）；Pixiv 作品信息与原图请求 `www.pixiv.net` 和 `i.pximg.net`；X 长文在 `telegra.ph` 生成不公开列表页；预览与频道消息上传至 Telegram。
 - 下载的媒体文件存放在系统临时目录，每次发送尝试结束后自动删除。`DATA_DIR/fxt2tg.sqlite3` 持久化白名单、预览草稿、消息映射、发布去重记录与 Telegraph 令牌缓存；`BOT_TOKEN` 与 `INGEST_TOKEN` 仅从环境变量读取，不写入数据库。
 - 单独的 `https://x.com/i/article/<id>` 链接无法直接由上游帖子接口反查，请使用原推文的 `/status/<id>` 链接。
+- Pixiv 解析保持无登录态、无状态请求；需要登录才能查看原图的 Pixiv R-18 作品会返回明确限制提示（内联模式仍提供关闭预览的干净链接选项）。
 - 请勿让多个运行实例共用同一个 `BOT_TOKEN` 同时轮询。
 
 ## 参与开发与安全报告

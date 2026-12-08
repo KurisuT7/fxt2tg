@@ -12,7 +12,7 @@ from telegram.error import BadRequest
 from fxt2tg import __version__
 from fxt2tg.app import FxT2TGBot, build_application, main
 from fxt2tg.config import Config
-from fxt2tg.extractor import UnsupportedContentError
+from fxt2tg.extractor import RestrictedContentError, UnsupportedContentError
 from fxt2tg.models import MediaAsset, Post
 from fxt2tg.sender import SendError
 
@@ -897,6 +897,8 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         help_text = guest_message.reply_text.await_args.args[0]
         self.assertIn("/text", help_text)
         self.assertIn("/spoiler", help_text)
+        self.assertIn("/unspoiler", help_text)
+        self.assertIn("ns", help_text)
         self.assertNotIn("发布", help_text)
         self.assertNotIn("/publish", help_text)
         self.assertNotIn("/republish", help_text)
@@ -909,8 +911,12 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.set_my_commands.await_count, 2)
         guest_commands = bot.set_my_commands.await_args_list[0].args[0]
         owner_commands = bot.set_my_commands.await_args_list[1].args[0]
-        self.assertEqual([command.command for command in guest_commands], ["text", "spoiler", "combine"])
+        self.assertEqual(
+            [command.command for command in guest_commands],
+            ["text", "spoiler", "unspoiler", "combine"],
+        )
         self.assertEqual(guest_commands[1].description, "回复预览并添加遮罩")
+        self.assertEqual(guest_commands[2].description, "回复预览并移除遮罩")
         self.assertIn("publish", [command.command for command in owner_commands])
         self.assertIn("republish", [command.command for command in owner_commands])
         self.assertEqual(len({command.command for command in owner_commands}), len(owner_commands))
@@ -1073,6 +1079,345 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     await service.telegraph.close()
                     service.storage.close()
 
+
+    async def test_sensitive_post_auto_masks_and_unspoiler_publishes_unmasked(self) -> None:
+        sensitive_post = replace(self.post, status_id="1000000000000000088", is_sensitive=True)
+        update, message = self.update_for(42, sensitive_post.source_url)
+        context = SimpleNamespace(bot=object())
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=sensitive_post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=201)], sensitive_post.media)),
+            ) as send,
+        ):
+            await self.service.preview_link(update, context)
+
+        self.assertTrue(send.await_args.kwargs["spoiler"])
+        self.assertTrue(self.service.storage.message_has_spoiler(42, 201))
+        message.reply_text.assert_not_awaited()
+
+        # /text <link> on sensitive post also auto-masks.
+        text_cmd, _ = self.update_for(42, f"/text {sensitive_post.source_url}")
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=sensitive_post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=202)], sensitive_post.media)),
+            ) as text_send,
+        ):
+            await self.service.text_preview(
+                text_cmd, SimpleNamespace(bot=object(), args=[sensitive_post.source_url])
+            )
+        self.assertTrue(text_send.await_args.kwargs["spoiler"])
+        self.assertTrue(self.service.storage.message_has_spoiler(42, 202))
+
+        # Replying /unspoiler creates an unmasked copy.
+        unspoiler_update, unspoiler_msg = self.update_for(
+            42, "/unspoiler", SimpleNamespace(message_id=201, has_media_spoiler=True)
+        )
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=203)], sensitive_post.media)),
+        ) as unspoiler_send:
+            await self.service.unspoiler(unspoiler_update, context)
+        self.assertFalse(unspoiler_send.await_args.kwargs["spoiler"])
+        self.assertFalse(self.service.storage.message_has_spoiler(42, 203))
+        unspoiler_msg.reply_text.assert_not_awaited()
+
+        # Replying /text to the unmasked copy stays unmasked.
+        reply_text, _ = self.update_for(
+            42, "/text", SimpleNamespace(message_id=203, has_media_spoiler=False)
+        )
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=204)], sensitive_post.media)),
+        ) as unmasked_text_send:
+            await self.service.text_preview(reply_text, SimpleNamespace(bot=object(), args=[]))
+        self.assertFalse(unmasked_text_send.await_args.kwargs["spoiler"])
+
+        # Replying /publish to the unmasked copy publishes unmasked media.
+        publish_update, publish_msg = self.update_for(
+            42, "/publish", SimpleNamespace(message_id=203, has_media_spoiler=False)
+        )
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=910)], sensitive_post.media)),
+        ) as publish_send:
+            await self.service.publish(publish_update, context)
+        self.assertFalse(publish_send.await_args.kwargs["spoiler"])
+        publish_msg.reply_text.assert_not_awaited()
+
+    async def test_allowed_user_can_unspoiler_own_preview_but_not_foreign_preview(self) -> None:
+        self.service.storage.allow_user(99)
+        sensitive_post = replace(self.post, status_id="1000000000000000089", is_sensitive=True)
+        own_draft = self.service.storage.create_draft(99, sensitive_post, "clean")
+        self.service.storage.map_messages(own_draft.id, 99, [301], spoiler=True)
+
+        own_update, own_msg = self.update_for(
+            99, "/unspoiler", SimpleNamespace(message_id=301, has_media_spoiler=True)
+        )
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=302)], sensitive_post.media)),
+        ) as send:
+            await self.service.unspoiler(own_update, SimpleNamespace(bot=object()))
+        self.assertFalse(send.await_args.kwargs["spoiler"])
+        self.assertFalse(self.service.storage.message_has_spoiler(99, 302))
+        own_msg.reply_text.assert_not_awaited()
+
+        foreign_update, foreign_msg = self.update_for(
+            99, "/unspoiler", SimpleNamespace(message_id=100)
+        )
+        await self.service.unspoiler(foreign_update, SimpleNamespace(bot=object()))
+        foreign_msg.reply_text.assert_awaited_once_with("这不是可移除遮罩的预览。")
+
+    async def test_unspoiler_on_combined_preview_clears_per_item_masks(self) -> None:
+        second = Post(
+            "pixiv:444",
+            "https://www.pixiv.net/artworks/444",
+            "R18",
+            "Artist",
+            "",
+            (MediaAsset("photo", "https://i.pximg.net/444.png", file_id="pixiv-444"),),
+            is_sensitive=True,
+        )
+        combined = self.service.storage.create_draft(
+            42, self.post, "clean", other_posts=(second,), media_spoilers=(False, True)
+        )
+        self.service.storage.map_messages(combined.id, 42, [401, 402], spoiler=False)
+
+        unspoiler_update, _ = self.update_for(42, "/unspoiler", SimpleNamespace(message_id=401))
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(
+                return_value=(
+                    [SimpleNamespace(message_id=403), SimpleNamespace(message_id=404)],
+                    (*self.post.media, *second.media),
+                )
+            ),
+        ) as send:
+            await self.service.unspoiler(unspoiler_update, SimpleNamespace(bot=object()))
+        self.assertFalse(send.await_args.kwargs["spoiler"])
+        self.assertEqual(send.await_args.args[2].media_spoilers, ())
+
+        # Original combined preview retains per-item masks, while unmasked copy publishes unmasked.
+        self.assertEqual(self.service.storage.find_by_message(42, 401).media_spoilers, (False, True))
+        publish_update, _ = self.update_for(42, "/publish", SimpleNamespace(message_id=403))
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(
+                return_value=(
+                    [SimpleNamespace(message_id=920)],
+                    (*self.post.media, *second.media),
+                )
+            ),
+        ) as publish_send:
+            await self.service.publish(publish_update, SimpleNamespace(bot=object()))
+        self.assertFalse(publish_send.await_args.kwargs["spoiler"])
+        self.assertEqual(publish_send.await_args.args[2].media_spoilers, ())
+
+    async def test_guest_and_inline_auto_mask_sensitive_and_honor_ns_override(self) -> None:
+        sensitive_post = replace(self.post, status_id="1000000000000000090", is_sensitive=True)
+        bot = AsyncMock(username="testbot")
+
+        # Guest Mode auto-masks sensitive post by default.
+        guest_auto = SimpleNamespace(
+            guest_query_id="guest-auto-mask",
+            from_user=SimpleNamespace(id=42),
+            sender_chat=None,
+            text=f"@testbot {sensitive_post.source_url}",
+            caption=None,
+            reply_to_message=None,
+        )
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=sensitive_post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=101)], sensitive_post.media)),
+            ) as send,
+        ):
+            await self.service.guest_preview(
+                SimpleNamespace(guest_message=guest_auto), SimpleNamespace(bot=bot)
+            )
+        self.assertTrue(send.await_args.kwargs["spoiler"])
+        guest_result = bot.answer_guest_query.await_args.args[1]
+        self.assertEqual(guest_result.type, "article")
+        self.assertTrue(
+            guest_result.input_message_content["rich_message"]["blocks"][0]["photo"]["has_spoiler"]
+        )
+
+        # Guest Mode standalone ns disables automatic masking.
+        bot.answer_guest_query.reset_mock()
+        guest_ns = SimpleNamespace(
+            guest_query_id="guest-ns",
+            from_user=SimpleNamespace(id=42),
+            sender_chat=None,
+            text=f"@testbot ns {sensitive_post.source_url}",
+            caption=None,
+            reply_to_message=None,
+        )
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=sensitive_post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=102)], sensitive_post.media)),
+            ) as send_ns,
+        ):
+            await self.service.guest_preview(
+                SimpleNamespace(guest_message=guest_ns), SimpleNamespace(bot=bot)
+            )
+        self.assertFalse(send_ns.await_args.kwargs["spoiler"])
+        self.assertEqual(bot.answer_guest_query.await_args.args[1].type, "photo")
+
+        # Inline Mode auto-masks sensitive post by default and honors ns override.
+        inline_auto = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query=sensitive_post.source_url,
+            answer=AsyncMock(),
+        )
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=sensitive_post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=301)], sensitive_post.media)),
+            ) as inline_send,
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=inline_auto), SimpleNamespace(bot=bot)
+            )
+        self.assertTrue(inline_send.await_args.kwargs["spoiler"])
+        self.assertEqual(inline_auto.answer.await_args.args[0][0].type, "article")
+
+        inline_ns = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query=f"ns {sensitive_post.source_url}",
+            answer=AsyncMock(),
+        )
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=sensitive_post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=302)], sensitive_post.media)),
+            ) as inline_ns_send,
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=inline_ns), SimpleNamespace(bot=bot)
+            )
+        self.assertFalse(inline_ns_send.await_args.kwargs["spoiler"])
+        self.assertEqual(inline_ns.answer.await_args.args[0][0].type, "photo")
+
+    async def test_http_ingest_auto_masks_sensitive_and_honors_false_override(self) -> None:
+        sensitive_post = replace(self.post, status_id="1000000000000000091", is_sensitive=True)
+        _, _, parsed_default = self.service._parse_ingest_request(
+            '{"url": "https://x.com/a/status/1000000000000000091"}',
+            "application/json",
+            "",
+        )
+        _, _, parsed_json_false = self.service._parse_ingest_request(
+            '{"url": "https://x.com/a/status/1000000000000000091", "spoiler": false}',
+            "application/json",
+            "",
+        )
+        _, _, parsed_query_zero = self.service._parse_ingest_request(
+            "https://x.com/a/status/1000000000000000091",
+            "text/plain",
+            "spoiler=0",
+        )
+        self.assertIsNone(parsed_default)
+        self.assertIs(parsed_json_false, False)
+        self.assertIs(parsed_query_zero, False)
+
+        bot = AsyncMock()
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=sensitive_post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=501)], sensitive_post.media)),
+            ) as send_auto,
+        ):
+            await self.service.ingest_to_owner(
+                bot,
+                SimpleNamespace(provider="x", post_id=sensitive_post.status_id),
+                spoiler=None,
+            )
+        self.assertTrue(send_auto.await_args.kwargs["spoiler"])
+        self.assertTrue(self.service.storage.message_has_spoiler(42, 501))
+
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=sensitive_post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=502)], sensitive_post.media)),
+            ) as send_override,
+        ):
+            await self.service.ingest_to_owner(
+                bot,
+                SimpleNamespace(provider="x", post_id=sensitive_post.status_id),
+                spoiler=False,
+            )
+        self.assertFalse(send_override.await_args.kwargs["spoiler"])
+        self.assertFalse(self.service.storage.message_has_spoiler(42, 502))
+
+    async def test_restricted_pixiv_r18_returns_notice_and_inline_clean_link(self) -> None:
+        restricted = AsyncMock(
+            side_effect=RestrictedContentError("Pixiv R-18 artwork requires login")
+        )
+
+        # Private chat
+        priv_update, priv_msg = self.update_for(42, "https://www.pixiv.net/artworks/30000001")
+        with patch.object(self.service.pixiv, "get_post", restricted):
+            await self.service.preview_link(priv_update, SimpleNamespace(bot=object()))
+        self.assertIn("R-18", priv_msg.reply_text.await_args.args[0])
+        self.assertIn("登录", priv_msg.reply_text.await_args.args[0])
+
+        # Guest Mode
+        guest_msg = SimpleNamespace(
+            guest_query_id="guest-r18",
+            from_user=SimpleNamespace(id=42),
+            sender_chat=None,
+            text="@testbot https://www.pixiv.net/artworks/30000001",
+            caption=None,
+            reply_to_message=None,
+        )
+        guest_bot = AsyncMock(username="testbot")
+        with patch.object(self.service.pixiv, "get_post", restricted):
+            await self.service.guest_preview(
+                SimpleNamespace(guest_message=guest_msg), SimpleNamespace(bot=guest_bot)
+            )
+        guest_notice = guest_bot.answer_guest_query.await_args.args[1]
+        self.assertIn("R-18", guest_notice.input_message_content.message_text)
+        self.assertIn("登录", guest_notice.input_message_content.message_text)
+
+        # Inline Mode falls back to clean link with web preview disabled.
+        inline_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query="https://www.pixiv.net/artworks/30000001",
+            answer=AsyncMock(),
+        )
+        with patch.object(self.service.pixiv, "get_post", restricted):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=AsyncMock())
+            )
+        inline_results = inline_query.answer.await_args.args[0]
+        self.assertEqual(len(inline_results), 1)
+        self.assertEqual(
+            inline_results[0].input_message_content.message_text,
+            "https://www.pixiv.net/artworks/30000001",
+        )
+        self.assertTrue(inline_results[0].input_message_content.link_preview_options.is_disabled)
+        self.assertIn("R-18", inline_results[0].description)
+
+        # HTTP ingest sends restriction notice to owner.
+        ingest_bot = AsyncMock()
+        with patch.object(self.service.pixiv, "get_post", restricted):
+            await self.service.ingest_to_owner(
+                ingest_bot,
+                SimpleNamespace(provider="pixiv", post_id="30000001"),
+            )
+        ingest_text = ingest_bot.send_message.await_args.args[1]
+        self.assertIn("R-18", ingest_text)
+        self.assertIn("登录", ingest_text)
 
     def test_cli_version_exits_cleanly_without_env(self) -> None:
         import io

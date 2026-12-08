@@ -40,6 +40,7 @@ class Post:
     author_handle: str
     media: tuple[MediaAsset, ...]
     article_url: str | None = None
+    is_sensitive: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -54,6 +55,7 @@ class Post:
             author_handle=value["author_handle"],
             media=tuple(MediaAsset.from_dict(item) for item in value["media"]),
             article_url=value.get("article_url"),
+            is_sensitive=bool(value.get("is_sensitive", False)),
         )
 
 

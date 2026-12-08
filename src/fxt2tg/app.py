@@ -45,6 +45,7 @@ from .extractor import (
     FxTwitterClient,
     PixivClient,
     PostReference,
+    RestrictedContentError,
     UnsupportedContentError,
     extract_post_reference,
 )
@@ -156,17 +157,26 @@ class FxT2TGBot:
             await update.effective_message.reply_text("无权限。")
         return True
 
+    @staticmethod
+    def _parse_spoiler_override(text: str) -> bool | None:
+        matches = re.findall(r"(?<!\S)(ns|s)(?!\S)", text, re.I)
+        if not matches:
+            return None
+        return matches[-1].lower() == "s"
+
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self.reject_if_needed(update):
             return
         await update.effective_message.reply_text(
-            "发送 X 或 Pixiv 作品链接生成干净预览。\n\n"
+            "发送 X 或 Pixiv 作品链接生成干净预览（敏感 X 帖子与 Pixiv R-18 作品默认自动添加遮罩）。\n\n"
             "/text <链接>：生成带原帖文字的预览\n"
             "/text：回复预览后生成带文字版\n"
             "/spoiler：回复预览后添加遮罩\n"
+            "/unspoiler：回复预览后移除遮罩\n"
             "/combine：依次回复至少两个预览，再单独发送一次生成合并预览\n"
             "/id：查看自己的 Telegram 用户 ID\n\n"
-            "在其他聊天中提及本 bot 并附上 X 或 Pixiv 链接，可获取访客预览；加 s 可添加媒体遮罩，加 t 可附带原帖文字。"
+            "在其他聊天中提及本 bot 并附上 X 或 Pixiv 链接，可获取访客或内联预览；"
+            "加 s 可添加媒体遮罩，加 ns 可取消自动遮罩，加 t 可附带原帖文字。"
             + (
                 "\n\n管理员：/pick <序号>（选取媒体）；"
                 "/publish、/publish_spoiler（回复预览发布到频道）；"
@@ -190,7 +200,7 @@ class FxT2TGBot:
         if f"@{context.bot.username}".lower() not in query.lower():
             return
         started = time.monotonic()
-        spoiler = bool(re.search(r"(?<!\S)s(?!\S)", query, re.I))
+        spoiler_override = self._parse_spoiler_override(query)
         mode: DraftMode = "text" if re.search(r"(?<!\S)t(?!\S)", query, re.I) else "clean"
 
         user = message.from_user
@@ -214,10 +224,19 @@ class FxT2TGBot:
                     post = await client.get_post(reference.post_id)
                 except UnsupportedContentError:
                     result = self._guest_notice("暂不支持 Pixiv 动图（ugoira）。")
+                except RestrictedContentError as exc:
+                    LOGGER.info(
+                        "Guest restricted content for %s:%s: %s",
+                        reference.provider,
+                        reference.post_id,
+                        exc,
+                    )
+                    result = self._guest_notice("Pixiv R-18 作品需要登录才能获取原图，暂不支持解析。")
                 except ExtractError as exc:
                     LOGGER.info("Guest extraction failed for %s:%s: %s", reference.provider, reference.post_id, exc)
                     result = self._guest_notice("无法读取这条内容。")
                 else:
+                    spoiler = post.is_sensitive if spoiler_override is None else spoiler_override
                     if post.media:
                         staged: list[Message] = []
                         try:
@@ -274,7 +293,7 @@ class FxT2TGBot:
             return
 
         query = inline_query.query or ""
-        spoiler = bool(re.search(r"(?<!\S)s(?!\S)", query, re.I))
+        spoiler_override = self._parse_spoiler_override(query)
         mode: DraftMode = "text" if re.search(r"(?<!\S)t(?!\S)", query, re.I) else "clean"
         reference = extract_post_reference(query)
         if reference is None:
@@ -285,6 +304,17 @@ class FxT2TGBot:
         try:
             client = self.fx if reference.provider == "x" else self.pixiv
             post = await client.get_post(reference.post_id)
+        except RestrictedContentError as exc:
+            LOGGER.info(
+                "Inline restricted content for %s:%s: %s",
+                reference.provider,
+                reference.post_id,
+                exc,
+            )
+            await self._answer_inline(
+                inline_query, [self._restricted_clean_link_result(reference)]
+            )
+            return
         except (UnsupportedContentError, ExtractError) as exc:
             LOGGER.info(
                 "Inline extraction failed for %s:%s: %s",
@@ -295,6 +325,7 @@ class FxT2TGBot:
             await self._answer_inline(inline_query, [])
             return
 
+        spoiler = post.is_sensitive if spoiler_override is None else spoiler_override
         clean_link = self._clean_link_result(post)
         if post.media:
             staged: list[Message] = []
@@ -349,6 +380,26 @@ class FxT2TGBot:
             description=post.source_url,
             input_message_content=InputTextMessageContent(
                 post.source_url,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            ),
+        )
+
+    @staticmethod
+    def _restricted_clean_link_result(reference: PostReference) -> InlineQueryResultArticle:
+        if reference.provider == "pixiv":
+            status_id = f"pixiv:{reference.post_id}"
+            source_url = f"https://www.pixiv.net/artworks/{reference.post_id}"
+            description = f"Pixiv R-18 作品需要登录，仅可发链接：{source_url}"
+        else:
+            status_id = reference.post_id
+            source_url = f"https://x.com/i/web/status/{reference.post_id}"
+            description = source_url
+        return InlineQueryResultArticle(
+            id=f"link:{status_id}",
+            title="仅发干净链接（关闭预览）",
+            description=description,
+            input_message_content=InputTextMessageContent(
+                source_url,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             ),
         )
@@ -672,6 +723,55 @@ class FxT2TGBot:
             draft.id, message.chat_id, [item.message_id for item in sent], spoiler=True
         )
 
+    async def unspoiler(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if await self.reject_if_needed(update):
+            return
+        message = update.effective_message
+        reply = message.reply_to_message
+        if not reply:
+            await message.reply_text("请回复要移除遮罩的预览，再发送 /unspoiler。")
+            return
+
+        draft = self.storage.find_by_message(message.chat_id, reply.message_id)
+        if draft is None or draft.owner_id != update.effective_user.id:
+            await message.reply_text("这不是可移除遮罩的预览。")
+            return
+        if not any(post.media for post in draft.posts):
+            await message.reply_text("这条预览没有媒体，无需移除遮罩。")
+            return
+
+        if any(draft.media_spoilers):
+            await self._create_and_send(
+                update,
+                context,
+                draft.post,
+                draft.mode,
+                spoiler=False,
+                other_posts=draft.other_posts,
+                media_spoilers=(),
+            )
+            return
+
+        try:
+            sent, cached_media = await send_draft(
+                context.bot,
+                message.chat_id,
+                draft,
+                spoiler=False,
+                local_bot_api=bool(self.config.bot_api_base),
+            )
+        except (TelegramError, SendError, httpx.HTTPError) as exc:
+            LOGGER.warning(
+                "Unspoiler preview failed for draft %s: %s", draft.id, type(exc).__name__
+            )
+            await message.reply_text("无遮罩预览生成失败，媒体下载或 Telegram 上传没有成功。")
+            return
+
+        draft = self.storage.update_media(draft.id, cached_media)
+        self.storage.map_messages(
+            draft.id, message.chat_id, [item.message_id for item in sent], spoiler=False
+        )
+
     async def _publish(
         self,
         update: Update,
@@ -758,6 +858,15 @@ class FxT2TGBot:
             )
             await update.effective_message.reply_text("暂不支持 Pixiv 动图（ugoira）。")
             return
+        except RestrictedContentError as exc:
+            LOGGER.info(
+                "Restricted content for %s:%s: %s",
+                reference.provider,
+                reference.post_id,
+                str(exc),
+            )
+            await update.effective_message.reply_text("Pixiv R-18 作品需要登录才能获取原图，暂不支持解析。")
+            return
         except ExtractError as exc:
             LOGGER.info(
                 "Post extraction failed for %s:%s: %s",
@@ -776,10 +885,15 @@ class FxT2TGBot:
         post: Post,
         mode: DraftMode,
         *,
-        spoiler: bool = False,
+        spoiler: bool | None = None,
         other_posts: tuple[Post, ...] = (),
         media_spoilers: tuple[bool, ...] = (),
     ) -> bool:
+        effective_spoiler = (
+            (post.is_sensitive and bool(post.media))
+            if spoiler is None and not other_posts
+            else bool(spoiler)
+        )
         draft = self.storage.create_draft(
             update.effective_user.id,
             post,
@@ -792,7 +906,7 @@ class FxT2TGBot:
                 context.bot,
                 update.effective_chat.id,
                 draft,
-                spoiler=spoiler,
+                spoiler=effective_spoiler,
                 local_bot_api=bool(self.config.bot_api_base),
             )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
@@ -805,7 +919,7 @@ class FxT2TGBot:
             draft.id,
             update.effective_chat.id,
             [item.message_id for item in sent],
-            spoiler=spoiler,
+            spoiler=effective_spoiler,
         )
         return True
 
@@ -813,6 +927,7 @@ class FxT2TGBot:
         commands = [
             BotCommand("text", "生成带原帖文字的预览"),
             BotCommand("spoiler", "回复预览并添加遮罩"),
+            BotCommand("unspoiler", "回复预览并移除遮罩"),
             BotCommand("combine", "选取至少两个预览并组合"),
         ]
         await application.bot.set_my_commands(commands)
@@ -914,13 +1029,20 @@ class FxT2TGBot:
             except OSError:
                 pass
 
-    @staticmethod
+    @classmethod
     def _parse_ingest_request(
-        raw_body: str, content_type: str, query_string: str
-    ) -> tuple[str, DraftMode, bool]:
+        cls, raw_body: str, content_type: str, query_string: str
+    ) -> tuple[str, DraftMode, bool | None]:
         params = parse_qs(query_string)
         mode: DraftMode = "text" if params.get("mode") == ["text"] else "clean"
-        spoiler = params.get("spoiler") in (["1"], ["true"])
+        spoiler: bool | None = None
+        spoiler_params = params.get("spoiler")
+        if spoiler_params:
+            last_spoiler = spoiler_params[-1].strip().lower()
+            if last_spoiler in ("1", "true"):
+                spoiler = True
+            elif last_spoiler in ("0", "false"):
+                spoiler = False
         text = raw_body
         if content_type.lower().startswith("application/json") and raw_body.strip():
             payload = json.loads(raw_body)
@@ -929,12 +1051,13 @@ class FxT2TGBot:
             text = str(payload.get("url") or payload.get("text") or "")
             if payload.get("mode") == "text":
                 mode = "text"
-            if payload.get("spoiler") is True:
-                spoiler = True
+            if isinstance(payload.get("spoiler"), bool):
+                spoiler = payload["spoiler"]
         if re.search(r"(?<!\S)t(?!\S)", text, re.I):
             mode = "text"
-        if re.search(r"(?<!\S)s(?!\S)", text, re.I):
-            spoiler = True
+        token_spoiler = cls._parse_spoiler_override(text)
+        if token_spoiler is not None:
+            spoiler = token_spoiler
         return text, mode, spoiler
 
     @staticmethod
@@ -967,7 +1090,7 @@ class FxT2TGBot:
         reference: PostReference,
         *,
         mode: DraftMode = "clean",
-        spoiler: bool = False,
+        spoiler: bool | None = None,
     ) -> None:
         owner_id = self.config.owner_id
         try:
@@ -977,6 +1100,22 @@ class FxT2TGBot:
             try:
                 await bot.send_message(
                     owner_id, "暂不支持 Pixiv 动图（ugoira）。", disable_notification=True
+                )
+            except TelegramError:
+                pass
+            return
+        except RestrictedContentError as exc:
+            LOGGER.info(
+                "Ingest restricted content for %s:%s: %s",
+                reference.provider,
+                reference.post_id,
+                exc,
+            )
+            try:
+                await bot.send_message(
+                    owner_id,
+                    f"Pixiv R-18 作品需要登录才能获取原图，暂不支持解析（{reference.provider}:{reference.post_id}）。",
+                    disable_notification=True,
                 )
             except TelegramError:
                 pass
@@ -998,6 +1137,9 @@ class FxT2TGBot:
                 pass
             return
 
+        effective_spoiler = (
+            (post.is_sensitive and bool(post.media)) if spoiler is None else spoiler
+        )
         draft = self.storage.create_draft(owner_id, post, mode)
         try:
             sent, cached_media = await send_draft(
@@ -1005,7 +1147,7 @@ class FxT2TGBot:
                 owner_id,
                 draft,
                 silent=True,
-                spoiler=spoiler,
+                spoiler=effective_spoiler,
                 local_bot_api=bool(self.config.bot_api_base),
             )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
@@ -1025,7 +1167,7 @@ class FxT2TGBot:
             draft.id,
             owner_id,
             [item.message_id for item in sent],
-            spoiler=spoiler,
+            spoiler=effective_spoiler,
         )
 
     async def post_shutdown(self, application: Application) -> None:
@@ -1065,6 +1207,7 @@ def build_application(config: Config) -> Application:
     application.add_handler(CommandHandler("publish_spoiler", service.publish_spoiler))
     application.add_handler(CommandHandler("republish", service.republish))
     application.add_handler(CommandHandler("spoiler", service.spoiler))
+    application.add_handler(CommandHandler("unspoiler", service.unspoiler))
     application.add_handler(CommandHandler("publish", service.publish))
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, service.preview_link)

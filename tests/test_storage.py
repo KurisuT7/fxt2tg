@@ -278,8 +278,38 @@ class StorageTests(unittest.TestCase):
         legacy = Storage(legacy_path)
         try:
             self.assertIsNone(legacy.get_draft(1).post.article_url)
+            self.assertFalse(legacy.get_draft(1).post.is_sensitive)
         finally:
             legacy.close()
+
+    def test_is_sensitive_persists_for_primary_and_other_posts(self) -> None:
+        sensitive_x = Post(
+            "999001",
+            "https://x.com/a/status/999001",
+            "sensitive",
+            "A",
+            "a",
+            (MediaAsset("photo", "https://pbs.twimg.com/s.jpg", file_id="f1"),),
+            is_sensitive=True,
+        )
+        sensitive_pixiv = Post(
+            "pixiv:999002",
+            "https://www.pixiv.net/artworks/999002",
+            "r18",
+            "Artist",
+            "",
+            (MediaAsset("photo", "https://i.pximg.net/s.png", file_id="f2"),),
+            is_sensitive=True,
+        )
+        draft = self.storage.create_draft(
+            42, sensitive_x, "clean", other_posts=(sensitive_pixiv,), media_spoilers=(True, True)
+        )
+        self.storage.close()
+        self.storage = Storage(Path(self.temp.name) / "db.sqlite3")
+
+        loaded = self.storage.get_draft(draft.id)
+        self.assertTrue(loaded.post.is_sensitive)
+        self.assertTrue(loaded.other_posts[0].is_sensitive)
 
 
 if __name__ == "__main__":

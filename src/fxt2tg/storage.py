@@ -33,6 +33,7 @@ class Storage:
                 author_handle TEXT NOT NULL,
                 media_json TEXT NOT NULL,
                 article_url TEXT,
+                is_sensitive INTEGER NOT NULL DEFAULT 0 CHECK (is_sensitive IN (0, 1)),
                 other_posts_json TEXT NOT NULL DEFAULT '[]',
                 media_spoilers_json TEXT NOT NULL DEFAULT '[]',
                 mode TEXT NOT NULL CHECK (mode IN ('clean', 'text')),
@@ -98,6 +99,10 @@ class Storage:
             )
         if "article_url" not in draft_columns:
             self._connection.execute("ALTER TABLE drafts ADD COLUMN article_url TEXT")
+        if "is_sensitive" not in draft_columns:
+            self._connection.execute(
+                "ALTER TABLE drafts ADD COLUMN is_sensitive INTEGER NOT NULL DEFAULT 0"
+            )
         self._connection.execute(
             "INSERT OR IGNORE INTO draft_sources (draft_id, status_id) "
             "SELECT id, status_id FROM drafts"
@@ -203,8 +208,9 @@ class Storage:
             """
             INSERT INTO drafts (
                 owner_id, status_id, source_url, post_text, author_name,
-                author_handle, media_json, article_url, other_posts_json, media_spoilers_json, mode
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                author_handle, media_json, article_url, is_sensitive,
+                other_posts_json, media_spoilers_json, mode
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 owner_id,
@@ -215,6 +221,7 @@ class Storage:
                 post.author_handle,
                 json.dumps([item.to_dict() for item in post.media], ensure_ascii=False),
                 post.article_url,
+                int(post.is_sensitive),
                 json.dumps([item.to_dict() for item in other_posts], ensure_ascii=False),
                 json.dumps(media_spoilers),
                 mode,
@@ -333,6 +340,7 @@ class Storage:
             author_handle=row["author_handle"],
             media=media,
             article_url=row["article_url"],
+            is_sensitive=bool(row["is_sensitive"]),
         )
         return Draft(
             id=int(row["id"]),
