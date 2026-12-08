@@ -385,6 +385,237 @@ class ParseArticleTests(unittest.TestCase):
             {"tag": "figure", "children": [{"tag": "img", "attrs": {"src": "https://pbs.twimg.com/poster.jpg"}}]},
         )
 
+    def test_rejects_malformed_link_and_style_spans(self) -> None:
+        status = {
+            "id": "2",
+            "url": "https://x.com/a/status/2",
+            "text": "https://x.com/i/article/2",
+            "author": {"name": "A", "screen_name": "a"},
+            "article": {
+                "id": "2",
+                "title": "Malformed Spans",
+                "created_at": "2026-11-17T00:00:00Z",
+                "cover_media": {},
+                "media_entities": [],
+                "content": {
+                    "entityMap": [
+                        {"key": "0", "value": {"type": "LINK", "data": {"url": "https://example.com"}}},
+                    ],
+                    "blocks": [
+                        {
+                            "type": "unstyled",
+                            "text": "Alpha Beta Gamma",
+                            "inlineStyleRanges": [
+                                {"offset": True, "length": 5, "style": "Bold"},
+                                {"offset": 0, "length": True, "style": "Italic"},
+                                {"offset": False, "length": 5, "style": "Underline"},
+                                {"offset": "0", "length": 5, "style": "Code"},
+                                {"offset": 0, "length": 2.5, "style": "Bold"},
+                                {"offset": None, "length": 5, "style": "Italic"},
+                                {"offset": 0, "length": 0, "style": "Bold"},
+                                {"offset": 0, "length": -3, "style": "Bold"},
+                                {"offset": -10, "length": 5, "style": "Bold"},
+                                {"offset": 16, "length": 4, "style": "Bold"},
+                            ],
+                            "entityRanges": [
+                                {"offset": True, "length": 5, "key": 0},
+                                {"offset": 0, "length": True, "key": 0},
+                                {"offset": False, "length": 5, "key": 0},
+                                {"offset": "0", "length": 5, "key": 0},
+                                {"offset": 0, "length": 3.5, "key": 0},
+                                {"offset": None, "length": 5, "key": 0},
+                                {"offset": 0, "length": 0, "key": 0},
+                                {"offset": 2, "length": -4, "key": 0},
+                                {"offset": -8, "length": 3, "key": 0},
+                                {"offset": 20, "length": 5, "key": 0},
+                            ],
+                            "data": {
+                                "urls": [
+                                    {"fromIndex": False, "toIndex": 5, "url": "https://example.com"},
+                                    {"fromIndex": 0, "toIndex": True, "url": "https://example.com"},
+                                    {"fromIndex": "0", "toIndex": 5, "url": "https://example.com"},
+                                    {"fromIndex": 0, "toIndex": 4.5, "url": "https://example.com"},
+                                    {"fromIndex": None, "toIndex": 5, "url": "https://example.com"},
+                                    {"fromIndex": 5, "toIndex": 5, "url": "https://example.com"},
+                                    {"fromIndex": 8, "toIndex": 3, "url": "https://example.com"},
+                                    {"fromIndex": -5, "toIndex": -1, "url": "https://example.com"},
+                                    {"fromIndex": 16, "toIndex": 20, "url": "https://example.com"},
+                                ],
+                                "mentions": [
+                                    {"fromIndex": True, "toIndex": 5, "text": "user"},
+                                    {"fromIndex": 10, "toIndex": 6, "text": "user"},
+                                ],
+                                "hashtags": [
+                                    {"fromIndex": 0, "toIndex": False, "text": "tag"},
+                                ],
+                                "cashtags": [
+                                    {"fromIndex": 20, "toIndex": 25, "text": "CASH"},
+                                ],
+                            },
+                        },
+                    ],
+                },
+            },
+        }
+        parsed = parse_article(status)
+        assert parsed is not None
+        _assert_valid_telegraph_nodes(self, parsed.nodes)
+        self.assertEqual(parsed.nodes, ({"tag": "p", "children": ["Alpha Beta Gamma"]},))
+
+    def test_clamps_partially_out_of_bounds_link_and_style_spans(self) -> None:
+        status = {
+            "id": "3",
+            "url": "https://x.com/a/status/3",
+            "text": "https://x.com/i/article/3",
+            "author": {"name": "A", "screen_name": "a"},
+            "article": {
+                "id": "3",
+                "title": "Clamped Spans",
+                "created_at": "2026-11-17T00:00:00Z",
+                "cover_media": {},
+                "media_entities": [],
+                "content": {
+                    "entityMap": [
+                        {"key": "0", "value": {"type": "LINK", "data": {"url": "https://example.com"}}},
+                    ],
+                    "blocks": [
+                        {
+                            "type": "unstyled",
+                            "text": "Alpha Beta",
+                            "inlineStyleRanges": [
+                                {"offset": -3, "length": 8, "style": "Bold"},
+                                {"offset": 6, "length": 20, "style": "Italic"},
+                            ],
+                            "entityRanges": [
+                                {"offset": -2, "length": 7, "key": 0},
+                            ],
+                            "data": {
+                                "mentions": [
+                                    {"fromIndex": 6, "toIndex": 25, "text": "Beta"},
+                                ],
+                            },
+                        },
+                    ],
+                },
+            },
+        }
+        parsed = parse_article(status)
+        assert parsed is not None
+        _assert_valid_telegraph_nodes(self, parsed.nodes)
+        self.assertEqual(
+            parsed.nodes,
+            (
+                {
+                    "tag": "p",
+                    "children": [
+                        {
+                            "tag": "a",
+                            "attrs": {"href": "https://example.com"},
+                            "children": [{"tag": "b", "children": ["Alpha"]}],
+                        },
+                        " ",
+                        {
+                            "tag": "a",
+                            "attrs": {"href": "https://x.com/Beta"},
+                            "children": [{"tag": "i", "children": ["Beta"]}],
+                        },
+                    ],
+                },
+            ),
+        )
+
+    def test_entity_blocks_reject_boolean_ranges_and_clamp_overlapping_consumed_ranges(self) -> None:
+        status = {
+            "id": "4",
+            "url": "https://x.com/a/status/4",
+            "text": "https://x.com/i/article/4",
+            "author": {"name": "A", "screen_name": "a"},
+            "article": {
+                "id": "4",
+                "title": "Entity Block Spans",
+                "created_at": "2026-11-17T00:00:00Z",
+                "cover_media": {},
+                "media_entities": [],
+                "content": {
+                    "entityMap": [
+                        {"key": "0", "value": {"type": "DIVIDER", "data": {}}},
+                        {"key": "1", "value": {"type": "TWEET", "data": {"tweetId": "111"}}},
+                        {"key": "2", "value": {"type": "TWEET", "data": {"tweetId": "222"}}},
+                    ],
+                    "blocks": [
+                        {
+                            "type": "unstyled",
+                            "text": "Keep",
+                            "inlineStyleRanges": [],
+                            "entityRanges": [
+                                {"offset": 1, "length": 0, "key": 2},
+                                {"offset": True, "length": 2, "key": 0},
+                                {"offset": 0, "length": True, "key": 1},
+                            ],
+                            "data": {},
+                        },
+                        {
+                            "type": "unstyled",
+                            "text": "abcdef",
+                            "inlineStyleRanges": [],
+                            "entityRanges": [
+                                {"offset": -2, "length": 5, "key": 0},
+                                {"offset": 2, "length": 10, "key": 0},
+                            ],
+                            "data": {},
+                        },
+                        {
+                            "type": "unstyled",
+                            "text": "Still here",
+                            "inlineStyleRanges": [],
+                            "entityRanges": [
+                                {"offset": 50, "length": 5, "key": 0},
+                                {"offset": 0, "length": -4, "key": 0},
+                                {"offset": "0", "length": 5, "key": 0},
+                            ],
+                            "data": {},
+                        },
+                    ],
+                },
+            },
+        }
+        parsed = parse_article(status)
+        assert parsed is not None
+        _assert_valid_telegraph_nodes(self, parsed.nodes)
+        self.assertEqual(
+            parsed.nodes,
+            (
+                {"tag": "hr"},
+                {
+                    "tag": "p",
+                    "children": [
+                        {
+                            "tag": "a",
+                            "attrs": {"href": "https://x.com/i/status/111"},
+                            "children": ["https://x.com/i/status/111"],
+                        }
+                    ],
+                },
+                {
+                    "tag": "p",
+                    "children": [
+                        {
+                            "tag": "a",
+                            "attrs": {"href": "https://x.com/i/status/222"},
+                            "children": ["https://x.com/i/status/222"],
+                        }
+                    ],
+                },
+                {"tag": "p", "children": ["Keep"]},
+                {"tag": "hr"},
+                {"tag": "hr"},
+                {"tag": "hr"},
+                {"tag": "hr"},
+                {"tag": "hr"},
+                {"tag": "p", "children": ["Still here"]},
+            ),
+        )
+
 
 class TelegraphClientTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:

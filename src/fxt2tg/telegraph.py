@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -198,6 +198,26 @@ def _index_media_entities(raw_entities: object) -> dict[str, dict[str, Any]]:
     return by_id
 
 
+def _is_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _clamp_index_span(start: object, end: object, text_len: int) -> tuple[int, int] | None:
+    if not _is_int(start) or not _is_int(end):
+        return None
+    clamped_start = max(0, min(start, text_len))
+    clamped_end = max(0, min(end, text_len))
+    if clamped_start >= clamped_end:
+        return None
+    return clamped_start, clamped_end
+
+
+def _clamp_offset_span(offset: object, length: object, text_len: int) -> tuple[int, int] | None:
+    if not _is_int(offset) or not _is_int(length) or length <= 0:
+        return None
+    return _clamp_index_span(offset, offset + length, text_len)
+
+
 def _overlaps(candidate: _LinkSpan, existing: list[_LinkSpan]) -> bool:
     return any(candidate.start < item.end and candidate.end > item.start for item in existing)
 
@@ -215,16 +235,10 @@ def _collect_inline_links(
             entity = entity_map.get(str(er.get("key")))
             if not isinstance(entity, dict) or str(entity.get("type") or "").upper() != "LINK":
                 continue
-            offset = er.get("offset")
-            length = er.get("length")
-            if isinstance(offset, bool) or isinstance(length, bool):
+            span_bounds = _clamp_offset_span(er.get("offset"), er.get("length"), text_len)
+            if span_bounds is None:
                 continue
-            if not isinstance(offset, int) or not isinstance(length, int) or length <= 0:
-                continue
-            start = max(0, min(offset, text_len))
-            end = max(0, min(offset + length, text_len))
-            if start >= end:
-                continue
+            start, end = span_bounds
             edata = entity.get("data") if isinstance(entity.get("data"), dict) else {}
             href = _normalize_href(edata.get("url") or edata.get("href"))
             if href:
@@ -267,16 +281,10 @@ def _collect_inline_links(
         for item in entries:
             if not isinstance(item, dict):
                 continue
-            from_idx = item.get("fromIndex")
-            to_idx = item.get("toIndex")
-            if isinstance(from_idx, bool) or isinstance(to_idx, bool):
+            span_bounds = _clamp_index_span(item.get("fromIndex"), item.get("toIndex"), text_len)
+            if span_bounds is None:
                 continue
-            if not isinstance(from_idx, int) or not isinstance(to_idx, int):
-                continue
-            start = max(0, min(from_idx, text_len))
-            end = max(0, min(to_idx, text_len))
-            if start >= end:
-                continue
+            start, end = span_bounds
             href = build_href(item)
             if href:
                 span = _LinkSpan(start, end, href)
@@ -300,15 +308,9 @@ def _collect_style_spans(
         style = str(item.get("style") or "")
         if style not in _STYLE_TAGS or (style == "Bold" and not allow_bold):
             continue
-        offset = item.get("offset")
-        length = item.get("length")
-        if isinstance(offset, bool) or isinstance(length, bool):
-            continue
-        if not isinstance(offset, int) or not isinstance(length, int) or length <= 0:
-            continue
-        start = max(0, min(offset, text_len))
-        end = max(0, min(offset + length, text_len))
-        if start < end:
+        span_bounds = _clamp_offset_span(item.get("offset"), item.get("length"), text_len)
+        if span_bounds is not None:
+            start, end = span_bounds
             spans.append(_StyleSpan(start, end, style))
     return spans
 
@@ -408,6 +410,7 @@ def _entity_block_nodes(
     block: dict[str, Any],
     entity_map: dict[str, dict[str, Any]],
     media_by_id: dict[str, dict[str, Any]],
+    text_len: int,
 ) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
     nodes: list[dict[str, Any]] = []
     consumed_ranges: list[tuple[int, int]] = []
@@ -417,7 +420,7 @@ def _entity_block_nodes(
 
     ordered = sorted(
         (item for item in raw_ranges if isinstance(item, dict)),
-        key=lambda item: item.get("offset") if isinstance(item.get("offset"), int) else 0,
+        key=lambda item: item["offset"] if _is_int(item.get("offset")) else 0,
     )
     for er in ordered:
         entity = entity_map.get(str(er.get("key")))
@@ -425,12 +428,7 @@ def _entity_block_nodes(
             continue
         etype = str(entity.get("type") or "").upper()
         edata = entity.get("data") if isinstance(entity.get("data"), dict) else {}
-        offset = er.get("offset")
-        length = er.get("length")
-        if isinstance(offset, int) and isinstance(length, int) and length > 0:
-            consumed = (offset, offset + length)
-        else:
-            consumed = None
+        consumed = _clamp_offset_span(er.get("offset"), er.get("length"), text_len)
 
         if etype == "MEDIA":
             items = edata.get("mediaItems")
@@ -536,7 +534,7 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
         block_type = str(raw_block.get("type") or "unstyled")
         block_text = str(raw_block.get("text") or "")
 
-        entity_nodes, consumed = _entity_block_nodes(raw_block, entity_map, media_by_id)
+        entity_nodes, consumed = _entity_block_nodes(raw_block, entity_map, media_by_id, len(block_text))
         if entity_nodes:
             flush_list()
             nodes.extend(entity_nodes)
