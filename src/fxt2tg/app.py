@@ -96,6 +96,11 @@ class FxT2TGBot:
         self.telegraph = TelegraphClient(self.storage)
         self.fx = FxTwitterClient(config.fx_api_base, telegraph=self.telegraph)
         self.pixiv = PixivClient()
+        self.media_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(90.0),
+            follow_redirects=True,
+            headers={"User-Agent": f"FxT2TG/{__version__} (+Telegram bot)"},
+        )
         self._ingest_server: asyncio.AbstractServer | None = None
         self._ingest_tasks: set[asyncio.Task[None]] = set()
 
@@ -228,6 +233,7 @@ class FxT2TGBot:
                                 silent=True,
                                 spoiler=spoiler,
                                 local_bot_api=bool(self.config.bot_api_base),
+                                http_client=self.media_client,
                             )
                             result = self._guest_media_result(
                                 post, media, mode=mode, spoiler=spoiler
@@ -306,6 +312,7 @@ class FxT2TGBot:
                     silent=True,
                     spoiler=spoiler,
                     local_bot_api=bool(self.config.bot_api_base),
+                    http_client=self.media_client,
                 )
                 media_result = self._guest_media_result(
                     post, media, mode=mode, spoiler=spoiler
@@ -659,6 +666,7 @@ class FxT2TGBot:
                 draft,
                 spoiler=True,
                 local_bot_api=bool(self.config.bot_api_base),
+                http_client=self.media_client,
             )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             LOGGER.warning(
@@ -717,6 +725,7 @@ class FxT2TGBot:
                 silent=True,
                 spoiler=has_spoiler,
                 local_bot_api=bool(self.config.bot_api_base),
+                http_client=self.media_client,
             )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             if not repeat:
@@ -794,6 +803,7 @@ class FxT2TGBot:
                 draft,
                 spoiler=spoiler,
                 local_bot_api=bool(self.config.bot_api_base),
+                http_client=self.media_client,
             )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
@@ -1007,6 +1017,7 @@ class FxT2TGBot:
                 silent=True,
                 spoiler=spoiler,
                 local_bot_api=bool(self.config.bot_api_base),
+                http_client=self.media_client,
             )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
@@ -1035,6 +1046,7 @@ class FxT2TGBot:
             self._ingest_server = None
         if self._ingest_tasks:
             await asyncio.gather(*tuple(self._ingest_tasks), return_exceptions=True)
+        await self.media_client.aclose()
         await self.fx.close()
         await self.pixiv.close()
         await self.telegraph.close()

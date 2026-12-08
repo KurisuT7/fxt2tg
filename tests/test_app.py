@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from dataclasses import replace
@@ -89,6 +90,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.service.storage.map_messages(self.draft.id, 42, [100])
 
     async def asyncTearDown(self) -> None:
+        await self.service.media_client.aclose()
         await self.service.fx.close()
         await self.service.pixiv.close()
         await self.service.telegraph.close()
@@ -156,7 +158,12 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             await self.service.spoiler(update, context)
 
         send.assert_awaited_once_with(
-            context.bot, 42, self.draft, spoiler=True, local_bot_api=False
+            context.bot,
+            42,
+            self.draft,
+            spoiler=True,
+            local_bot_api=False,
+            http_client=self.service.media_client,
         )
         self.assertIsNone(self.service.storage.published_for_status(self.post.status_id))
         self.assertEqual(self.service.storage.find_by_message(42, 101).id, self.draft.id)
@@ -380,7 +387,13 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         ) as send:
             await self.service.publish(update, SimpleNamespace(bot=bot))
         send.assert_awaited_once_with(
-            bot, "@channel", self.draft, silent=True, spoiler=False, local_bot_api=False
+            bot,
+            "@channel",
+            self.draft,
+            silent=True,
+            spoiler=False,
+            local_bot_api=False,
+            http_client=self.service.media_client,
         )
         self.assertEqual(self.service.storage.published_for_status(self.post.status_id).id, self.draft.id)
         message.reply_text.assert_not_awaited()
@@ -404,7 +417,13 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             await self.service.publish(publish, SimpleNamespace(bot=bot))
 
         send.assert_awaited_once_with(
-            bot, "@channel", self.draft, silent=True, spoiler=True, local_bot_api=False
+            bot,
+            "@channel",
+            self.draft,
+            silent=True,
+            spoiler=True,
+            local_bot_api=False,
+            http_client=self.service.media_client,
         )
         self.assertEqual(self.service.storage.published_for_status(self.post.status_id).id, self.draft.id)
         message.reply_text.assert_not_awaited()
@@ -468,6 +487,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             silent=True,
             spoiler=True,
             local_bot_api=False,
+            http_client=self.service.media_client,
         )
         retry_message.reply_text.assert_not_awaited()
         self.assertEqual(self.service.storage.get_draft(self.draft.id).published_message_ids, (900,))
@@ -526,7 +546,14 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             AsyncMock(return_value=([SimpleNamespace(message_id=102)], self.post.media)),
         ) as send:
             await self.service.spoiler(spoiler_update, SimpleNamespace(bot=bot))
-        send.assert_awaited_once_with(bot, 99, draft, spoiler=True, local_bot_api=False)
+        send.assert_awaited_once_with(
+            bot,
+            99,
+            draft,
+            spoiler=True,
+            local_bot_api=False,
+            http_client=self.service.media_client,
+        )
         self.assertEqual(self.service.storage.find_by_message(99, 102).owner_id, 99)
         spoiler_message.reply_text.assert_not_awaited()
 
@@ -1068,10 +1095,103 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 if service._ingest_server is not None:
                     await service.post_shutdown(SimpleNamespace())
                 else:
+                    await service.media_client.aclose()
                     await service.fx.close()
                     await service.pixiv.close()
                     await service.telegraph.close()
                     service.storage.close()
+
+    async def test_all_send_draft_callers_reuse_shared_media_client(self) -> None:
+        self.assertIsInstance(self.service.media_client, httpx.AsyncClient)
+        self.assertEqual(self.service.media_client.timeout, httpx.Timeout(90.0))
+        self.assertTrue(self.service.media_client.follow_redirects)
+        self.assertEqual(
+            self.service.media_client.headers["user-agent"],
+            f"FxT2TG/{__version__} (+Telegram bot)",
+        )
+
+        sent = [SimpleNamespace(message_id=801)]
+        send_mock = AsyncMock(return_value=(sent, self.post.media))
+        bot = AsyncMock(username="testbot")
+
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch("fxt2tg.app.send_draft", send_mock),
+        ):
+            # 1. guest_preview
+            guest_msg = SimpleNamespace(
+                guest_query_id="guest-shared",
+                from_user=SimpleNamespace(id=42),
+                sender_chat=None,
+                text=f"@testbot {self.post.source_url}",
+                caption=None,
+                reply_to_message=None,
+            )
+            await self.service.guest_preview(
+                SimpleNamespace(guest_message=guest_msg), SimpleNamespace(bot=bot)
+            )
+
+            # 2. inline_preview
+            inline_query = SimpleNamespace(
+                from_user=SimpleNamespace(id=42),
+                query=self.post.source_url,
+                answer=AsyncMock(),
+            )
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=bot)
+            )
+
+            # 3. spoiler
+            spoiler_update, _ = self.update_for(
+                42, "/spoiler", SimpleNamespace(message_id=100)
+            )
+            await self.service.spoiler(spoiler_update, SimpleNamespace(bot=bot))
+
+            # 4. _publish
+            publish_update, _ = self.update_for(
+                42, "/publish", SimpleNamespace(message_id=100)
+            )
+            await self.service.publish(publish_update, SimpleNamespace(bot=bot))
+
+            # 5. _create_and_send
+            preview_update, _ = self.update_for(42, self.post.source_url)
+            await self.service.preview_link(preview_update, SimpleNamespace(bot=bot))
+
+            # 6. ingest_to_owner
+            from fxt2tg.extractor import PostReference
+
+            await self.service.ingest_to_owner(
+                bot, PostReference("x", self.post.status_id)
+            )
+
+        self.assertEqual(send_mock.await_count, 6)
+        for call in send_mock.await_args_list:
+            self.assertIs(call.kwargs["http_client"], self.service.media_client)
+
+    async def test_post_shutdown_closes_media_client_after_ingest_tasks(self) -> None:
+        task_started = asyncio.Event()
+        release_task = asyncio.Event()
+        client_was_open_during_ingest = False
+
+        async def pending_ingest() -> None:
+            nonlocal client_was_open_during_ingest
+            task_started.set()
+            await release_task.wait()
+            client_was_open_during_ingest = not self.service.media_client.is_closed
+
+        task = asyncio.create_task(pending_ingest())
+        self.service._ingest_tasks.add(task)
+        task.add_done_callback(self.service._ingest_tasks.discard)
+        await task_started.wait()
+
+        shutdown_task = asyncio.create_task(self.service.post_shutdown(SimpleNamespace()))
+        await asyncio.sleep(0)
+        self.assertFalse(self.service.media_client.is_closed)
+        release_task.set()
+        await shutdown_task
+
+        self.assertTrue(client_was_open_during_ingest)
+        self.assertTrue(self.service.media_client.is_closed)
 
 
     def test_cli_version_exits_cleanly_without_env(self) -> None:

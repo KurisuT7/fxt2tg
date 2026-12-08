@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import unittest
@@ -11,7 +12,13 @@ from telegram import InputFile, LinkPreviewOptions
 from telegram.request._requestparameter import RequestParameter
 
 from fxt2tg.models import Draft, MediaAsset, Post
-from fxt2tg.sender import SendError, _download, _send_media, send_draft
+from fxt2tg.sender import (
+    DOWNLOAD_CONCURRENCY,
+    SendError,
+    _download,
+    _send_media,
+    send_draft,
+)
 
 
 class FakeBot:
@@ -792,6 +799,235 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             LinkPreviewOptions(url="https://telegra.ph/Example-Article-Title-01-01"),
         )
         self.assertIn("Author commentary", kwargs["text"])
+
+    async def test_concurrent_downloads_are_bounded_and_preserve_order(self) -> None:
+        in_flight = 0
+        max_in_flight = 0
+        requested_urls: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            requested_urls.append(str(request.url))
+            try:
+                await asyncio.sleep(0.02)
+                index = request.url.path.rsplit("/", 1)[-1].split(".", 1)[0]
+                return httpx.Response(200, content=f"img-{index}".encode())
+            finally:
+                in_flight -= 1
+
+        uploaded_bytes: dict[str, bytes] = {}
+
+        class RecordingBot(FakeBot):
+            async def do_api_request(self, endpoint, *, api_kwargs, return_type):
+                for key, value in api_kwargs.items():
+                    if key.startswith("media") and isinstance(value, InputFile):
+                        uploaded_bytes[key] = value.input_file_content.read()
+                return await super().do_api_request(
+                    endpoint, api_kwargs=api_kwargs, return_type=return_type
+                )
+
+        base = draft()
+        assets = tuple(
+            MediaAsset("photo", f"https://pbs.twimg.com/media/{index}.jpg")
+            for index in range(20)
+        )
+        uncached_draft = replace(base, post=replace(base.post, media=assets))
+        bot = RecordingBot()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            _, cached = await send_draft(bot, 42, uncached_draft, http_client=client)
+
+        self.assertEqual(len(requested_urls), 20)
+        self.assertGreater(max_in_flight, 1)
+        self.assertLessEqual(max_in_flight, DOWNLOAD_CONCURRENCY)
+        self.assertEqual(max_in_flight, DOWNLOAD_CONCURRENCY)
+        self.assertEqual([name for name, _ in bot.calls], ["rich"])
+        blocks = bot.calls[0][1]["rich_message"]["blocks"][0]["blocks"]
+        self.assertEqual(
+            [item["photo"]["media"] for item in blocks],
+            [f"attach://media{index}" for index in range(20)],
+        )
+        self.assertEqual(
+            [uploaded_bytes[f"media{index}"] for index in range(20)],
+            [f"img-{index}".encode() for index in range(20)],
+        )
+        self.assertEqual([item.file_id for item in cached], [f"rich-{i}" for i in range(1, 21)])
+
+    async def test_mixed_cached_and_uncached_media_skips_cached_downloads(self) -> None:
+        requested_urls: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requested_urls.append(str(request.url))
+            return httpx.Response(200, content=b"downloaded-bytes")
+
+        uploaded_album_bytes: list[bytes] = []
+        uploaded_rich_bytes: dict[str, bytes] = {}
+
+        class RecordingBot(FakeBot):
+            async def send_media_group(self, **kwargs):
+                for item in kwargs["media"]:
+                    if isinstance(item.media, InputFile):
+                        uploaded_album_bytes.append(item.media.input_file_content.read())
+                return await super().send_media_group(**kwargs)
+
+            async def do_api_request(self, endpoint, *, api_kwargs, return_type):
+                for key, value in api_kwargs.items():
+                    if key.startswith("media") and isinstance(value, InputFile):
+                        uploaded_rich_bytes[key] = value.input_file_content.read()
+                return await super().do_api_request(
+                    endpoint, api_kwargs=api_kwargs, return_type=return_type
+                )
+
+        # Case 1: 2-item combined album with 1 cached file_id and 1 uncached item
+        first = draft("clean", "first")
+        second = Post(
+            "pixiv:123",
+            "https://www.pixiv.net/artworks/123",
+            "second",
+            "Artist",
+            "",
+            (MediaAsset("photo", "https://i.pximg.net/uncached.jpg"),),
+        )
+        combined = Draft(
+            first.id,
+            first.owner_id,
+            first.post,
+            "clean",
+            "pending",
+            other_posts=(second,),
+            media_spoilers=(True, False),
+        )
+        bot = RecordingBot()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            _, cached = await send_draft(bot, 42, combined, http_client=client)
+
+        self.assertEqual(requested_urls, ["https://i.pximg.net/uncached.jpg"])
+        self.assertEqual([name for name, _ in bot.calls], ["media_group"])
+        album = bot.calls[0][1]["media"]
+        self.assertEqual(album[0].media, "input-file-id")
+        self.assertIsInstance(album[1].media, InputFile)
+        self.assertEqual(uploaded_album_bytes, [b"downloaded-bytes"])
+        self.assertEqual([item.has_spoiler for item in album], [True, False])
+        self.assertEqual([item.file_id for item in cached], ["cached-photo-1", "cached-photo-2"])
+
+        # Case 2: rich message with interleaved cached and uncached items
+        requested_urls.clear()
+        mixed_rich = replace(
+            first,
+            post=replace(
+                first.post,
+                media=(
+                    MediaAsset("photo", "https://pbs.twimg.com/c0.jpg", file_id="cached-0"),
+                    MediaAsset("animation", "https://video.twimg.com/u1.mp4", 320, 240),
+                    MediaAsset("photo", "https://pbs.twimg.com/c2.jpg", file_id="cached-2"),
+                ),
+            ),
+            media_spoilers=(False, True, False),
+        )
+        rich_bot = RecordingBot()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            _, rich_cached = await send_draft(rich_bot, 42, mixed_rich, http_client=client)
+
+        self.assertEqual(requested_urls, ["https://video.twimg.com/u1.mp4"])
+        api_kwargs = rich_bot.calls[0][1]
+        blocks = api_kwargs["rich_message"]["blocks"]
+        self.assertEqual(blocks[0]["photo"]["media"], "cached-0")
+        self.assertEqual(
+            blocks[1]["animation"],
+            {
+                "type": "animation",
+                "media": "attach://media1",
+                "width": 320,
+                "height": 240,
+                "has_spoiler": True,
+            },
+        )
+        self.assertEqual(blocks[2]["photo"]["media"], "cached-2")
+        self.assertEqual(list(uploaded_rich_bytes.keys()), ["media1"])
+        self.assertEqual(uploaded_rich_bytes["media1"], b"downloaded-bytes")
+        self.assertEqual([item.file_id for item in rich_cached], ["rich-1", "rich-2", "rich-3"])
+
+    async def test_send_draft_reuses_supplied_http_client_without_closing_it(self) -> None:
+        calls = 0
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(200, content=b"img")
+
+        base = draft()
+        uncached = replace(
+            base,
+            post=replace(
+                base.post,
+                media=(MediaAsset("photo", "https://pbs.twimg.com/a.jpg"),),
+            ),
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as shared_client:
+            with patch(
+                "fxt2tg.sender.httpx.AsyncClient",
+                side_effect=AssertionError("should not create a new AsyncClient"),
+            ):
+                await send_draft(FakeBot(), 42, uncached, http_client=shared_client)
+                await send_draft(FakeBot(), 42, uncached, http_client=shared_client)
+            self.assertFalse(shared_client.is_closed)
+        self.assertEqual(calls, 2)
+
+    async def test_download_failure_cancels_siblings_cleans_tempdir_and_rolls_back_messages(
+        self,
+    ) -> None:
+        sibling_started = asyncio.Event()
+        sibling_cancelled = False
+        created_temp_dirs: list[Path] = []
+        original_tempdir = tempfile.TemporaryDirectory
+
+        class TrackingTempDir(original_tempdir):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created_temp_dirs.append(Path(self.name))
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal sibling_cancelled
+            if request.url.path.endswith("/fail.jpg"):
+                await sibling_started.wait()
+                return httpx.Response(500, request=request)
+            sibling_started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                sibling_cancelled = True
+                raise
+            return httpx.Response(200, content=b"never")
+
+        base = draft("text", "字" * 1100)
+        failing_draft = replace(
+            base,
+            post=replace(
+                base.post,
+                media=(
+                    MediaAsset("photo", "https://pbs.twimg.com/slow1.jpg"),
+                    MediaAsset("photo", "https://pbs.twimg.com/fail.jpg"),
+                    MediaAsset("photo", "https://pbs.twimg.com/slow2.jpg"),
+                ),
+            ),
+        )
+        bot = FakeBot()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with (
+                patch("fxt2tg.sender.tempfile.TemporaryDirectory", TrackingTempDir),
+                self.assertRaises(httpx.HTTPStatusError),
+            ):
+                await send_draft(bot, 42, failing_draft, http_client=client)
+            self.assertFalse(client.is_closed)
+
+        self.assertTrue(sibling_cancelled)
+        self.assertEqual(len(created_temp_dirs), 1)
+        self.assertFalse(created_temp_dirs[0].exists())
+        self.assertEqual([name for name, _ in bot.calls], ["message", "delete"])
+        self.assertEqual(bot.calls[1][1], {"chat_id": 42, "message_id": 9})
 
 
 if __name__ == "__main__":
