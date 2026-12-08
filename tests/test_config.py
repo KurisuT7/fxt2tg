@@ -51,6 +51,30 @@ class ConfigTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, pattern):
                         Config.from_env()
 
+    def test_pixiv_phpsessid_is_optional_and_trimmed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = {
+                "BOT_TOKEN": "123:token",
+                "OWNER_ID": "42",
+                "CHANNEL_USERNAME": "@channel",
+                "DATA_DIR": temp_dir,
+            }
+            with patch.dict(os.environ, base, clear=True):
+                self.assertIsNone(Config.from_env().pixiv_phpsessid)
+
+            with patch.dict(os.environ, base | {"PIXIV_PHPSESSID": "   "}, clear=True):
+                self.assertIsNone(Config.from_env().pixiv_phpsessid)
+
+            with patch.dict(
+                os.environ,
+                base | {"PIXIV_PHPSESSID": "  12345678_testsessionvalue  "},
+                clear=True,
+            ):
+                self.assertEqual(
+                    Config.from_env().pixiv_phpsessid,
+                    "12345678_testsessionvalue",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

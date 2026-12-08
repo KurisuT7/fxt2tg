@@ -213,6 +213,7 @@ step and a 10-minute cloud re-login cooldown.
 | `BOT_API_BASE_URL` | Empty | Optional local Bot API URL; must be `http://127.0.0.1:8081/bot` |
 | `INGEST_LISTEN` | Empty | Optional loopback HTTP listener (`127.0.0.1:<port>`) |
 | `INGEST_TOKEN` | Empty | Bearer secret (>= 16 chars) required when `INGEST_LISTEN` is set |
+| `PIXIV_PHPSESSID` | Empty | Optional Pixiv `PHPSESSID` cookie for R-18 / login-gated artworks (requires R-18 viewing enabled in Pixiv account settings; sent only to `www.pixiv.net` and redacted from logs) |
 
 ## Data flow and limitations
 
@@ -221,8 +222,8 @@ step and a 10-minute cloud re-login cooldown.
   unlisted pages on `telegra.ph`; media previews and channel posts are uploaded to Telegram.
 - Downloaded media files are written to temporary directories and deleted after each upload
   attempt. SQLite state in `DATA_DIR/fxt2tg.sqlite3` persists allowlisted user IDs, drafts,
-  message mappings, publication records, and Telegraph tokens/URLs; bot and ingest tokens are read
-  only from environment variables.
+  message mappings, publication records, and Telegraph tokens/URLs; bot, ingest, and Pixiv session
+  credentials are read only from environment variables.
 - Standalone `https://x.com/i/article/<id>` URLs are not resolved by the upstream status endpoint;
   share the parent `/status/<id>` post URL instead.
 - Do not run multiple polling instances with the same `BOT_TOKEN`.

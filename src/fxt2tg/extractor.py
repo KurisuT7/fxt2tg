@@ -46,6 +46,28 @@ class UnsupportedContentError(ExtractError):
     pass
 
 
+class PixivAuthError(ExtractError):
+    def __init__(self, message: str, *, configured: bool = False) -> None:
+        super().__init__(message)
+        self.configured = configured
+
+
+_PIXIV_AUTH_MESSAGE_RE = re.compile(
+    r"(?:log\s*in|sign\s*in|auth|r-?18|restricted|age|ログイン|年齢制限|登录|登入)",
+    re.IGNORECASE,
+)
+
+
+def _is_pixiv_auth_message(message: object) -> bool:
+    return isinstance(message, str) and bool(_PIXIV_AUTH_MESSAGE_RE.search(message))
+
+
+def _pixiv_auth_error_text(configured: bool) -> str:
+    if configured:
+        return "Pixiv session expired or lacks R-18 viewing permission"
+    return "Pixiv authentication required for this artwork"
+
+
 def extract_status_id(text: str) -> str | None:
     matches = [
         (match.start(), match.group(1))
@@ -217,15 +239,23 @@ def parse_pixiv_post(
     artwork_id: str,
     detail_payload: dict[str, object],
     pages_payload: dict[str, object],
+    *,
+    authenticated: bool = False,
 ) -> Post:
     detail = detail_payload.get("body")
     pages = pages_payload.get("body")
-    if (
-        detail_payload.get("error") is not False
-        or pages_payload.get("error") is not False
-        or not isinstance(detail, dict)
-        or not isinstance(pages, list)
-    ):
+    restricted = isinstance(detail, dict) and _positive_int(detail.get("xRestrict")) is not None
+    if detail_payload.get("error") is not False or pages_payload.get("error") is not False:
+        if (
+            _is_pixiv_auth_message(detail_payload.get("message"))
+            or _is_pixiv_auth_message(pages_payload.get("message"))
+            or restricted
+        ):
+            raise PixivAuthError(_pixiv_auth_error_text(authenticated), configured=authenticated)
+        raise ExtractError("Pixiv could not read this artwork")
+    if not isinstance(detail, dict) or not isinstance(pages, list):
+        if restricted:
+            raise PixivAuthError(_pixiv_auth_error_text(authenticated), configured=authenticated)
         raise ExtractError("Pixiv could not read this artwork")
 
     if detail.get("illustType") == 2:
@@ -252,6 +282,8 @@ def parse_pixiv_post(
                 )
             )
     if not media:
+        if restricted:
+            raise PixivAuthError(_pixiv_auth_error_text(authenticated), configured=authenticated)
         raise ExtractError("Pixiv returned no downloadable images")
 
     title = str(detail.get("title") or detail.get("illustTitle") or "").strip()
@@ -314,11 +346,24 @@ class FxTwitterClient:
 
 
 class PixivClient:
-    def __init__(self, *, timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        *,
+        phpsessid: str | None = None,
+        timeout: float = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        cleaned = phpsessid.strip() if phpsessid else ""
+        self._authenticated = bool(cleaned)
+        cookies = httpx.Cookies()
+        if cleaned:
+            cookies.set("PHPSESSID", cleaned, domain="www.pixiv.net", path="/")
         self._client = httpx.AsyncClient(
             base_url="https://www.pixiv.net",
             timeout=httpx.Timeout(timeout),
             follow_redirects=True,
+            transport=transport,
+            cookies=cookies,
             headers={
                 "User-Agent": f"FxT2TG/{__version__} (+Telegram bot)",
                 "Referer": "https://www.pixiv.net/",
@@ -331,16 +376,33 @@ class PixivClient:
     async def get_post(self, artwork_id: str) -> Post:
         try:
             detail_response = await self._client.get(f"/ajax/illust/{artwork_id}")
-            pages_response = await self._client.get(f"/ajax/illust/{artwork_id}/pages")
+            if detail_response.status_code in (401, 403):
+                raise PixivAuthError(
+                    _pixiv_auth_error_text(self._authenticated),
+                    configured=self._authenticated,
+                )
             detail_response.raise_for_status()
+            pages_response = await self._client.get(f"/ajax/illust/{artwork_id}/pages")
+            if pages_response.status_code in (401, 403):
+                raise PixivAuthError(
+                    _pixiv_auth_error_text(self._authenticated),
+                    configured=self._authenticated,
+                )
             pages_response.raise_for_status()
             detail_payload = detail_response.json()
             pages_payload = pages_response.json()
+        except PixivAuthError:
+            raise
         except (httpx.HTTPError, ValueError) as exc:
             raise ExtractError("Could not reach Pixiv") from exc
         if not isinstance(detail_payload, dict) or not isinstance(pages_payload, dict):
             raise ExtractError("Pixiv returned an invalid response")
-        return parse_pixiv_post(artwork_id, detail_payload, pages_payload)
+        return parse_pixiv_post(
+            artwork_id,
+            detail_payload,
+            pages_payload,
+            authenticated=self._authenticated,
+        )
 
 
 def with_file_ids(media: Iterable[MediaAsset], file_ids: Iterable[str]) -> tuple[MediaAsset, ...]:

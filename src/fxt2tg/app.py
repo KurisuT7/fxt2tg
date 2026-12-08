@@ -43,6 +43,7 @@ from .config import Config
 from .extractor import (
     ExtractError,
     FxTwitterClient,
+    PixivAuthError,
     PixivClient,
     PostReference,
     UnsupportedContentError,
@@ -95,7 +96,7 @@ class FxT2TGBot:
         self.storage = Storage(config.data_dir / "fxt2tg.sqlite3")
         self.telegraph = TelegraphClient(self.storage)
         self.fx = FxTwitterClient(config.fx_api_base, telegraph=self.telegraph)
-        self.pixiv = PixivClient()
+        self.pixiv = PixivClient(phpsessid=config.pixiv_phpsessid)
         self._ingest_server: asyncio.AbstractServer | None = None
         self._ingest_tasks: set[asyncio.Task[None]] = set()
 
@@ -214,6 +215,14 @@ class FxT2TGBot:
                     post = await client.get_post(reference.post_id)
                 except UnsupportedContentError:
                     result = self._guest_notice("暂不支持 Pixiv 动图（ugoira）。")
+                except PixivAuthError as exc:
+                    LOGGER.info(
+                        "Guest Pixiv authentication required for %s:%s: %s",
+                        reference.provider,
+                        reference.post_id,
+                        exc,
+                    )
+                    result = self._guest_notice(self._pixiv_auth_notice(exc))
                 except ExtractError as exc:
                     LOGGER.info("Guest extraction failed for %s:%s: %s", reference.provider, reference.post_id, exc)
                     result = self._guest_notice("无法读取这条内容。")
@@ -285,6 +294,29 @@ class FxT2TGBot:
         try:
             client = self.fx if reference.provider == "x" else self.pixiv
             post = await client.get_post(reference.post_id)
+        except PixivAuthError as exc:
+            LOGGER.info(
+                "Inline Pixiv authentication required for %s:%s: %s",
+                reference.provider,
+                reference.post_id,
+                exc,
+            )
+            source_url = f"https://www.pixiv.net/artworks/{reference.post_id}"
+            await self._answer_inline(
+                inline_query,
+                [
+                    InlineQueryResultArticle(
+                        id=f"auth:pixiv:{reference.post_id}",
+                        title=self._pixiv_auth_notice(exc),
+                        description=source_url,
+                        input_message_content=InputTextMessageContent(
+                            source_url,
+                            link_preview_options=LinkPreviewOptions(is_disabled=True),
+                        ),
+                    )
+                ],
+            )
+            return
         except (UnsupportedContentError, ExtractError) as exc:
             LOGGER.info(
                 "Inline extraction failed for %s:%s: %s",
@@ -360,6 +392,12 @@ class FxT2TGBot:
             await context.bot.answer_guest_query(query_id, self._guest_notice(text))
         except TelegramError as exc:
             LOGGER.warning("Guest notice failed: %s", type(exc).__name__)
+
+    @staticmethod
+    def _pixiv_auth_notice(exc: PixivAuthError) -> str:
+        if exc.configured:
+            return "Pixiv 登录会话已失效或账号未开启 R-18 浏览权限，请更新 PIXIV_PHPSESSID。"
+        return "该 Pixiv 作品需要登录或启用 R-18 查看权限，请先配置 PIXIV_PHPSESSID。"
 
     @staticmethod
     def _guest_notice(text: str) -> InlineQueryResultArticle:
@@ -758,6 +796,15 @@ class FxT2TGBot:
             )
             await update.effective_message.reply_text("暂不支持 Pixiv 动图（ugoira）。")
             return
+        except PixivAuthError as exc:
+            LOGGER.info(
+                "Pixiv authentication required for %s:%s: %s",
+                reference.provider,
+                reference.post_id,
+                str(exc),
+            )
+            await update.effective_message.reply_text(self._pixiv_auth_notice(exc))
+            return
         except ExtractError as exc:
             LOGGER.info(
                 "Post extraction failed for %s:%s: %s",
@@ -981,6 +1028,22 @@ class FxT2TGBot:
             except TelegramError:
                 pass
             return
+        except PixivAuthError as exc:
+            LOGGER.info(
+                "Ingest Pixiv authentication required for %s:%s: %s",
+                reference.provider,
+                reference.post_id,
+                exc,
+            )
+            try:
+                await bot.send_message(
+                    owner_id,
+                    f"{self._pixiv_auth_notice(exc)}（{reference.provider}:{reference.post_id}）",
+                    disable_notification=True,
+                )
+            except TelegramError:
+                pass
+            return
         except ExtractError as exc:
             LOGGER.info(
                 "Ingest extraction failed for %s:%s: %s",
@@ -1081,7 +1144,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.parse_args(argv)
 
     config = Config.from_env()
-    configure_logging(config.bot_token, config.ingest_token)
+    configure_logging(config.bot_token, config.ingest_token, config.pixiv_phpsessid)
     application = build_application(config)
     application.run_polling(
         allowed_updates=["message", "guest_message", "inline_query"],

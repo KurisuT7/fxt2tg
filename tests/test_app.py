@@ -1,3 +1,4 @@
+import logging
 import tempfile
 import unittest
 from dataclasses import replace
@@ -10,9 +11,9 @@ from telegram import Update
 from telegram.error import BadRequest
 
 from fxt2tg import __version__
-from fxt2tg.app import FxT2TGBot, build_application, main
+from fxt2tg.app import FxT2TGBot, RedactingFormatter, build_application, main
 from fxt2tg.config import Config
-from fxt2tg.extractor import UnsupportedContentError
+from fxt2tg.extractor import PixivAuthError, PostReference, UnsupportedContentError
 from fxt2tg.models import MediaAsset, Post
 from fxt2tg.sender import SendError
 
@@ -136,6 +137,102 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             await self.service.preview_link(update, context)
 
         message.reply_text.assert_awaited_once_with("暂不支持 Pixiv 动图（ugoira）。")
+
+    async def test_pixiv_auth_error_messages_across_private_guest_inline_and_ingest(self) -> None:
+        for configured, expected_fragment in (
+            (False, "请先配置 PIXIV_PHPSESSID"),
+            (True, "请更新 PIXIV_PHPSESSID"),
+        ):
+            err = PixivAuthError("auth required", configured=configured)
+
+            # Private chat
+            update, message = self.update_for(42, "https://www.pixiv.net/artworks/10000099")
+            with patch.object(self.service.pixiv, "get_post", AsyncMock(side_effect=err)):
+                await self.service.preview_link(update, SimpleNamespace(bot=object()))
+            self.assertIn(expected_fragment, message.reply_text.await_args.args[0])
+
+            # Guest mode
+            guest_message = SimpleNamespace(
+                guest_query_id="guest-auth",
+                from_user=SimpleNamespace(id=42),
+                sender_chat=None,
+                text="@testbot https://www.pixiv.net/artworks/10000099",
+                caption=None,
+                reply_to_message=None,
+            )
+            guest_bot = AsyncMock(username="testbot")
+            with patch.object(self.service.pixiv, "get_post", AsyncMock(side_effect=err)):
+                await self.service.guest_preview(
+                    SimpleNamespace(guest_message=guest_message),
+                    SimpleNamespace(bot=guest_bot),
+                )
+            guest_result = guest_bot.answer_guest_query.await_args.args[1]
+            self.assertIn(expected_fragment, guest_result.input_message_content.message_text)
+
+            # Inline mode returns informative notice with clean-link fallback instead of []
+            inline_query = SimpleNamespace(
+                from_user=SimpleNamespace(id=42),
+                query="https://www.pixiv.net/artworks/10000099",
+                answer=AsyncMock(),
+            )
+            with patch.object(self.service.pixiv, "get_post", AsyncMock(side_effect=err)):
+                await self.service.inline_preview(
+                    SimpleNamespace(inline_query=inline_query),
+                    SimpleNamespace(bot=AsyncMock()),
+                )
+            inline_results = inline_query.answer.await_args.args[0]
+            self.assertEqual(len(inline_results), 1)
+            self.assertIn(expected_fragment, inline_results[0].title)
+            self.assertEqual(
+                inline_results[0].input_message_content.message_text,
+                "https://www.pixiv.net/artworks/10000099",
+            )
+            self.assertTrue(inline_results[0].input_message_content.link_preview_options.is_disabled)
+
+            # HTTP ingest
+            ingest_bot = AsyncMock()
+            with patch.object(self.service.pixiv, "get_post", AsyncMock(side_effect=err)):
+                await self.service.ingest_to_owner(
+                    ingest_bot, PostReference("pixiv", "10000099")
+                )
+            ingest_text = ingest_bot.send_message.await_args.args[1]
+            self.assertIn(expected_fragment, ingest_text)
+            self.assertIn("pixiv:10000099", ingest_text)
+
+    async def test_bot_wires_pixiv_phpsessid_and_redacts_from_logs(self) -> None:
+        secret = "99999_supersecretpixivcookie"
+        formatter = RedactingFormatter("123:token", None, secret)
+        record = logging.LogRecord(
+            name="fxt2tg",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg="Cookie PHPSESSID=%s failed",
+            args=(secret,),
+            exc_info=None,
+        )
+        rendered = formatter.format(record)
+        self.assertNotIn(secret, rendered)
+        self.assertIn("[REDACTED]", rendered)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bot = FxT2TGBot(
+                Config(
+                    bot_token="123:token",
+                    owner_id=42,
+                    channel_username="@channel",
+                    data_dir=Path(temp_dir),
+                    fx_api_base="https://api.fxtwitter.com",
+                    pixiv_phpsessid=secret,
+                )
+            )
+            try:
+                self.assertEqual(bot.pixiv._client.cookies.get("PHPSESSID", domain="www.pixiv.net"), secret)
+            finally:
+                await bot.fx.close()
+                await bot.pixiv.close()
+                await bot.telegraph.close()
+                bot.storage.close()
 
     async def test_spoiler_only_sends_private_masked_preview(self) -> None:
         message = SimpleNamespace(

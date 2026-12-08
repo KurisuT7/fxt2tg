@@ -15,6 +15,7 @@ class Config:
     bot_api_base: str | None = None
     ingest_listen: tuple[str, int] | None = None
     ingest_token: str | None = None
+    pixiv_phpsessid: str | None = None
 
     @classmethod
     def from_env(cls) -> Config:
@@ -52,6 +53,8 @@ class Config:
                 raise ValueError("INGEST_TOKEN (at least 16 chars) is required with INGEST_LISTEN")
             ingest_listen = (host, port)
 
+        pixiv_phpsessid = os.environ.get("PIXIV_PHPSESSID", "").strip() or None
+
         return cls(
             token,
             int(owner_raw),
@@ -61,4 +64,5 @@ class Config:
             bot_api_base,
             ingest_listen,
             ingest_token,
+            pixiv_phpsessid,
         )

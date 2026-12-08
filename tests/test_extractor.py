@@ -7,6 +7,8 @@ import httpx
 from fxt2tg.extractor import (
     ExtractError,
     FxTwitterClient,
+    PixivAuthError,
+    PixivClient,
     PostReference,
     extract_post_reference,
     extract_status_id,
@@ -280,6 +282,44 @@ class ExtractorTests(unittest.TestCase):
                 {"error": False, "body": []},
             )
 
+    def test_parse_pixiv_post_raises_auth_error_for_r18_without_original_urls(self) -> None:
+        detail = {
+            "error": False,
+            "body": {
+                "illustType": 0,
+                "xRestrict": 1,
+                "title": "R-18 Work",
+                "userName": "Artist",
+            },
+        }
+        pages_missing = {"error": False, "body": [{"urls": {"original": None}}]}
+
+        with self.assertRaises(PixivAuthError) as unauth_ctx:
+            parse_pixiv_post("10000099", detail, pages_missing, authenticated=False)
+        self.assertFalse(unauth_ctx.exception.configured)
+
+        with self.assertRaises(PixivAuthError) as auth_ctx:
+            parse_pixiv_post("10000099", detail, {"error": False, "body": []}, authenticated=True)
+        self.assertTrue(auth_ctx.exception.configured)
+
+    def test_parse_pixiv_post_raises_auth_error_for_login_required_payload(self) -> None:
+        with self.assertRaises(PixivAuthError) as ctx:
+            parse_pixiv_post(
+                "10000099",
+                {"error": True, "message": "Please log in", "body": []},
+                {"error": True, "message": "Please log in", "body": []},
+                authenticated=False,
+            )
+        self.assertFalse(ctx.exception.configured)
+
+        with self.assertRaises(ExtractError) as generic_ctx:
+            parse_pixiv_post(
+                "10000099",
+                {"error": True, "message": "Illustration not found", "body": []},
+                {"error": True, "message": "Illustration not found", "body": []},
+            )
+        self.assertNotIsInstance(generic_ctx.exception, PixivAuthError)
+
     def test_parse_post_formats_article_with_optional_extra_text(self) -> None:
         payload = {
             "code": 200,
@@ -359,6 +399,123 @@ class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
                 await fx.close()
                 await telegraph.close()
                 storage.close()
+
+
+class PixivClientAuthTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pixiv_client_sends_phpsessid_cookie_and_fetches_r18_post(self) -> None:
+        seen_cookies: dict[str, str | None] = {}
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            seen_cookies[request.url.path] = request.headers.get("cookie")
+            if request.url.path == "/ajax/illust/10000099":
+                return httpx.Response(
+                    200,
+                    json={
+                        "error": False,
+                        "body": {
+                            "illustType": 0,
+                            "xRestrict": 1,
+                            "title": "R-18 Artwork",
+                            "description": "desc",
+                            "userName": "Artist",
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "error": False,
+                    "body": [
+                        {
+                            "urls": {"original": "https://i.pximg.net/r18-1.png"},
+                            "width": 1200,
+                            "height": 1600,
+                        }
+                    ],
+                },
+            )
+
+        client = PixivClient(
+            phpsessid=" 99999_sessiontoken ",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            post = await client.get_post("10000099")
+            self.assertEqual(post.status_id, "pixiv:10000099")
+            self.assertEqual(post.media[0].url, "https://i.pximg.net/r18-1.png")
+            self.assertEqual(
+                seen_cookies,
+                {
+                    "/ajax/illust/10000099": "PHPSESSID=99999_sessiontoken",
+                    "/ajax/illust/10000099/pages": "PHPSESSID=99999_sessiontoken",
+                },
+            )
+            # Verify cookie is scoped strictly to www.pixiv.net, not i.pximg.net.
+            cookie_domains = {cookie.domain for cookie in client._client.cookies.jar}
+            self.assertEqual(cookie_domains, {"www.pixiv.net"})
+            img_request = client._client.build_request("GET", "https://i.pximg.net/r18-1.png")
+            self.assertIsNone(img_request.headers.get("cookie"))
+        finally:
+            await client.close()
+
+    async def test_pixiv_client_omits_cookie_header_when_unconfigured(self) -> None:
+        seen_cookies: list[str | None] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            seen_cookies.append(request.headers.get("cookie"))
+            if request.url.path == "/ajax/illust/10000001":
+                return httpx.Response(
+                    200,
+                    json={
+                        "error": False,
+                        "body": {
+                            "illustType": 0,
+                            "xRestrict": 0,
+                            "title": "Public Artwork",
+                            "userName": "Artist",
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "error": False,
+                    "body": [
+                        {
+                            "urls": {"original": "https://i.pximg.net/public-1.jpg"},
+                            "width": 800,
+                            "height": 600,
+                        }
+                    ],
+                },
+            )
+
+        client = PixivClient(transport=httpx.MockTransport(handler))
+        try:
+            post = await client.get_post("10000001")
+            self.assertEqual(post.media[0].url, "https://i.pximg.net/public-1.jpg")
+            self.assertEqual(seen_cookies, [None, None])
+        finally:
+            await client.close()
+
+    async def test_pixiv_client_raises_auth_error_on_http_401_and_403(self) -> None:
+        for status_code, phpsessid, expected_configured in (
+            (401, None, False),
+            (403, "99999_expired", True),
+        ):
+            async def handler(request: httpx.Request, code: int = status_code) -> httpx.Response:
+                return httpx.Response(code, json={"error": True, "message": "Forbidden"})
+
+            client = PixivClient(
+                phpsessid=phpsessid,
+                transport=httpx.MockTransport(handler),
+            )
+            try:
+                with self.assertRaises(PixivAuthError) as ctx:
+                    await client.get_post("10000099")
+                self.assertEqual(ctx.exception.configured, expected_configured)
+            finally:
+                await client.close()
 
 
 if __name__ == "__main__":

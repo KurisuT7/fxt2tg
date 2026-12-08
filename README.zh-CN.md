@@ -163,11 +163,12 @@ Telegram 云端 Bot API 的新视频上传上限为 50 MB。在同一台机器�
 | `BOT_API_BASE_URL` | 空 | 可选本机 Bot API 地址，须为 `http://127.0.0.1:8081/bot` |
 | `INGEST_LISTEN` | 空 | 可选本机 HTTP 入库监听地址（`127.0.0.1:<端口>`） |
 | `INGEST_TOKEN` | 空 | 启用 `INGEST_LISTEN` 时必填的 Bearer 密钥（至少 16 位） |
+| `PIXIV_PHPSESSID` | 空 | 可选 Pixiv `PHPSESSID` 会话 Cookie，用于预览 R-18 与需登录作品（需在 Pixiv 账号设置中开启 R-18 浏览权限；仅发送给 `www.pixiv.net`，日志自动脱敏） |
 
 ## 数据流向与使用边界
 
 - X 帖子元数据请求 `FX_API_BASE`（默认由 [FxEmbed](https://github.com/FxEmbed/FxEmbed) 提供）；Pixiv 作品信息与原图请求 `www.pixiv.net` 和 `i.pximg.net`；X 长文在 `telegra.ph` 生成不公开列表页；预览与频道消息上传至 Telegram。
-- 下载的媒体文件存放在系统临时目录，每次发送尝试结束后自动删除。`DATA_DIR/fxt2tg.sqlite3` 持久化白名单、预览草稿、消息映射、发布去重记录与 Telegraph 令牌缓存；`BOT_TOKEN` 与 `INGEST_TOKEN` 仅从环境变量读取，不写入数据库。
+- 下载的媒体文件存放在系统临时目录，每次发送尝试结束后自动删除。`DATA_DIR/fxt2tg.sqlite3` 持久化白名单、预览草稿、消息映射、发布去重记录与 Telegraph 令牌缓存；`BOT_TOKEN`、`INGEST_TOKEN` 与 `PIXIV_PHPSESSID` 仅从环境变量读取，不写入数据库。
 - 单独的 `https://x.com/i/article/<id>` 链接无法直接由上游帖子接口反查，请使用原推文的 `/status/<id>` 链接。
 - 请勿让多个运行实例共用同一个 `BOT_TOKEN` 同时轮询。
 
