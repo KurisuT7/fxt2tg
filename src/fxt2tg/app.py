@@ -112,9 +112,13 @@ class FxT2TGBot:
     def owner_only(self, update: Update) -> bool:
         user = update.effective_user
         chat = update.effective_chat
-        return bool(user and chat and chat.type == "private" and user.id == self.config.owner_id)
+        return bool(
+            user and chat and chat.type == "private" and user.id == self.config.owner_id
+        )
 
-    def replied_preview_has_spoiler(self, message: Message, draft: Draft | None = None) -> bool:
+    def replied_preview_has_spoiler(
+        self, message: Message, draft: Draft | None = None
+    ) -> bool:
         reply = message.reply_to_message
         if reply and draft and draft.other_posts:
             # A combined preview can mix masked and unmasked media. The mapping flag
@@ -128,7 +132,9 @@ class FxT2TGBot:
             )
         )
 
-    def replied_media_spoilers(self, message: Message, draft: Draft) -> tuple[bool, ...]:
+    def replied_media_spoilers(
+        self, message: Message, draft: Draft
+    ) -> tuple[bool, ...]:
         count = sum(len(post.media) for post in draft.posts)
         if self.replied_preview_has_spoiler(message, draft):
             return (True,) * count
@@ -178,10 +184,18 @@ class FxT2TGBot:
         )
 
     async def show_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if update.effective_chat and update.effective_chat.type == "private" and update.effective_user:
-            await update.effective_message.reply_text(f"你的 Telegram 用户 ID：{update.effective_user.id}")
+        if (
+            update.effective_chat
+            and update.effective_chat.type == "private"
+            and update.effective_user
+        ):
+            await update.effective_message.reply_text(
+                f"你的 Telegram 用户 ID：{update.effective_user.id}"
+            )
 
-    async def guest_preview(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    async def guest_preview(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
         message = update.guest_message
         if message is None or not message.guest_query_id:
             return
@@ -191,13 +205,17 @@ class FxT2TGBot:
             return
         started = time.monotonic()
         spoiler = bool(re.search(r"(?<!\S)s(?!\S)", query, re.I))
-        mode: DraftMode = "text" if re.search(r"(?<!\S)t(?!\S)", query, re.I) else "clean"
+        mode: DraftMode = (
+            "text" if re.search(r"(?<!\S)t(?!\S)", query, re.I) else "clean"
+        )
 
         user = message.from_user
         if (
             user is None
             or message.sender_chat is not None
-            or (user.id != self.config.owner_id and not self.storage.is_allowed(user.id))
+            or (
+                user.id != self.config.owner_id and not self.storage.is_allowed(user.id)
+            )
         ):
             result = self._guest_notice("无权限。")
         else:
@@ -207,7 +225,9 @@ class FxT2TGBot:
                 reference = extract_post_reference(reply.text or reply.caption or "")
 
             if reference is None:
-                result = self._guest_notice("请提及本 bot 并附上 X 或 Pixiv 作品链接，或回复含链接的消息。")
+                result = self._guest_notice(
+                    "请提及本 bot 并附上 X 或 Pixiv 作品链接，或回复含链接的消息。"
+                )
             else:
                 try:
                     client = self.fx if reference.provider == "x" else self.pixiv
@@ -215,7 +235,12 @@ class FxT2TGBot:
                 except UnsupportedContentError:
                     result = self._guest_notice("暂不支持 Pixiv 动图（ugoira）。")
                 except ExtractError as exc:
-                    LOGGER.info("Guest extraction failed for %s:%s: %s", reference.provider, reference.post_id, exc)
+                    LOGGER.info(
+                        "Guest extraction failed for %s:%s: %s",
+                        reference.provider,
+                        reference.post_id,
+                        exc,
+                    )
                     result = self._guest_notice("无法读取这条内容。")
                 else:
                     if post.media:
@@ -232,21 +257,31 @@ class FxT2TGBot:
                             result = self._guest_media_result(
                                 post, media, mode=mode, spoiler=spoiler
                             )
-                            await context.bot.answer_guest_query(message.guest_query_id, result)
+                            await context.bot.answer_guest_query(
+                                message.guest_query_id, result
+                            )
                         except (TelegramError, SendError, httpx.HTTPError) as exc:
-                            detail = str(exc) if isinstance(exc, TelegramError) else type(exc).__name__
+                            detail = (
+                                str(exc)
+                                if isinstance(exc, TelegramError)
+                                else type(exc).__name__
+                            )
                             LOGGER.warning(
                                 "Guest media reply failed after %.1fs: %s",
                                 time.monotonic() - started,
                                 detail,
                             )
                             await self._answer_guest_notice(
-                                context, message.guest_query_id, "媒体处理失败，请在 bot 私聊中重试。"
+                                context,
+                                message.guest_query_id,
+                                "媒体处理失败，请在 bot 私聊中重试。",
                             )
                         finally:
                             for staged_message in reversed(staged):
                                 try:
-                                    await context.bot.delete_message(user.id, staged_message.message_id)
+                                    await context.bot.delete_message(
+                                        user.id, staged_message.message_id
+                                    )
                                 except TelegramError as exc:
                                     LOGGER.warning(
                                         "Guest media cleanup failed for chat %s message %s: %s",
@@ -262,7 +297,9 @@ class FxT2TGBot:
         except TelegramError as exc:
             LOGGER.warning("Guest reply failed: %s", type(exc).__name__)
 
-    async def inline_preview(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    async def inline_preview(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
         inline_query = update.inline_query
         if inline_query is None:
             return
@@ -275,7 +312,9 @@ class FxT2TGBot:
 
         query = inline_query.query or ""
         spoiler = bool(re.search(r"(?<!\S)s(?!\S)", query, re.I))
-        mode: DraftMode = "text" if re.search(r"(?<!\S)t(?!\S)", query, re.I) else "clean"
+        mode: DraftMode = (
+            "text" if re.search(r"(?<!\S)t(?!\S)", query, re.I) else "clean"
+        )
         reference = extract_post_reference(query)
         if reference is None:
             await self._answer_inline(inline_query, [])
@@ -312,7 +351,9 @@ class FxT2TGBot:
                 )
                 await self._answer_inline(inline_query, [media_result, clean_link])
             except (TelegramError, SendError, httpx.HTTPError) as exc:
-                detail = str(exc) if isinstance(exc, TelegramError) else type(exc).__name__
+                detail = (
+                    str(exc) if isinstance(exc, TelegramError) else type(exc).__name__
+                )
                 LOGGER.warning(
                     "Inline media reply failed after %.1fs: %s",
                     time.monotonic() - started,
@@ -322,7 +363,9 @@ class FxT2TGBot:
             finally:
                 for staged_message in reversed(staged):
                     try:
-                        await context.bot.delete_message(user.id, staged_message.message_id)
+                        await context.bot.delete_message(
+                            user.id, staged_message.message_id
+                        )
                     except TelegramError as exc:
                         LOGGER.warning(
                             "Inline media cleanup failed for chat %s message %s: %s",
@@ -332,7 +375,9 @@ class FxT2TGBot:
                         )
             return
 
-        await self._answer_inline(inline_query, [self._guest_result(post, mode=mode), clean_link])
+        await self._answer_inline(
+            inline_query, [self._guest_result(post, mode=mode), clean_link]
+        )
 
     @staticmethod
     async def _answer_inline(inline_query, results: list[InlineQueryResult]) -> None:
@@ -373,13 +418,17 @@ class FxT2TGBot:
         )
 
     @staticmethod
-    def _guest_result(post: Post, *, mode: DraftMode = "clean") -> InlineQueryResultArticle:
+    def _guest_result(
+        post: Post, *, mode: DraftMode = "clean"
+    ) -> InlineQueryResultArticle:
         if post.article_url:
             title, note = article_title_and_note(post)
             rendered_post = post
             if mode == "text" and len(note) > 3000:
                 rendered_post = replace(post, text=f"{title}\n\n{note[:3000]}…")
-            message_text = text_messages(rendered_post, include_source=True, mode=mode)[0]
+            message_text = text_messages(rendered_post, include_source=True, mode=mode)[
+                0
+            ]
             return InlineQueryResultArticle(
                 id=post.status_id,
                 title=title,
@@ -425,18 +474,24 @@ class FxT2TGBot:
             item = media[0]
             if item.kind == "photo":
                 return InlineQueryResultCachedPhoto(
-                    id=post.status_id, photo_file_id=item.file_id,
-                    caption=caption, parse_mode=ParseMode.HTML,
+                    id=post.status_id,
+                    photo_file_id=item.file_id,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
                 )
             if item.kind == "video":
                 return InlineQueryResultCachedVideo(
-                    id=post.status_id, video_file_id=item.file_id,
+                    id=post.status_id,
+                    video_file_id=item.file_id,
                     title=post.author_name or "视频预览",
-                    caption=caption, parse_mode=ParseMode.HTML,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
                 )
             return InlineQueryResultCachedMpeg4Gif(
-                id=post.status_id, mpeg4_file_id=item.file_id,
-                caption=caption, parse_mode=ParseMode.HTML,
+                id=post.status_id,
+                mpeg4_file_id=item.file_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
             )
 
         payloads: list[dict[str, object]] = []
@@ -455,7 +510,9 @@ class FxT2TGBot:
             input_message_content={"rich_message": {"blocks": blocks}},
         )
 
-    async def manage_access(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    async def manage_access(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
         if await self.reject_owner_if_needed(update):
             return
 
@@ -464,8 +521,14 @@ class FxT2TGBot:
         if command == "/allowlist":
             users = self.storage.allowed_users()
             await message.reply_text(
-                "管理员：" + str(self.config.owner_id) + "\n白名单："
-                + ("\n" + "\n".join(str(user_id) for user_id in users) if users else "空")
+                "管理员："
+                + str(self.config.owner_id)
+                + "\n白名单："
+                + (
+                    "\n" + "\n".join(str(user_id) for user_id in users)
+                    if users
+                    else "空"
+                )
             )
             return
 
@@ -475,7 +538,9 @@ class FxT2TGBot:
             or not context.args[0].isdigit()
             or len(context.args[0]) > 19
         ):
-            await message.reply_text(f"用法：{command} <Telegram 用户 ID>。对方可向 bot 发送 /id 查看。")
+            await message.reply_text(
+                f"用法：{command} <Telegram 用户 ID>。对方可向 bot 发送 /id 查看。"
+            )
             return
         user_id = int(context.args[0])
         if user_id <= 0 or user_id > 2**63 - 1:
@@ -487,18 +552,26 @@ class FxT2TGBot:
 
         if command == "/allow":
             added = self.storage.allow_user(user_id)
-            await message.reply_text(f"{user_id} " + ("已加入白名单。" if added else "已在白名单中。"))
+            await message.reply_text(
+                f"{user_id} " + ("已加入白名单。" if added else "已在白名单中。")
+            )
         else:
             removed = self.storage.revoke_user(user_id)
-            await message.reply_text(f"{user_id} " + ("已移出白名单。" if removed else "不在白名单中。"))
+            await message.reply_text(
+                f"{user_id} " + ("已移出白名单。" if removed else "不在白名单中。")
+            )
 
-    async def preview_link(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    async def preview_link(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
         if await self.reject_if_needed(update):
             return
         text = update.effective_message.text or ""
         await self._preview_status(update, context, text, "clean")
 
-    async def text_preview(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    async def text_preview(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
         if await self.reject_if_needed(update):
             return
 
@@ -508,7 +581,10 @@ class FxT2TGBot:
             source = self.storage.find_by_message(message.chat_id, reply.message_id)
             if source and source.owner_id == update.effective_user.id:
                 combined_options = (
-                    {"other_posts": source.other_posts, "media_spoilers": source.media_spoilers}
+                    {
+                        "other_posts": source.other_posts,
+                        "media_spoilers": source.media_spoilers,
+                    }
                     if source.other_posts
                     else {}
                 )
@@ -524,7 +600,9 @@ class FxT2TGBot:
 
         command_text = " ".join(context.args)
         if not extract_post_reference(command_text):
-            await message.reply_text("请在命令后附 X 或 Pixiv 作品链接，或回复一个预览发送 /text。")
+            await message.reply_text(
+                "请在命令后附 X 或 Pixiv 作品链接，或回复一个预览发送 /text。"
+            )
             return
         await self._preview_status(update, context, command_text, "text")
 
@@ -586,7 +664,9 @@ class FxT2TGBot:
             posts = tuple(post for draft, _ in selected for post in draft.posts)
             media_spoilers = tuple(mask for _, masks in selected for mask in masks)
             if any(self.storage.published_for_draft(draft) for draft, _ in selected):
-                await message.reply_text("所选内容已有发布记录，请移除后再生成合并预览。")
+                await message.reply_text(
+                    "所选内容已有发布记录，请移除后再生成合并预览。"
+                )
                 return
             created = await self._create_and_send(
                 update,
@@ -606,13 +686,17 @@ class FxT2TGBot:
             return
 
         if any(item.id == draft.id for item, _ in selected):
-            selected = [(item, masks) for item, masks in selected if item.id != draft.id]
+            selected = [
+                (item, masks) for item, masks in selected if item.id != draft.id
+            ]
             self.storage.set_combine_selection(update.effective_user.id, selected)
             await message.reply_text(f"已移除这份预览，当前选中 {len(selected)} 份。")
             return
         statuses = {post.status_id for item, _ in selected for post in item.posts}
         if any(post.status_id in statuses for post in draft.posts):
-            await message.reply_text("这份预览与已选内容包含相同来源，请选择不同的内容。")
+            await message.reply_text(
+                "这份预览与已选内容包含相同来源，请选择不同的内容。"
+            )
             return
         if self.storage.published_for_draft(draft):
             await message.reply_text("所选内容已有发布记录，无法合并为新的待发布投稿。")
@@ -632,8 +716,12 @@ class FxT2TGBot:
     ) -> None:
         await self._publish(update, context, spoiler=True, command="/publish_spoiler")
 
-    async def republish(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        await self._publish(update, context, spoiler=False, command="/republish", repeat=True)
+    async def republish(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        await self._publish(
+            update, context, spoiler=False, command="/republish", repeat=True
+        )
 
     async def spoiler(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self.reject_if_needed(update):
@@ -664,7 +752,9 @@ class FxT2TGBot:
             LOGGER.warning(
                 "Spoiler preview failed for draft %s: %s", draft.id, type(exc).__name__
             )
-            await message.reply_text("遮罩预览生成失败，媒体下载或 Telegram 上传没有成功。")
+            await message.reply_text(
+                "遮罩预览生成失败，媒体下载或 Telegram 上传没有成功。"
+            )
             return
 
         draft = self.storage.update_media(draft.id, cached_media)
@@ -701,7 +791,9 @@ class FxT2TGBot:
                 return
         else:
             if published:
-                await message.reply_text("这条内容已经发布过；如需重发，请回复预览发送 /republish。")
+                await message.reply_text(
+                    "这条内容已经发布过；如需重发，请回复预览发送 /republish。"
+                )
                 return
             if not self.storage.claim_publish(draft.id):
                 await message.reply_text("这条内容正在发布，或已经发布过。")
@@ -721,7 +813,9 @@ class FxT2TGBot:
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             if not repeat:
                 self.storage.publish_failed(draft.id)
-            LOGGER.warning("Publish failed for draft %s: %s", draft.id, type(exc).__name__)
+            LOGGER.warning(
+                "Publish failed for draft %s: %s", draft.id, type(exc).__name__
+            )
             await message.reply_text(
                 "重发失败，原发布记录保留；可以重试 /republish。"
                 if repeat
@@ -731,7 +825,9 @@ class FxT2TGBot:
 
         channel_ids = [item.message_id for item in sent]
         if repeat:
-            self.storage.record_republication(draft.id, channel_ids, spoiler=has_spoiler)
+            self.storage.record_republication(
+                draft.id, channel_ids, spoiler=has_spoiler
+            )
         else:
             self.storage.publish_succeeded(draft.id, channel_ids)
 
@@ -744,7 +840,9 @@ class FxT2TGBot:
     ) -> None:
         reference = extract_post_reference(text)
         if not reference:
-            await update.effective_message.reply_text("没有找到有效的 X 或 Pixiv 作品链接。")
+            await update.effective_message.reply_text(
+                "没有找到有效的 X 或 Pixiv 作品链接。"
+            )
             return
         try:
             client = self.fx if reference.provider == "x" else self.pixiv
@@ -797,8 +895,12 @@ class FxT2TGBot:
             )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
-            LOGGER.warning("Preview failed for draft %s: %s", draft.id, type(exc).__name__)
-            await update.effective_message.reply_text("预览生成失败，媒体下载或 Telegram 上传没有成功。")
+            LOGGER.warning(
+                "Preview failed for draft %s: %s", draft.id, type(exc).__name__
+            )
+            await update.effective_message.reply_text(
+                "预览生成失败，媒体下载或 Telegram 上传没有成功。"
+            )
             return False
         draft = self.storage.update_media(draft.id, cached_media)
         self.storage.map_messages(
@@ -817,7 +919,8 @@ class FxT2TGBot:
         ]
         await application.bot.set_my_commands(commands)
         await application.bot.set_my_commands(
-            commands + [
+            commands
+            + [
                 BotCommand("pick", "回复多媒体预览并选取一项"),
                 BotCommand("publish", "回复预览并静默发布到频道"),
                 BotCommand("publish_spoiler", "回复预览并加遮罩发布"),
@@ -856,7 +959,9 @@ class FxT2TGBot:
             lines = head[:-4].decode("latin-1").split("\r\n")
             parts = lines[0].split(" ")
             if len(parts) < 2:
-                await self._write_http(writer, 400, {"ok": False, "error": "bad_request"})
+                await self._write_http(
+                    writer, 400, {"ok": False, "error": "bad_request"}
+                )
                 return
             method, raw_target = parts[0].upper(), parts[1]
             parsed_target = urlsplit(raw_target)
@@ -866,21 +971,32 @@ class FxT2TGBot:
                     key, value = line.split(":", 1)
                     headers[key.strip().lower()] = value.strip()
 
-            if method != "POST" or parsed_target.path not in ("/ingest", "/fxt2tg/ingest"):
+            if method != "POST" or parsed_target.path not in (
+                "/ingest",
+                "/fxt2tg/ingest",
+            ):
                 await self._write_http(writer, 404, {"ok": False, "error": "not_found"})
                 return
 
             auth = headers.get("authorization", "")
-            token = auth.removeprefix("Bearer ").strip() if auth.startswith("Bearer ") else ""
+            token = (
+                auth.removeprefix("Bearer ").strip()
+                if auth.startswith("Bearer ")
+                else ""
+            )
             if not self.config.ingest_token or not hmac.compare_digest(
                 token, self.config.ingest_token
             ):
-                await self._write_http(writer, 401, {"ok": False, "error": "unauthorized"})
+                await self._write_http(
+                    writer, 401, {"ok": False, "error": "unauthorized"}
+                )
                 return
 
             length_raw = headers.get("content-length", "0")
             if not length_raw.isdigit() or int(length_raw) > 16384:
-                await self._write_http(writer, 413, {"ok": False, "error": "payload_too_large"})
+                await self._write_http(
+                    writer, 413, {"ok": False, "error": "payload_too_large"}
+                )
                 return
             body_bytes = await asyncio.wait_for(
                 reader.readexactly(int(length_raw)), timeout=5.0
@@ -892,7 +1008,9 @@ class FxT2TGBot:
             )
             reference = extract_post_reference(text)
             if reference is None:
-                await self._write_http(writer, 400, {"ok": False, "error": "invalid_link"})
+                await self._write_http(
+                    writer, 400, {"ok": False, "error": "invalid_link"}
+                )
                 return
 
             task = asyncio.create_task(
@@ -903,9 +1021,18 @@ class FxT2TGBot:
             await self._write_http(
                 writer,
                 202,
-                {"ok": True, "provider": reference.provider, "post_id": reference.post_id},
+                {
+                    "ok": True,
+                    "provider": reference.provider,
+                    "post_id": reference.post_id,
+                },
             )
-        except (TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError):
+        except (
+            TimeoutError,
+            asyncio.IncompleteReadError,
+            asyncio.LimitOverrunError,
+            ValueError,
+        ):
             await self._write_http(writer, 400, {"ok": False, "error": "bad_request"})
         finally:
             writer.close()
@@ -976,7 +1103,9 @@ class FxT2TGBot:
         except UnsupportedContentError:
             try:
                 await bot.send_message(
-                    owner_id, "暂不支持 Pixiv 动图（ugoira）。", disable_notification=True
+                    owner_id,
+                    "暂不支持 Pixiv 动图（ugoira）。",
+                    disable_notification=True,
                 )
             except TelegramError:
                 pass
@@ -1010,7 +1139,9 @@ class FxT2TGBot:
             )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
-            LOGGER.warning("Ingest preview failed for draft %s: %s", draft.id, type(exc).__name__)
+            LOGGER.warning(
+                "Ingest preview failed for draft %s: %s", draft.id, type(exc).__name__
+            )
             try:
                 await bot.send_message(
                     owner_id,
@@ -1054,11 +1185,15 @@ def build_application(config: Config) -> Application:
         .post_shutdown(service.post_shutdown)
         .build()
     )
-    application.add_handler(MessageHandler(filters.UpdateType.GUEST_MESSAGE, service.guest_preview))
+    application.add_handler(
+        MessageHandler(filters.UpdateType.GUEST_MESSAGE, service.guest_preview)
+    )
     application.add_handler(InlineQueryHandler(service.inline_preview))
     application.add_handler(CommandHandler(["start", "help"], service.start))
     application.add_handler(CommandHandler("id", service.show_id))
-    application.add_handler(CommandHandler(["allow", "revoke", "allowlist"], service.manage_access))
+    application.add_handler(
+        CommandHandler(["allow", "revoke", "allowlist"], service.manage_access)
+    )
     application.add_handler(CommandHandler("text", service.text_preview))
     application.add_handler(CommandHandler("pick", service.pick))
     application.add_handler(CommandHandler("combine", service.combine))

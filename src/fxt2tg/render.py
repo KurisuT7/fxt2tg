@@ -143,8 +143,14 @@ def combined_source_messages(posts: tuple[Post, ...]) -> list[str]:
     return messages
 
 
-def combined_media_caption(posts: tuple[Post, ...], mode: DraftMode) -> tuple[list[str], str]:
-    messages = combined_text_messages(posts) if mode == "text" else combined_source_messages(posts)
+def combined_media_caption(
+    posts: tuple[Post, ...], mode: DraftMode
+) -> tuple[list[str], str]:
+    messages = (
+        combined_text_messages(posts)
+        if mode == "text"
+        else combined_source_messages(posts)
+    )
     if len(messages) == 1 and len(messages[0]) <= CAPTION_LIMIT:
         return [], messages[0]
     return messages, ""
@@ -189,16 +195,23 @@ def _layout_row_count(sizes: Sequence[tuple[int | None, int | None]]) -> int:
     if count < 5 and all(ratio <= 2.0 for ratio in ratios):
         if count == 2:
             proportions = "".join(
-                "w" if ratio > 1.2 else ("n" if ratio < 0.8 else "q") for ratio in ratios
+                "w" if ratio > 1.2 else ("n" if ratio < 0.8 else "q")
+                for ratio in ratios
             )
-            if proportions == "ww" and average_ratio > 1.4 and (ratios[1] - ratios[0]) < 0.2:
+            if (
+                proportions == "ww"
+                and average_ratio > 1.4
+                and (ratios[1] - ratios[0]) < 0.2
+            ):
                 return 2
             return 1
         return 2
 
     max_height = _ALBUM_MAX_WIDTH * 4 / 3
     cropped = [
-        min(max(ratio, 1.0), 2.75) if average_ratio > 1.1 else min(max(ratio, 0.6667), 1.0)
+        min(max(ratio, 1.0), 2.75)
+        if average_ratio > 1.1
+        else min(max(ratio, 0.6667), 1.0)
         for ratio in ratios
     ]
 
@@ -244,7 +257,10 @@ def _layout_row_count(sizes: Sequence[tuple[int | None, int | None]]) -> int:
         bad1 = 1.5 if min(heights) < _ALBUM_MIN_WIDTH else 1.0
         bad2 = (
             1.5
-            if any(line_counts[index - 1] > line_counts[index] for index in range(1, row_count))
+            if any(
+                line_counts[index - 1] > line_counts[index]
+                for index in range(1, row_count)
+            )
             else 1.0
         )
         diff = abs(total_height - max_height) * bad1 * bad2
@@ -281,8 +297,12 @@ def rich_message_blocks(
             else:
                 sizes = [
                     (
-                        item.get("width") if isinstance(item.get("width"), int) else None,
-                        item.get("height") if isinstance(item.get("height"), int) else None,
+                        item.get("width")
+                        if isinstance(item.get("width"), int)
+                        else None,
+                        item.get("height")
+                        if isinstance(item.get("height"), int)
+                        else None,
                     )
                     for item in media
                 ]
@@ -344,7 +364,10 @@ def rich_message_blocks(
             blocks.append(_rich_author_block(post, index, numbered=len(posts) > 1))
             _append_rich_text_blocks(blocks, post.text)
         blocks.append(
-            {"type": "paragraph", "text": {"type": "url", "text": "❙ Source", "url": post.source_url}}
+            {
+                "type": "paragraph",
+                "text": {"type": "url", "text": "❙ Source", "url": post.source_url},
+            }
         )
     return blocks
 

@@ -21,11 +21,15 @@ from fxt2tg.telegraph import TelegraphClient
 class ExtractorTests(unittest.TestCase):
     def test_extracts_x_and_twitter_status_ids(self) -> None:
         self.assertEqual(
-            extract_status_id("see https://x.com/example/status/1000000000000000001?s=20"),
+            extract_status_id(
+                "see https://x.com/example/status/1000000000000000001?s=20"
+            ),
             "1000000000000000001",
         )
         self.assertEqual(
-            extract_status_id("https://mobile.twitter.com/i/status/1234567890123456789"),
+            extract_status_id(
+                "https://mobile.twitter.com/i/status/1234567890123456789"
+            ),
             "1234567890123456789",
         )
         self.assertEqual(
@@ -46,7 +50,9 @@ class ExtractorTests(unittest.TestCase):
             PostReference("x", "1000000000000000001"),
         )
         self.assertEqual(
-            extract_post_reference("see https://www.pixiv.net/en/artworks/10000001?foo=1"),
+            extract_post_reference(
+                "see https://www.pixiv.net/en/artworks/10000001?foo=1"
+            ),
             PostReference("pixiv", "10000001"),
         )
 
@@ -56,7 +62,9 @@ class ExtractorTests(unittest.TestCase):
             "1000000000000000003",
         )
         self.assertEqual(
-            extract_post_reference("@example_bot s t example_user/status/1000000000000000003"),
+            extract_post_reference(
+                "@example_bot s t example_user/status/1000000000000000003"
+            ),
             PostReference("x", "1000000000000000003"),
         )
         self.assertEqual(
@@ -72,7 +80,9 @@ class ExtractorTests(unittest.TestCase):
             PostReference("pixiv", "10000001"),
         )
         self.assertIsNone(
-            extract_post_reference("https://other.example/user/status/1000000000000000003")
+            extract_post_reference(
+                "https://other.example/user/status/1000000000000000003"
+            )
         )
         self.assertIsNone(
             extract_post_reference("https://other.example/pixiv/10000001")
@@ -89,7 +99,9 @@ class ExtractorTests(unittest.TestCase):
 
     def test_original_photo_url_replaces_size(self) -> None:
         self.assertEqual(
-            original_photo_url("https://pbs.twimg.com/media/a.jpg?format=jpg&name=small"),
+            original_photo_url(
+                "https://pbs.twimg.com/media/a.jpg?format=jpg&name=small"
+            ),
             "https://pbs.twimg.com/media/a.jpg?format=jpg&name=orig",
         )
 
@@ -103,15 +115,39 @@ class ExtractorTests(unittest.TestCase):
                 "author": {"name": "User", "screen_name": "user"},
                 "media": {
                     "all": [
-                        {"type": "photo", "url": "https://pbs.twimg.com/media/a.jpg?name=large", "width": 800, "height": 1200},
+                        {
+                            "type": "photo",
+                            "url": "https://pbs.twimg.com/media/a.jpg?name=large",
+                            "width": 800,
+                            "height": 1200,
+                        },
                         {
                             "type": "video",
                             "width": 1280,
                             "height": 720,
                             "formats": [
-                                {"container": "m3u8", "url": "https://video/x.m3u8", "width": 1920, "height": 1080},
-                                {"container": "mp4", "codec": "h264", "url": "https://video/low.mp4", "width": 640, "height": 360, "bitrate": 300},
-                                {"container": "mp4", "codec": "h264", "url": "https://video/high.mp4", "width": 1280, "height": 720, "bitrate": 900},
+                                {
+                                    "container": "m3u8",
+                                    "url": "https://video/x.m3u8",
+                                    "width": 1920,
+                                    "height": 1080,
+                                },
+                                {
+                                    "container": "mp4",
+                                    "codec": "h264",
+                                    "url": "https://video/low.mp4",
+                                    "width": 640,
+                                    "height": 360,
+                                    "bitrate": 300,
+                                },
+                                {
+                                    "container": "mp4",
+                                    "codec": "h264",
+                                    "url": "https://video/high.mp4",
+                                    "width": 1280,
+                                    "height": 720,
+                                    "bitrate": 900,
+                                },
                             ],
                         },
                     ]
@@ -122,7 +158,9 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual([item.kind for item in post.media], ["photo", "video"])
         self.assertTrue(post.media[0].url.endswith("name=orig"))
         self.assertEqual(post.media[1].url, "https://video/high.mp4")
-        self.assertEqual(post.source_url, "https://x.com/user/status/1234567890123456789")
+        self.assertEqual(
+            post.source_url, "https://x.com/user/status/1234567890123456789"
+        )
 
     def test_parse_post_allows_text_without_media(self) -> None:
         post = parse_post(
@@ -231,7 +269,10 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual([item.kind for item in post.media], ["photo"] * 19 + ["video"])
         self.assertEqual(
             [item.url for item in post.media[:-1]],
-            [f"https://pbs.twimg.com/media/item-{index}.jpg?name=orig" for index in range(19)],
+            [
+                f"https://pbs.twimg.com/media/item-{index}.jpg?name=orig"
+                for index in range(19)
+            ],
         )
         self.assertEqual(post.media[-1].url, "https://video.twimg.com/20.mp4")
 
@@ -287,7 +328,9 @@ class ExtractorTests(unittest.TestCase):
                 "id": "1000000000000000030",
                 "url": "https://twitter.com/author/status/1000000000000000030",
                 "text": "My thoughts http://example.com/ref https://x.com/i/article/99",
-                "raw_text": {"facets": [{"type": "url", "replacement": "http://example.com/ref"}]},
+                "raw_text": {
+                    "facets": [{"type": "url", "replacement": "http://example.com/ref"}]
+                },
                 "author": {"name": "Author", "screen_name": "author"},
                 "media": {},
                 "article": {
@@ -298,16 +341,32 @@ class ExtractorTests(unittest.TestCase):
                     "media_entities": [],
                     "content": {
                         "entityMap": [],
-                        "blocks": [{"type": "unstyled", "text": "Body", "inlineStyleRanges": [], "entityRanges": [], "data": {}}],
+                        "blocks": [
+                            {
+                                "type": "unstyled",
+                                "text": "Body",
+                                "inlineStyleRanges": [],
+                                "entityRanges": [],
+                                "data": {},
+                            }
+                        ],
                     },
                 },
             },
         }
-        post = parse_post(payload, article_url="https://telegra.ph/Example-Article-Title-01-01")
-        self.assertEqual(post.source_url, "https://x.com/author/status/1000000000000000030")
-        self.assertEqual(post.article_url, "https://telegra.ph/Example-Article-Title-01-01")
+        post = parse_post(
+            payload, article_url="https://telegra.ph/Example-Article-Title-01-01"
+        )
+        self.assertEqual(
+            post.source_url, "https://x.com/author/status/1000000000000000030"
+        )
+        self.assertEqual(
+            post.article_url, "https://telegra.ph/Example-Article-Title-01-01"
+        )
         self.assertEqual(post.media, ())
-        self.assertEqual(post.text, "Example Article Title\n\nMy thoughts example.com/ref")
+        self.assertEqual(
+            post.text, "Example Article Title\n\nMy thoughts example.com/ref"
+        )
 
 
 class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
@@ -328,7 +387,15 @@ class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
                     "media_entities": [],
                     "content": {
                         "entityMap": [],
-                        "blocks": [{"type": "unstyled", "text": "Body", "inlineStyleRanges": [], "entityRanges": [], "data": {}}],
+                        "blocks": [
+                            {
+                                "type": "unstyled",
+                                "text": "Body",
+                                "inlineStyleRanges": [],
+                                "entityRanges": [],
+                                "data": {},
+                            }
+                        ],
                     },
                 },
             },
@@ -339,12 +406,22 @@ class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
 
         async def tg_handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/createAccount":
-                return httpx.Response(200, json={"ok": True, "result": {"access_token": "tok"}})
-            return httpx.Response(200, json={"ok": True, "result": {"url": "https://telegra.ph/Article-01-01"}})
+                return httpx.Response(
+                    200, json={"ok": True, "result": {"access_token": "tok"}}
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "result": {"url": "https://telegra.ph/Article-01-01"},
+                },
+            )
 
         with tempfile.TemporaryDirectory() as temp_dir:
             storage = Storage(Path(temp_dir) / "db.sqlite3")
-            telegraph = TelegraphClient(storage, transport=httpx.MockTransport(tg_handler))
+            telegraph = TelegraphClient(
+                storage, transport=httpx.MockTransport(tg_handler)
+            )
             fx = FxTwitterClient(
                 "https://api.fxtwitter.com",
                 telegraph=telegraph,

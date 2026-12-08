@@ -38,7 +38,9 @@ _ALLOWED_TAGS = {
 _ALLOWED_ATTRS = {"a": {"href"}, "img": {"src"}, "video": {"src"}, "iframe": {"src"}}
 
 
-def _assert_valid_telegraph_nodes(test: unittest.TestCase, nodes: tuple[dict, ...] | list[dict]) -> None:
+def _assert_valid_telegraph_nodes(
+    test: unittest.TestCase, nodes: tuple[dict, ...] | list[dict]
+) -> None:
     def walk(node: object) -> None:
         if isinstance(node, str):
             return
@@ -97,9 +99,20 @@ class ParseArticleTests(unittest.TestCase):
                             "__typename": "ApiVideo",
                             "media_url_https": "https://pbs.twimg.com/thumb.jpg",
                             "variants": [
-                                {"content_type": "application/x-mpegURL", "url": "https://video/x.m3u8"},
-                                {"content_type": "video/mp4", "bitrate": 300, "url": "https://video/low.mp4"},
-                                {"content_type": "video/mp4", "bitrate": 1200, "url": "https://video/high.mp4"},
+                                {
+                                    "content_type": "application/x-mpegURL",
+                                    "url": "https://video/x.m3u8",
+                                },
+                                {
+                                    "content_type": "video/mp4",
+                                    "bitrate": 300,
+                                    "url": "https://video/low.mp4",
+                                },
+                                {
+                                    "content_type": "video/mp4",
+                                    "bitrate": 1200,
+                                    "url": "https://video/high.mp4",
+                                },
                             ],
                         },
                     },
@@ -143,7 +156,9 @@ class ParseArticleTests(unittest.TestCase):
                             "key": "4",
                             "value": {
                                 "type": "TWEMOJI",
-                                "data": {"url": "https://abs-0.twimg.com/emoji/v2/svg/1f91d.svg"},
+                                "data": {
+                                    "url": "https://abs-0.twimg.com/emoji/v2/svg/1f91d.svg"
+                                },
                             },
                         },
                         {
@@ -162,7 +177,9 @@ class ParseArticleTests(unittest.TestCase):
                         {
                             "type": "header-one",
                             "text": "Section One",
-                            "inlineStyleRanges": [{"offset": 0, "length": 11, "style": "Bold"}],
+                            "inlineStyleRanges": [
+                                {"offset": 0, "length": 11, "style": "Bold"}
+                            ],
                             "entityRanges": [],
                             "data": {},
                         },
@@ -186,13 +203,35 @@ class ParseArticleTests(unittest.TestCase):
                                 {"offset": 29, "length": 1, "key": 4},
                             ],
                             "data": {
-                                "mentions": [{"fromIndex": 17, "toIndex": 28, "text": "CreatorsHQ"}],
-                                "hashtags": [{"fromIndex": 31, "toIndex": 34, "text": "AI"}],
-                                "cashtags": [{"fromIndex": 35, "toIndex": 38, "text": "T3"}],
+                                "mentions": [
+                                    {
+                                        "fromIndex": 17,
+                                        "toIndex": 28,
+                                        "text": "CreatorsHQ",
+                                    }
+                                ],
+                                "hashtags": [
+                                    {"fromIndex": 31, "toIndex": 34, "text": "AI"}
+                                ],
+                                "cashtags": [
+                                    {"fromIndex": 35, "toIndex": 38, "text": "T3"}
+                                ],
                             },
                         },
-                        {"type": "unstyled", "text": "   ", "inlineStyleRanges": [], "entityRanges": [], "data": {}},
-                        {"type": "unstyled", "text": "---", "inlineStyleRanges": [], "entityRanges": [], "data": {}},
+                        {
+                            "type": "unstyled",
+                            "text": "   ",
+                            "inlineStyleRanges": [],
+                            "entityRanges": [],
+                            "data": {},
+                        },
+                        {
+                            "type": "unstyled",
+                            "text": "---",
+                            "inlineStyleRanges": [],
+                            "entityRanges": [],
+                            "data": {},
+                        },
                         {
                             "type": "unordered-list-item",
                             "text": "Bullet A",
@@ -267,7 +306,9 @@ class ParseArticleTests(unittest.TestCase):
         self.assertEqual(parsed.cache_key, "999:2026-11-17T19:00:00.000Z")
         self.assertEqual(parsed.author_name, "Author")
         self.assertEqual(parsed.author_url, "https://x.com/author")
-        self.assertEqual(parsed.source_url, "https://x.com/author/status/1000000000000000040")
+        self.assertEqual(
+            parsed.source_url, "https://x.com/author/status/1000000000000000040"
+        )
         self.assertEqual(parsed.extra_text, "Read this commentary")
 
         _assert_valid_telegraph_nodes(self, parsed.nodes)
@@ -293,7 +334,15 @@ class ParseArticleTests(unittest.TestCase):
         )
         self.assertEqual(
             parsed.nodes[0],
-            {"tag": "figure", "children": [{"tag": "img", "attrs": {"src": "https://pbs.twimg.com/media/cover.jpg"}}]},
+            {
+                "tag": "figure",
+                "children": [
+                    {
+                        "tag": "img",
+                        "attrs": {"src": "https://pbs.twimg.com/media/cover.jpg"},
+                    }
+                ],
+            },
         )
         self.assertEqual(parsed.nodes[1], {"tag": "h3", "children": ["Section One"]})
         self.assertEqual(parsed.nodes[2], {"tag": "h4", "children": ["Subhead"]})
@@ -312,16 +361,28 @@ class ParseArticleTests(unittest.TestCase):
             },
         )
         self.assertIn(
-            {"tag": "a", "attrs": {"href": "https://x.com/CreatorsHQ"}, "children": ["@CreatorsHQ"]},
+            {
+                "tag": "a",
+                "attrs": {"href": "https://x.com/CreatorsHQ"},
+                "children": ["@CreatorsHQ"],
+            },
             para_children,
         )
         self.assertIn(" 🤝 ", para_children)
         self.assertIn(
-            {"tag": "a", "attrs": {"href": "https://x.com/hashtag/AI"}, "children": ["#AI"]},
+            {
+                "tag": "a",
+                "attrs": {"href": "https://x.com/hashtag/AI"},
+                "children": ["#AI"],
+            },
             para_children,
         )
         self.assertIn(
-            {"tag": "a", "attrs": {"href": "https://x.com/search?q=%24T3"}, "children": ["$T3"]},
+            {
+                "tag": "a",
+                "attrs": {"href": "https://x.com/search?q=%24T3"},
+                "children": ["$T3"],
+            },
             para_children,
         )
         self.assertEqual(para_children[-2:], [{"tag": "br"}, "Next"])
@@ -333,18 +394,34 @@ class ParseArticleTests(unittest.TestCase):
             {
                 "tag": "figure",
                 "children": [
-                    {"tag": "img", "attrs": {"src": "https://pbs.twimg.com/media/one.jpg"}},
+                    {
+                        "tag": "img",
+                        "attrs": {"src": "https://pbs.twimg.com/media/one.jpg"},
+                    },
                     {"tag": "figcaption", "children": ["First image"]},
                 ],
             },
         )
         self.assertEqual(
             parsed.nodes[9],
-            {"tag": "figure", "children": [{"tag": "img", "attrs": {"src": "https://pbs.twimg.com/media/two.jpg"}}]},
+            {
+                "tag": "figure",
+                "children": [
+                    {
+                        "tag": "img",
+                        "attrs": {"src": "https://pbs.twimg.com/media/two.jpg"},
+                    }
+                ],
+            },
         )
         self.assertEqual(
             parsed.nodes[10],
-            {"tag": "figure", "children": [{"tag": "video", "attrs": {"src": "https://video/high.mp4"}}]},
+            {
+                "tag": "figure",
+                "children": [
+                    {"tag": "video", "attrs": {"src": "https://video/high.mp4"}}
+                ],
+            },
         )
         self.assertEqual(parsed.nodes[11], {"tag": "pre", "children": ["print('hi')"]})
         self.assertEqual(
@@ -352,7 +429,11 @@ class ParseArticleTests(unittest.TestCase):
             {
                 "tag": "p",
                 "children": [
-                    {"tag": "a", "attrs": {"href": "https://x.com/i/status/123456"}, "children": ["https://x.com/i/status/123456"]}
+                    {
+                        "tag": "a",
+                        "attrs": {"href": "https://x.com/i/status/123456"},
+                        "children": ["https://x.com/i/status/123456"],
+                    }
                 ],
             },
         )
@@ -382,7 +463,12 @@ class ParseArticleTests(unittest.TestCase):
         assert parsed is not None
         self.assertEqual(
             parsed.nodes[0],
-            {"tag": "figure", "children": [{"tag": "img", "attrs": {"src": "https://pbs.twimg.com/poster.jpg"}}]},
+            {
+                "tag": "figure",
+                "children": [
+                    {"tag": "img", "attrs": {"src": "https://pbs.twimg.com/poster.jpg"}}
+                ],
+            },
         )
 
 
@@ -396,7 +482,9 @@ class TelegraphClientTests(unittest.IsolatedAsyncioTestCase):
         self.temp.cleanup()
 
     @staticmethod
-    def _sample_article(article_id: str = "100", modified_at: str = "t1", blocks: int = 2) -> object:
+    def _sample_article(
+        article_id: str = "100", modified_at: str = "t1", blocks: int = 2
+    ) -> object:
         return parse_article(
             {
                 "id": "555",
@@ -426,21 +514,34 @@ class TelegraphClientTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
-    async def test_creates_account_caches_page_and_refreshes_expired_token(self) -> None:
+    async def test_creates_account_caches_page_and_refreshes_expired_token(
+        self,
+    ) -> None:
         calls: list[tuple[str, dict[str, str]]] = []
         created_pages = 0
 
         async def handler(request: httpx.Request) -> httpx.Response:
             nonlocal created_pages
-            parsed_form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
+            parsed_form = {
+                k: v[0] for k, v in parse_qs(request.content.decode()).items()
+            }
             calls.append((request.url.path, parsed_form))
             if request.url.path == "/createAccount":
-                return httpx.Response(200, json={"ok": True, "result": {"access_token": f"tok-{len(calls)}"}})
+                return httpx.Response(
+                    200,
+                    json={"ok": True, "result": {"access_token": f"tok-{len(calls)}"}},
+                )
             if parsed_form["access_token"] == "stale-token":
-                return httpx.Response(200, json={"ok": False, "error": "ACCESS_TOKEN_INVALID"})
+                return httpx.Response(
+                    200, json={"ok": False, "error": "ACCESS_TOKEN_INVALID"}
+                )
             created_pages += 1
             return httpx.Response(
-                200, json={"ok": True, "result": {"url": f"https://telegra.ph/Page-{created_pages}"}}
+                200,
+                json={
+                    "ok": True,
+                    "result": {"url": f"https://telegra.ph/Page-{created_pages}"},
+                },
             )
 
         self.storage.set_setting("telegraph_token", "stale-token")
@@ -449,8 +550,13 @@ class TelegraphClientTests(unittest.IsolatedAsyncioTestCase):
             article = self._sample_article()
             url = await client.publish_article(article)
             self.assertEqual(url, "https://telegra.ph/Page-1")
-            self.assertEqual([path for path, _ in calls], ["/createPage", "/createAccount", "/createPage"])
-            self.assertNotEqual(self.storage.get_setting("telegraph_token"), "stale-token")
+            self.assertEqual(
+                [path for path, _ in calls],
+                ["/createPage", "/createAccount", "/createPage"],
+            )
+            self.assertNotEqual(
+                self.storage.get_setting("telegraph_token"), "stale-token"
+            )
 
             # Cache hit skips network calls.
             cached_url = await client.publish_article(article)
@@ -461,7 +567,10 @@ class TelegraphClientTests(unittest.IsolatedAsyncioTestCase):
             edited = self._sample_article(modified_at="t2")
             edited_url = await client.publish_article(edited)
             self.assertEqual(edited_url, "https://telegra.ph/Page-2")
-            self.assertEqual([path for path, _ in calls], ["/createPage", "/createAccount", "/createPage", "/createPage"])
+            self.assertEqual(
+                [path for path, _ in calls],
+                ["/createPage", "/createAccount", "/createPage", "/createPage"],
+            )
         finally:
             await client.close()
 
@@ -471,14 +580,22 @@ class TelegraphClientTests(unittest.IsolatedAsyncioTestCase):
         async def handler(request: httpx.Request) -> httpx.Response:
             form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
             if request.url.path == "/createAccount":
-                return httpx.Response(200, json={"ok": True, "result": {"access_token": "tok"}})
+                return httpx.Response(
+                    200, json={"ok": True, "result": {"access_token": "tok"}}
+                )
             nodes = json.loads(form["content"])
             # Reject pages with >3 nodes to force dynamic bisection in addition to pre-splitting.
             if len(nodes) > 3:
-                return httpx.Response(200, json={"ok": False, "error": "CONTENT_TOO_BIG"})
+                return httpx.Response(
+                    200, json={"ok": False, "error": "CONTENT_TOO_BIG"}
+                )
             created.append({"title": form["title"], "nodes": nodes})
             return httpx.Response(
-                200, json={"ok": True, "result": {"url": f"https://telegra.ph/Part-{len(created)}"}}
+                200,
+                json={
+                    "ok": True,
+                    "result": {"url": f"https://telegra.ph/Part-{len(created)}"},
+                },
             )
 
         client = TelegraphClient(self.storage, transport=httpx.MockTransport(handler))
@@ -506,10 +623,18 @@ class TelegraphClientTests(unittest.IsolatedAsyncioTestCase):
         async def handler(request: httpx.Request) -> httpx.Response:
             form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
             if request.url.path == "/createAccount":
-                return httpx.Response(200, json={"ok": True, "result": {"access_token": "tok"}})
-            created.append({"title": form["title"], "nodes": json.loads(form["content"])})
+                return httpx.Response(
+                    200, json={"ok": True, "result": {"access_token": "tok"}}
+                )
+            created.append(
+                {"title": form["title"], "nodes": json.loads(form["content"])}
+            )
             return httpx.Response(
-                200, json={"ok": True, "result": {"url": f"https://telegra.ph/Chunk-{len(created)}"}}
+                200,
+                json={
+                    "ok": True,
+                    "result": {"url": f"https://telegra.ph/Chunk-{len(created)}"},
+                },
             )
 
         big_article = parse_article(

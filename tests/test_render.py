@@ -118,7 +118,7 @@ class RenderTests(unittest.TestCase):
             [
                 '<a href="https://x.com/author">Example Author</a>:\n\n'
                 '<a href="https://telegra.ph/Example-Article-Title-01-01">Example Article Title</a>\n\n'
-                'Extra &lt;note&gt;\n\n'
+                "Extra &lt;note&gt;\n\n"
                 '❙ <a href="https://x.com/author/status/1000000000000000030">Source</a>'
             ],
         )
@@ -153,15 +153,25 @@ class RenderTests(unittest.TestCase):
             {
                 "type": "paragraph",
                 "text": [
-                    {"type": "url", "text": "❙ Article Title", "url": "https://telegra.ph/Article-Title-01-01"},
+                    {
+                        "type": "url",
+                        "text": "❙ Article Title",
+                        "url": "https://telegra.ph/Article-Title-01-01",
+                    },
                     " · ",
-                    {"type": "url", "text": "Source", "url": "https://x.com/author/status/1000000000000000030"},
+                    {
+                        "type": "url",
+                        "text": "Source",
+                        "url": "https://x.com/author/status/1000000000000000030",
+                    },
                 ],
             },
         )
 
     def test_album_row_count_and_slideshow_threshold(self) -> None:
-        def items(count: int, width: int | None, height: int | None) -> tuple[MediaAsset, ...]:
+        def items(
+            count: int, width: int | None, height: int | None
+        ) -> tuple[MediaAsset, ...]:
             return tuple(
                 MediaAsset("photo", f"https://example.com/{index}.jpg", width, height)
                 for index in range(count)

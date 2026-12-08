@@ -88,7 +88,9 @@ def _best_video_url(item: dict[str, object]) -> str | None:
     formats = item.get("formats")
     candidates: list[dict[str, object]] = []
     if isinstance(formats, list):
-        candidates = [value for value in formats if isinstance(value, dict) and value.get("url")]
+        candidates = [
+            value for value in formats if isinstance(value, dict) and value.get("url")
+        ]
 
     mp4 = [value for value in candidates if value.get("container") == "mp4"]
     h264 = [value for value in mp4 if value.get("codec") in (None, "h264")]
@@ -130,7 +132,7 @@ def _typed_links(text: str, raw_text: object) -> str:
         if item:
             # A numbered step like "2.Google" is not a link; a word joiner stops Telegram linking it.
             typed = f"{item[1]}\u2060{item[2]}"
-        text = f"{text[:position]}{typed}{text[position + len(expanded):]}"
+        text = f"{text[:position]}{typed}{text[position + len(expanded) :]}"
         start = position + len(typed)
     return text
 
@@ -161,8 +163,12 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
             article_url=article_url,
         )
 
-    media_container = status.get("media") if isinstance(status.get("media"), dict) else {}
-    all_media = media_container.get("all") if isinstance(media_container, dict) else None
+    media_container = (
+        status.get("media") if isinstance(status.get("media"), dict) else {}
+    )
+    all_media = (
+        media_container.get("all") if isinstance(media_container, dict) else None
+    )
     if not isinstance(all_media, list):
         all_media = []
 
@@ -197,7 +203,9 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
     return Post(
         status_id=status_id,
         source_url=source_url.replace("https://twitter.com/", "https://x.com/"),
-        text=_typed_links(str(status.get("text") or ""), status.get("raw_text")).strip(),
+        text=_typed_links(
+            str(status.get("text") or ""), status.get("raw_text")
+        ).strip(),
         author_name=str(author.get("name") or "").strip(),
         author_handle=str(author.get("screen_name") or "").strip(),
         media=tuple(media),
@@ -303,13 +311,19 @@ class FxTwitterClient:
 
         article_url: str | None = None
         status = payload.get("status")
-        if payload.get("code") == 200 and isinstance(status, dict) and self._telegraph is not None:
+        if (
+            payload.get("code") == 200
+            and isinstance(status, dict)
+            and self._telegraph is not None
+        ):
             article = parse_article(status)
             if article is not None:
                 try:
                     article_url = await self._telegraph.publish_article(article)
                 except TelegraphError as exc:
-                    raise ExtractError("Could not publish article to Telegraph") from exc
+                    raise ExtractError(
+                        "Could not publish article to Telegraph"
+                    ) from exc
         return parse_post(payload, article_url=article_url)
 
 
@@ -343,7 +357,9 @@ class PixivClient:
         return parse_pixiv_post(artwork_id, detail_payload, pages_payload)
 
 
-def with_file_ids(media: Iterable[MediaAsset], file_ids: Iterable[str]) -> tuple[MediaAsset, ...]:
+def with_file_ids(
+    media: Iterable[MediaAsset], file_ids: Iterable[str]
+) -> tuple[MediaAsset, ...]:
     return tuple(
         MediaAsset(item.kind, item.url, item.width, item.height, file_id, item.referer)
         for item, file_id in zip(media, file_ids, strict=True)

@@ -30,11 +30,17 @@ class Config:
         if not channel:
             raise ValueError("CHANNEL_USERNAME is required")
         if not channel.startswith(("@", "-100")):
-            raise ValueError("CHANNEL_USERNAME must be an @username or numeric channel ID")
+            raise ValueError(
+                "CHANNEL_USERNAME must be an @username or numeric channel ID"
+            )
 
         data_dir = Path(os.environ.get("DATA_DIR", "./data")).expanduser().resolve()
-        api_base = os.environ.get("FX_API_BASE", "https://api.fxtwitter.com").rstrip("/")
-        bot_api_base = os.environ.get("BOT_API_BASE_URL", "").strip().rstrip("/") or None
+        api_base = os.environ.get("FX_API_BASE", "https://api.fxtwitter.com").rstrip(
+            "/"
+        )
+        bot_api_base = (
+            os.environ.get("BOT_API_BASE_URL", "").strip().rstrip("/") or None
+        )
         if bot_api_base and bot_api_base != "http://127.0.0.1:8081/bot":
             raise ValueError("BOT_API_BASE_URL must be http://127.0.0.1:8081/bot")
 
@@ -49,7 +55,9 @@ class Config:
             if not 1 <= port <= 65535:
                 raise ValueError("INGEST_LISTEN port must be between 1 and 65535")
             if not ingest_token or len(ingest_token) < 16:
-                raise ValueError("INGEST_TOKEN (at least 16 chars) is required with INGEST_LISTEN")
+                raise ValueError(
+                    "INGEST_TOKEN (at least 16 chars) is required with INGEST_LISTEN"
+                )
             ingest_listen = (host, port)
 
         return cls(

@@ -76,7 +76,12 @@ def _normalize_href(raw: object, *, allow_bare_domain: bool = False) -> str | No
     href = raw.strip()
     if not href or any(ch.isspace() for ch in href):
         return None
-    if allow_bare_domain and "://" not in href and not href.startswith("mailto:") and "." in href:
+    if (
+        allow_bare_domain
+        and "://" not in href
+        and not href.startswith("mailto:")
+        and "." in href
+    ):
         href = f"https://{href}"
     parsed = urlparse(href)
     if parsed.scheme.lower() not in {"http", "https", "mailto"}:
@@ -139,18 +144,28 @@ def _pick_article_video_url(info: dict[str, Any]) -> str | None:
     mp4 = [
         item
         for item in candidates
-        if item.get("content_type") == "video/mp4" or ".mp4" in urlparse(item["url"]).path.lower()
+        if item.get("content_type") == "video/mp4"
+        or ".mp4" in urlparse(item["url"]).path.lower()
     ]
     pool = mp4 or candidates
     best = max(
         pool,
-        key=lambda item: _positive_number(item.get("bitrate")) or _positive_number(item.get("bit_rate")),
+        key=lambda item: (
+            _positive_number(item.get("bitrate"))
+            or _positive_number(item.get("bit_rate"))
+        ),
     )
     return _normalize_href(best.get("url"))
 
 
-def _media_node(media_obj: dict[str, Any], *, caption: str = "") -> dict[str, Any] | None:
-    info = media_obj.get("media_info") if isinstance(media_obj.get("media_info"), dict) else media_obj
+def _media_node(
+    media_obj: dict[str, Any], *, caption: str = ""
+) -> dict[str, Any] | None:
+    info = (
+        media_obj.get("media_info")
+        if isinstance(media_obj.get("media_info"), dict)
+        else media_obj
+    )
     if not isinstance(info, dict):
         return None
 
@@ -199,7 +214,9 @@ def _index_media_entities(raw_entities: object) -> dict[str, dict[str, Any]]:
 
 
 def _overlaps(candidate: _LinkSpan, existing: list[_LinkSpan]) -> bool:
-    return any(candidate.start < item.end and candidate.end > item.start for item in existing)
+    return any(
+        candidate.start < item.end and candidate.end > item.start for item in existing
+    )
 
 
 def _collect_inline_links(
@@ -213,13 +230,20 @@ def _collect_inline_links(
             if not isinstance(er, dict):
                 continue
             entity = entity_map.get(str(er.get("key")))
-            if not isinstance(entity, dict) or str(entity.get("type") or "").upper() != "LINK":
+            if (
+                not isinstance(entity, dict)
+                or str(entity.get("type") or "").upper() != "LINK"
+            ):
                 continue
             offset = er.get("offset")
             length = er.get("length")
             if isinstance(offset, bool) or isinstance(length, bool):
                 continue
-            if not isinstance(offset, int) or not isinstance(length, int) or length <= 0:
+            if (
+                not isinstance(offset, int)
+                or not isinstance(length, int)
+                or length <= 0
+            ):
                 continue
             start = max(0, min(offset, text_len))
             end = max(0, min(offset + length, text_len))
@@ -234,7 +258,12 @@ def _collect_inline_links(
 
     data = block.get("data") if isinstance(block.get("data"), dict) else {}
     data_specs = (
-        ("urls", lambda item: _normalize_href(item.get("url") or item.get("text"), allow_bare_domain=True)),
+        (
+            "urls",
+            lambda item: _normalize_href(
+                item.get("url") or item.get("text"), allow_bare_domain=True
+            ),
+        ),
         (
             "mentions",
             lambda item: (
@@ -359,7 +388,11 @@ def _render_inline(
         if current_href is not None and link_children:
             _append_child(
                 children,
-                {"tag": "a", "attrs": {"href": current_href}, "children": link_children},
+                {
+                    "tag": "a",
+                    "attrs": {"href": current_href},
+                    "children": link_children,
+                },
             )
         current_href = None
         link_children = []
@@ -369,13 +402,20 @@ def _render_inline(
             continue
         slice_text = text[start:end]
         active_href = next(
-            (span.href for span in link_spans if span.start <= start and end <= span.end),
+            (
+                span.href
+                for span in link_spans
+                if span.start <= start and end <= span.end
+            ),
             None,
         )
         active_styles = [
             style
             for style in _STYLE_ORDER
-            if any(span.style == style and span.start <= start and end <= span.end for span in style_spans)
+            if any(
+                span.style == style and span.start <= start and end <= span.end
+                for span in style_spans
+            )
         ]
 
         run_nodes = _text_to_nodes(slice_text)
@@ -397,7 +437,9 @@ def _render_inline(
 def _markdown_block_nodes(markdown: str) -> list[dict[str, Any]]:
     if markdown.startswith("```"):
         lines = markdown.splitlines()
-        body_lines = lines[1:-1] if len(lines) >= 2 and lines[-1].strip() == "```" else lines[1:]
+        body_lines = (
+            lines[1:-1] if len(lines) >= 2 and lines[-1].strip() == "```" else lines[1:]
+        )
         code = "\n".join(body_lines)
         return [{"tag": "pre", "children": [code]}] if code else []
     stripped = markdown.strip()
@@ -417,7 +459,9 @@ def _entity_block_nodes(
 
     ordered = sorted(
         (item for item in raw_ranges if isinstance(item, dict)),
-        key=lambda item: item.get("offset") if isinstance(item.get("offset"), int) else 0,
+        key=lambda item: (
+            item.get("offset") if isinstance(item.get("offset"), int) else 0
+        ),
     )
     for er in ordered:
         entity = entity_map.get(str(er.get("key")))
@@ -462,7 +506,11 @@ def _entity_block_nodes(
                     {
                         "tag": "p",
                         "children": [
-                            {"tag": "a", "attrs": {"href": tweet_url}, "children": [tweet_url]}
+                            {
+                                "tag": "a",
+                                "attrs": {"href": tweet_url},
+                                "children": [tweet_url],
+                            }
                         ],
                     }
                 )
@@ -494,7 +542,11 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
 
     content = article.get("content") if isinstance(article.get("content"), dict) else {}
     blocks = content.get("blocks") if isinstance(content.get("blocks"), list) else []
-    cover_media = article.get("cover_media") if isinstance(article.get("cover_media"), dict) else {}
+    cover_media = (
+        article.get("cover_media")
+        if isinstance(article.get("cover_media"), dict)
+        else {}
+    )
     cover_node = _media_node(cover_media) if cover_media else None
     raw_title = " ".join(str(article.get("title") or "").split())
     preview_text = " ".join(str(article.get("preview_text") or "").split())
@@ -506,12 +558,18 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
     author_handle = str(author.get("screen_name") or "").strip().lstrip("@")
     author_name = str(author.get("name") or author_handle or "X").strip()
     author_url = f"https://x.com/{author_handle}" if author_handle else None
-    source_url = str(status.get("url") or "").replace("https://twitter.com/", "https://x.com/").strip()
+    source_url = (
+        str(status.get("url") or "")
+        .replace("https://twitter.com/", "https://x.com/")
+        .strip()
+    )
 
     article_id = str(article.get("id") or status.get("id") or "").strip()
     version = str(article.get("modified_at") or article.get("created_at") or "").strip()
     cache_key = f"{article_id}:{version}" if version else article_id
-    title = raw_title or (preview_text[:100] if preview_text else f"{author_name} Article")
+    title = raw_title or (
+        preview_text[:100] if preview_text else f"{author_name} Article"
+    )
 
     entity_map = _normalize_entity_map(content.get("entityMap"))
     media_by_id = _index_media_entities(article.get("media_entities"))
@@ -540,7 +598,10 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
         if entity_nodes:
             flush_list()
             nodes.extend(entity_nodes)
-            if block_type == "atomic" or not _remaining_text_after_ranges(block_text, consumed).strip():
+            if (
+                block_type == "atomic"
+                or not _remaining_text_after_ranges(block_text, consumed).strip()
+            ):
                 continue
 
         if block_type == "atomic":
@@ -553,7 +614,11 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
             continue
 
         inline_links = _collect_inline_links(raw_block, entity_map, len(block_text))
-        if block_type in {"unstyled", ""} and block_text.strip() in _HR_TEXTS and not inline_links:
+        if (
+            block_type in {"unstyled", ""}
+            and block_text.strip() in _HR_TEXTS
+            and not inline_links
+        ):
             flush_list()
             nodes.append({"tag": "hr"})
             continue
@@ -562,7 +627,9 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
             continue
 
         allow_bold = block_type not in {"header-one", "header-two", "header-three"}
-        style_spans = _collect_style_spans(raw_block, len(block_text), allow_bold=allow_bold)
+        style_spans = _collect_style_spans(
+            raw_block, len(block_text), allow_bold=allow_bold
+        )
         children = _render_inline(block_text, style_spans, inline_links)
         if not children:
             continue
@@ -604,7 +671,9 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
 
 
 def _encoded_size(nodes: list[dict[str, Any]]) -> int:
-    return len(json.dumps(nodes, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    return len(
+        json.dumps(nodes, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
 
 
 def _continuation_nodes(next_url: str, label: str) -> list[dict[str, Any]]:
@@ -612,12 +681,16 @@ def _continuation_nodes(next_url: str, label: str) -> list[dict[str, Any]]:
         {"tag": "hr"},
         {
             "tag": "p",
-            "children": [{"tag": "a", "attrs": {"href": next_url}, "children": [label]}],
+            "children": [
+                {"tag": "a", "attrs": {"href": next_url}, "children": [label]}
+            ],
         },
     ]
 
 
-def _split_nodes(nodes: list[dict[str, Any]], max_bytes: int = _SAFE_CONTENT_BYTES) -> list[list[dict[str, Any]]]:
+def _split_nodes(
+    nodes: list[dict[str, Any]], max_bytes: int = _SAFE_CONTENT_BYTES
+) -> list[list[dict[str, Any]]]:
     if _encoded_size(nodes) <= max_bytes:
         return [nodes]
 
@@ -681,7 +754,9 @@ class TelegraphClient:
             {"short_name": "FxT2TG", "author_name": "FxT2TG"},
         )
         if not payload.get("ok"):
-            raise TelegraphError(str(payload.get("error") or "Telegraph account creation failed"))
+            raise TelegraphError(
+                str(payload.get("error") or "Telegraph account creation failed")
+            )
         result = payload.get("result")
         token = result.get("access_token") if isinstance(result, dict) else None
         if not isinstance(token, str) or not token:
@@ -709,7 +784,9 @@ class TelegraphClient:
             base_data["author_url"] = _clamp_text(author_url, 512)
 
         for attempt in range(2):
-            payload = await self._post("createPage", {**base_data, "access_token": token})
+            payload = await self._post(
+                "createPage", {**base_data, "access_token": token}
+            )
             if payload.get("ok"):
                 result = payload.get("result")
                 url = result.get("url") if isinstance(result, dict) else None
@@ -738,7 +815,9 @@ class TelegraphClient:
     ) -> str:
         payload_nodes = [*content_nodes, *footer]
         try:
-            return await self._create_page(title, payload_nodes, author_name, author_url)
+            return await self._create_page(
+                title, payload_nodes, author_name, author_url
+            )
         except _ContentTooBigError:
             if len(content_nodes) <= 1:
                 raise

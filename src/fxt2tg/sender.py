@@ -64,7 +64,11 @@ async def _download(
     local_bot_api: bool = False,
 ) -> None:
     total = 0
-    limit = LOCAL_MAX_VIDEO_BYTES if local_bot_api and asset.kind != "photo" else MAX_DOWNLOAD_BYTES
+    limit = (
+        LOCAL_MAX_VIDEO_BYTES
+        if local_bot_api and asset.kind != "photo"
+        else MAX_DOWNLOAD_BYTES
+    )
     if limit == LOCAL_MAX_VIDEO_BYTES:
         limit_label = "2000 MB local Bot API"
     elif local_bot_api:
@@ -98,7 +102,9 @@ async def send_draft(
     posts = draft.posts
     media = tuple(asset for post in posts for asset in post.media)
     media_spoilers = (
-        (True,) * len(media) if spoiler else draft.media_spoilers or (False,) * len(media)
+        (True,) * len(media)
+        if spoiler
+        else draft.media_spoilers or (False,) * len(media)
     )
     try:
         if not media:
@@ -125,7 +131,9 @@ async def send_draft(
                     and not preview_attached
                     and (preview_url in text or escape(preview_url, quote=True) in text)
                 ):
-                    send_kwargs["link_preview_options"] = LinkPreviewOptions(url=preview_url)
+                    send_kwargs["link_preview_options"] = LinkPreviewOptions(
+                        url=preview_url
+                    )
                     preview_attached = True
                 else:
                     send_kwargs["disable_web_page_preview"] = True
@@ -142,7 +150,9 @@ async def send_draft(
                 text_before, caption = combined_media_caption(posts, draft.mode)
             else:
                 before, caption = media_caption(draft.post, draft.mode)
-                text_before = text_messages(draft.post, include_source=False) if before else []
+                text_before = (
+                    text_messages(draft.post, include_source=False) if before else []
+                )
             for chunk in text_before:
                 messages.append(
                     await bot.send_message(
@@ -164,7 +174,9 @@ async def send_draft(
                         headers={"User-Agent": f"FxT2TG/{__version__} (+Telegram bot)"},
                     )
                 )
-                temp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="fxt2tg-"))
+                temp_dir = stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix="fxt2tg-")
+                )
                 paths = []
                 for index, asset in enumerate(media):
                     path = Path(temp_dir) / f"media-{index}{_temporary_suffix(asset)}"
@@ -236,7 +248,10 @@ async def _send_rich(
     slideshow: bool,
 ) -> Message:
     with ExitStack() as stack:
-        api_kwargs: dict[str, object] = {"chat_id": chat_id, "disable_notification": silent}
+        api_kwargs: dict[str, object] = {
+            "chat_id": chat_id,
+            "disable_notification": silent,
+        }
         payloads: list[dict[str, object]] = []
         for index, asset in enumerate(media):
             if asset.file_id:
@@ -245,7 +260,9 @@ async def _send_rich(
                 # Uploaded as a separate multipart field and referenced from the block.
                 name = f"media{index}"
                 file = stack.enter_context(paths[index].open("rb"))
-                api_kwargs[name] = InputFile(file, filename=paths[index].name, read_file_handle=False)
+                api_kwargs[name] = InputFile(
+                    file, filename=paths[index].name, read_file_handle=False
+                )
                 value = f"attach://{name}"
             else:
                 raise SendError("Media has neither a Telegram file ID nor a local file")
@@ -256,7 +273,9 @@ async def _send_rich(
                     payload["supports_streaming"] = True
             if media_spoilers[index]:
                 payload["has_spoiler"] = True
-            payloads.append({key: item for key, item in payload.items() if item is not None})
+            payloads.append(
+                {key: item for key, item in payload.items() if item is not None}
+            )
         api_kwargs["rich_message"] = {
             "blocks": rich_message_blocks(posts, mode, payloads, slideshow=slideshow)
         }
@@ -299,7 +318,9 @@ async def _send_media(
         messages: list[Message] = []
         try:
             for offset in range(0, len(media), ALBUM_LIMIT):
-                batch_paths = paths[offset : offset + ALBUM_LIMIT] if paths is not None else None
+                batch_paths = (
+                    paths[offset : offset + ALBUM_LIMIT] if paths is not None else None
+                )
                 messages.extend(
                     await _send_media(
                         bot,
@@ -319,7 +340,9 @@ async def _send_media(
         except Exception:
             for message in reversed(messages):
                 with suppress(Exception):
-                    await bot.delete_message(chat_id=chat_id, message_id=message.message_id)
+                    await bot.delete_message(
+                        chat_id=chat_id, message_id=message.message_id
+                    )
             raise
         return messages
 
@@ -347,14 +370,18 @@ async def _send_media(
         except Exception:
             for message in reversed(messages):
                 with suppress(Exception):
-                    await bot.delete_message(chat_id=chat_id, message_id=message.message_id)
+                    await bot.delete_message(
+                        chat_id=chat_id, message_id=message.message_id
+                    )
             raise
         return messages
 
     with ExitStack() as stack:
         payloads: list[object] = []
         for index, asset in enumerate(media):
-            item_spoiler = media_spoilers[index] if media_spoilers is not None else spoiler
+            item_spoiler = (
+                media_spoilers[index] if media_spoilers is not None else spoiler
+            )
             value: object
             if asset.file_id:
                 value = asset.file_id

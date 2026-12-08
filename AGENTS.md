@@ -32,6 +32,7 @@
 ## Validation
 
 - Lint: `ruff check src tests`
+- Format check: `ruff format --check src tests` (auto-format with `ruff format src tests`)
 - Unit tests: `PYTHONPATH=src python -m unittest discover -s tests`
 - Packaging (when `pyproject.toml`, entry points, or included files change):
   `python -m build && python -m twine check dist/*`

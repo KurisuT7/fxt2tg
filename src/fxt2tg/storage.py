@@ -107,10 +107,14 @@ class Storage:
         ).fetchall():
             self._connection.executemany(
                 "INSERT OR IGNORE INTO draft_sources (draft_id, status_id) VALUES (?, ?)",
-                [(row["id"], item["status_id"]) for item in json.loads(row["other_posts_json"])],
+                [
+                    (row["id"], item["status_id"])
+                    for item in json.loads(row["other_posts_json"])
+                ],
             )
         message_columns = {
-            row["name"] for row in self._connection.execute("PRAGMA table_info(draft_messages)")
+            row["name"]
+            for row in self._connection.execute("PRAGMA table_info(draft_messages)")
         }
         if "has_spoiler" not in message_columns:
             self._connection.execute(
@@ -120,9 +124,12 @@ class Storage:
         self._connection.commit()
 
     def is_allowed(self, user_id: int) -> bool:
-        return self._connection.execute(
-            "SELECT 1 FROM allowed_users WHERE user_id = ?", (user_id,)
-        ).fetchone() is not None
+        return (
+            self._connection.execute(
+                "SELECT 1 FROM allowed_users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            is not None
+        )
 
     def allow_user(self, user_id: int) -> bool:
         cursor = self._connection.execute(
@@ -150,7 +157,9 @@ class Storage:
             media = json.loads(row["media_json"])
             changed = False
             for item in media:
-                if item.get("kind") == "video" and "/tweet_video/" in item.get("url", ""):
+                if item.get("kind") == "video" and "/tweet_video/" in item.get(
+                    "url", ""
+                ):
                     item["kind"] = "animation"
                     item["file_id"] = None
                     changed = True
@@ -197,7 +206,9 @@ class Storage:
         posts = (post, *other_posts)
         if len({item.status_id for item in posts}) != len(posts):
             raise ValueError("A combined draft cannot contain the same source twice")
-        if media_spoilers and len(media_spoilers) != sum(len(item.media) for item in posts):
+        if media_spoilers and len(media_spoilers) != sum(
+            len(item.media) for item in posts
+        ):
             raise ValueError("Media spoiler count does not match the draft")
         cursor = self._connection.execute(
             """
@@ -215,7 +226,9 @@ class Storage:
                 post.author_handle,
                 json.dumps([item.to_dict() for item in post.media], ensure_ascii=False),
                 post.article_url,
-                json.dumps([item.to_dict() for item in other_posts], ensure_ascii=False),
+                json.dumps(
+                    [item.to_dict() for item in other_posts], ensure_ascii=False
+                ),
                 json.dumps(media_spoilers),
                 mode,
             ),
@@ -241,8 +254,13 @@ class Storage:
         self._connection.execute(
             "UPDATE drafts SET media_json = ?, other_posts_json = ? WHERE id = ?",
             (
-                json.dumps([item.to_dict() for item in updated_posts[0].media], ensure_ascii=False),
-                json.dumps([item.to_dict() for item in updated_posts[1:]], ensure_ascii=False),
+                json.dumps(
+                    [item.to_dict() for item in updated_posts[0].media],
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    [item.to_dict() for item in updated_posts[1:]], ensure_ascii=False
+                ),
                 draft_id,
             ),
         )
@@ -250,14 +268,22 @@ class Storage:
         return self.get_draft(draft_id)
 
     def map_messages(
-        self, draft_id: int, chat_id: int, message_ids: list[int], *, spoiler: bool = False
+        self,
+        draft_id: int,
+        chat_id: int,
+        message_ids: list[int],
+        *,
+        spoiler: bool = False,
     ) -> None:
         self._connection.executemany(
             """
             INSERT OR REPLACE INTO draft_messages (chat_id, message_id, draft_id, has_spoiler)
             VALUES (?, ?, ?, ?)
             """,
-            [(chat_id, message_id, draft_id, int(spoiler)) for message_id in message_ids],
+            [
+                (chat_id, message_id, draft_id, int(spoiler))
+                for message_id in message_ids
+            ],
         )
         self._connection.commit()
 
@@ -282,7 +308,9 @@ class Storage:
         ).fetchone()
         return self.get_draft(int(row["draft_id"])) if row else None
 
-    def get_combine_selection(self, owner_id: int) -> list[tuple[Draft, tuple[bool, ...]]]:
+    def get_combine_selection(
+        self, owner_id: int
+    ) -> list[tuple[Draft, tuple[bool, ...]]]:
         row = self._connection.execute(
             "SELECT selections_json FROM combine_selections WHERE owner_id = ?",
             (owner_id,),
@@ -321,10 +349,14 @@ class Storage:
         self._connection.commit()
 
     def get_draft(self, draft_id: int) -> Draft:
-        row = self._connection.execute("SELECT * FROM drafts WHERE id = ?", (draft_id,)).fetchone()
+        row = self._connection.execute(
+            "SELECT * FROM drafts WHERE id = ?", (draft_id,)
+        ).fetchone()
         if row is None:
             raise KeyError(draft_id)
-        media = tuple(MediaAsset.from_dict(item) for item in json.loads(row["media_json"]))
+        media = tuple(
+            MediaAsset.from_dict(item) for item in json.loads(row["media_json"])
+        )
         post = Post(
             status_id=row["status_id"],
             source_url=row["source_url"],
@@ -341,7 +373,9 @@ class Storage:
             mode=row["mode"],
             state=row["state"],
             published_message_ids=tuple(json.loads(row["published_message_ids"])),
-            other_posts=tuple(Post.from_dict(item) for item in json.loads(row["other_posts_json"])),
+            other_posts=tuple(
+                Post.from_dict(item) for item in json.loads(row["other_posts_json"])
+            ),
             media_spoilers=tuple(json.loads(row["media_spoilers_json"])),
         )
 
@@ -364,7 +398,10 @@ class Storage:
         )
         for row in rows:
             published = self.get_draft(int(row["id"]))
-            if not exact or tuple(post.status_id for post in published.posts) == statuses:
+            if (
+                not exact
+                or tuple(post.status_id for post in published.posts) == statuses
+            ):
                 return published
         return None
 

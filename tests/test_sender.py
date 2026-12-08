@@ -57,7 +57,9 @@ class FakeBot:
         return [
             SimpleNamespace(
                 message_id=12 + prior_media + index,
-                photo=[SimpleNamespace(file_id=f"cached-photo-{prior_media + index + 1}")],
+                photo=[
+                    SimpleNamespace(file_id=f"cached-photo-{prior_media + index + 1}")
+                ],
                 video=None,
                 animation=None,
             )
@@ -78,17 +80,30 @@ class FakeBot:
         def sent(block):
             kind = block["type"]
             if kind in {"collage", "slideshow"}:
-                return {"type": kind, "blocks": [sent(item) for item in block["blocks"]]}
+                return {
+                    "type": kind,
+                    "blocks": [sent(item) for item in block["blocks"]],
+                }
             if kind == "photo":
                 size = {"file_unique_id": "u", "width": 1, "height": 1}
-                return {"type": "photo", "photo": [
-                    {**size, "file_id": "thumb"}, {**size, "file_id": next_id()}
-                ]}
+                return {
+                    "type": "photo",
+                    "photo": [
+                        {**size, "file_id": "thumb"},
+                        {**size, "file_id": next_id()},
+                    ],
+                }
             if kind in {"video", "animation"}:
-                return {"type": kind, kind: {
-                    "file_id": next_id(), "file_unique_id": "u",
-                    "width": 1, "height": 1, "duration": 1,
-                }}
+                return {
+                    "type": kind,
+                    kind: {
+                        "file_id": next_id(),
+                        "file_unique_id": "u",
+                        "width": 1,
+                        "height": 1,
+                        "duration": 1,
+                    },
+                }
             return block
 
         message_id = self._rich_message_id
@@ -98,7 +113,11 @@ class FakeBot:
                 "message_id": message_id,
                 "date": 0,
                 "chat": {"id": 42, "type": "private"},
-                "rich_message": {"blocks": [sent(block) for block in api_kwargs["rich_message"]["blocks"]]},
+                "rich_message": {
+                    "blocks": [
+                        sent(block) for block in api_kwargs["rich_message"]["blocks"]
+                    ]
+                },
             },
             None,
         )
@@ -152,7 +171,9 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             destination = Path(temp_dir) / "video.mp4"
-            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
                 await _download(
                     client,
                     MediaAsset("video", "https://video.twimg.com/video.mp4"),
@@ -189,15 +210,22 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             album = RequestParameter.from_input("media", bot.calls[1][1]["media"])
             self.assertEqual(len(album.input_files), 2)
             self.assertTrue(
-                all(item["media"].startswith("attach://") for item in json.loads(album.json_value))
+                all(
+                    item["media"].startswith("attach://")
+                    for item in json.loads(album.json_value)
+                )
             )
 
     async def test_cloud_api_rejects_video_over_50_mb(self) -> None:
         async def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, headers={"content-length": str(51 * 1024 * 1024)})
+            return httpx.Response(
+                200, headers={"content-length": str(51 * 1024 * 1024)}
+            )
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
                 with self.assertRaisesRegex(SendError, "50 MB"):
                     await _download(
                         client,
@@ -210,7 +238,9 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, headers={"content-length": "2000000001"})
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
                 with self.assertRaisesRegex(SendError, "2000 MB"):
                     await _download(
                         client,
@@ -229,7 +259,9 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             destination = Path(temp_dir) / "image.png"
-            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
                 await _download(
                     client,
                     MediaAsset(
@@ -287,7 +319,9 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([name for name, _ in bot.calls], ["media_group"])
         album = bot.calls[0][1]["media"]
-        self.assertEqual([item.media for item in album], ["input-file-id", "pixiv-file"])
+        self.assertEqual(
+            [item.media for item in album], ["input-file-id", "pixiv-file"]
+        )
         self.assertEqual([item.has_spoiler for item in album], [True, False])
         self.assertEqual(
             album[0].caption,
@@ -314,7 +348,9 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             "",
             (MediaAsset("photo", "https://i.pximg.net/b.jpg", file_id="pixiv-file"),),
         )
-        combined = Draft(first.id, 42, first.post, "text", "pending", other_posts=(second,))
+        combined = Draft(
+            first.id, 42, first.post, "text", "pending", other_posts=(second,)
+        )
         bot = FakeBot()
         await send_draft(bot, 42, combined)
 
@@ -367,7 +403,11 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             "Artist",
             "",
             tuple(
-                MediaAsset("photo", f"https://i.pximg.net/{index}.jpg", file_id=f"pixiv-{index}")
+                MediaAsset(
+                    "photo",
+                    f"https://i.pximg.net/{index}.jpg",
+                    file_id=f"pixiv-{index}",
+                )
                 for index in range(10)
             ),
         )
@@ -388,12 +428,19 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         blocks = bot.calls[0][1]["rich_message"]["blocks"]
         self.assertEqual(blocks[0]["type"], "slideshow")
         self.assertEqual(len(blocks[0]["blocks"]), 11)
-        self.assertTrue(all(item["photo"]["has_spoiler"] for item in blocks[0]["blocks"][:10]))
+        self.assertTrue(
+            all(item["photo"]["has_spoiler"] for item in blocks[0]["blocks"][:10])
+        )
         self.assertNotIn("has_spoiler", blocks[0]["blocks"][10]["photo"])
         self.assertEqual(blocks[1]["text"], ["1. ", "Artist:"])
-        self.assertEqual(blocks[-1]["text"]["url"], "https://x.com/a/status/1234567890123456789")
+        self.assertEqual(
+            blocks[-1]["text"]["url"], "https://x.com/a/status/1234567890123456789"
+        )
         self.assertEqual([message.message_id for message in messages], [20])
-        self.assertEqual([item.file_id for item in cached], [f"rich-{index}" for index in range(1, 12)])
+        self.assertEqual(
+            [item.file_id for item in cached],
+            [f"rich-{index}" for index in range(1, 12)],
+        )
 
     async def test_combined_animation_keeps_its_own_mask(self) -> None:
         first = draft("text", "照片")
@@ -403,7 +450,11 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             "动画",
             "C",
             "c",
-            (MediaAsset("animation", "https://video.twimg.com/c.mp4", file_id="gif-file"),),
+            (
+                MediaAsset(
+                    "animation", "https://video.twimg.com/c.mp4", file_id="gif-file"
+                ),
+            ),
         )
         combined = Draft(
             first.id,
@@ -419,9 +470,12 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([name for name, _ in bot.calls], ["rich"])
         blocks = bot.calls[0][1]["rich_message"]["blocks"]
-        self.assertEqual(blocks[0]["photo"], {"type": "photo", "media": "input-file-id"})
         self.assertEqual(
-            blocks[1]["animation"], {"type": "animation", "media": "gif-file", "has_spoiler": True}
+            blocks[0]["photo"], {"type": "photo", "media": "input-file-id"}
+        )
+        self.assertEqual(
+            blocks[1]["animation"],
+            {"type": "animation", "media": "gif-file", "has_spoiler": True},
         )
 
     async def test_cached_gif_is_sent_as_animation(self) -> None:
@@ -524,8 +578,12 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
                 value.post.author_name,
                 value.post.author_handle,
                 (
-                    MediaAsset("photo", "https://pbs.twimg.com/a.jpg", file_id="photo-1"),
-                    MediaAsset("photo", "https://pbs.twimg.com/b.jpg", file_id="photo-2"),
+                    MediaAsset(
+                        "photo", "https://pbs.twimg.com/a.jpg", file_id="photo-1"
+                    ),
+                    MediaAsset(
+                        "photo", "https://pbs.twimg.com/b.jpg", file_id="photo-2"
+                    ),
                 ),
             ),
             value.mode,
@@ -607,7 +665,9 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         blocks = bot.calls[0][1]["rich_message"]["blocks"]
         self.assertEqual(blocks[0]["type"], "slideshow")
         self.assertEqual(len(blocks[0]["blocks"]), 11)
-        self.assertTrue(all(item["photo"]["has_spoiler"] for item in blocks[0]["blocks"]))
+        self.assertTrue(
+            all(item["photo"]["has_spoiler"] for item in blocks[0]["blocks"])
+        )
         self.assertEqual(blocks[1]["text"]["text"], "❙ Source")
         self.assertEqual(len(messages), 1)
         self.assertEqual(len(cached), 11)
@@ -694,28 +754,53 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         bot = FakeBot()
         await send_draft(bot, 42, make_draft(5, 1600, 900))
         self.assertEqual([name for name, _ in bot.calls], ["rich"])
-        self.assertEqual(bot.calls[0][1]["rich_message"]["blocks"][0]["type"], "slideshow")
+        self.assertEqual(
+            bot.calls[0][1]["rich_message"]["blocks"][0]["type"], "slideshow"
+        )
 
     async def test_slideshow_keeps_mixed_animation_and_chunks_over_fifty(self) -> None:
         base = draft()
         mixed_assets = tuple(
-            MediaAsset("photo", f"https://pbs.twimg.com/{index}.jpg", 900, 1200, file_id=f"p-{index}")
+            MediaAsset(
+                "photo",
+                f"https://pbs.twimg.com/{index}.jpg",
+                900,
+                1200,
+                file_id=f"p-{index}",
+            )
             for index in range(6)
-        ) + (MediaAsset("animation", "https://video.twimg.com/g.mp4", 900, 1200, file_id="gif-1"),)
+        ) + (
+            MediaAsset(
+                "animation", "https://video.twimg.com/g.mp4", 900, 1200, file_id="gif-1"
+            ),
+        )
         bot = FakeBot()
-        _, cached = await send_draft(bot, 42, replace(base, post=replace(base.post, media=mixed_assets)))
+        _, cached = await send_draft(
+            bot, 42, replace(base, post=replace(base.post, media=mixed_assets))
+        )
         self.assertEqual([name for name, _ in bot.calls], ["rich"])
         slideshow = bot.calls[0][1]["rich_message"]["blocks"][0]
         self.assertEqual(slideshow["type"], "slideshow")
-        self.assertEqual([item["type"] for item in slideshow["blocks"]], ["photo"] * 6 + ["animation"])
+        self.assertEqual(
+            [item["type"] for item in slideshow["blocks"]],
+            ["photo"] * 6 + ["animation"],
+        )
         self.assertEqual(len(cached), 7)
 
         many_assets = tuple(
-            MediaAsset("photo", f"https://i.pximg.net/{index}.jpg", 900, 1200, file_id=f"m-{index}")
+            MediaAsset(
+                "photo",
+                f"https://i.pximg.net/{index}.jpg",
+                900,
+                1200,
+                file_id=f"m-{index}",
+            )
             for index in range(52)
         )
         bot = FakeBot()
-        messages, cached = await send_draft(bot, 42, replace(base, post=replace(base.post, media=many_assets)))
+        messages, cached = await send_draft(
+            bot, 42, replace(base, post=replace(base.post, media=many_assets))
+        )
         self.assertEqual([name for name, _ in bot.calls], ["rich", "rich"])
         first_blocks = bot.calls[0][1]["rich_message"]["blocks"]
         second_blocks = bot.calls[1][1]["rich_message"]["blocks"]
@@ -748,7 +833,9 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             return original(transport=transport, **kwargs)
 
         with patch("fxt2tg.sender.httpx.AsyncClient", client):
-            _, cached = await send_draft(bot, 42, replace(value, post=post), silent=True)
+            _, cached = await send_draft(
+                bot, 42, replace(value, post=post), silent=True
+            )
 
         api_kwargs = bot.calls[0][1]
         self.assertTrue(api_kwargs["disable_notification"])
@@ -756,7 +843,12 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(blocks[0]["photo"]["media"], "attach://media0")
         self.assertEqual(
             blocks[1]["animation"],
-            {"type": "animation", "media": "attach://media1", "width": 320, "height": 240},
+            {
+                "type": "animation",
+                "media": "attach://media1",
+                "width": 320,
+                "height": 240,
+            },
         )
         upload = RequestParameter.from_input("media1", api_kwargs["media1"])
         self.assertIsNone(upload.json_value)
@@ -784,7 +876,9 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Author commentary", kwargs["text"])
 
         bot = FakeBot()
-        await send_draft(bot, "@channel", Draft(1, 42, article, "text", "pending"), silent=True)
+        await send_draft(
+            bot, "@channel", Draft(1, 42, article, "text", "pending"), silent=True
+        )
         kwargs = bot.calls[0][1]
         self.assertTrue(kwargs["disable_notification"])
         self.assertEqual(

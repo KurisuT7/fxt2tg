@@ -33,7 +33,9 @@ class StorageTests(unittest.TestCase):
 
         second = self.storage.create_draft(42, self.post, "text")
         self.assertFalse(self.storage.claim_publish(second.id))
-        self.assertEqual(self.storage.published_for_status(self.post.status_id).id, first.id)
+        self.assertEqual(
+            self.storage.published_for_status(self.post.status_id).id, first.id
+        )
 
     def test_spoiler_mapping_migrates_old_database(self) -> None:
         path = Path(self.temp.name) / "legacy.sqlite3"
@@ -195,7 +197,13 @@ class StorageTests(unittest.TestCase):
             "作品说明",
             "Artist",
             "",
-            (MediaAsset("photo", "https://i.pximg.net/original.jpg", referer="https://www.pixiv.net/"),),
+            (
+                MediaAsset(
+                    "photo",
+                    "https://i.pximg.net/original.jpg",
+                    referer="https://www.pixiv.net/",
+                ),
+            ),
         )
         draft = self.storage.create_draft(
             42, self.post, "text", other_posts=(pixiv,), media_spoilers=(True, False)
@@ -207,19 +215,35 @@ class StorageTests(unittest.TestCase):
         stored = self.storage.get_draft(draft.id)
         self.assertEqual(stored.posts, (self.post, pixiv))
         self.assertEqual(stored.media_spoilers, (True, False))
-        self.assertEqual(self.storage.get_combine_selection(42), [(stored, (True, False))])
+        self.assertEqual(
+            self.storage.get_combine_selection(42), [(stored, (True, False))]
+        )
 
         cached = self.storage.update_media(
             draft.id,
-            (self.post.media[0], MediaAsset("photo", pixiv.media[0].url, file_id="cached-pixiv", referer=pixiv.media[0].referer)),
+            (
+                self.post.media[0],
+                MediaAsset(
+                    "photo",
+                    pixiv.media[0].url,
+                    file_id="cached-pixiv",
+                    referer=pixiv.media[0].referer,
+                ),
+            ),
         )
         self.assertEqual(cached.posts[1].media[0].file_id, "cached-pixiv")
         self.assertEqual(cached.posts[1].media[0].referer, "https://www.pixiv.net/")
         self.assertTrue(self.storage.claim_publish(draft.id))
         self.storage.publish_succeeded(draft.id, [900, 901])
-        self.assertEqual(self.storage.published_for_status(pixiv.status_id).id, draft.id)
-        self.assertEqual(self.storage.published_for_draft(draft, exact=True).id, draft.id)
-        self.assertFalse(self.storage.claim_publish(self.storage.create_draft(42, pixiv, "clean").id))
+        self.assertEqual(
+            self.storage.published_for_status(pixiv.status_id).id, draft.id
+        )
+        self.assertEqual(
+            self.storage.published_for_draft(draft, exact=True).id, draft.id
+        )
+        self.assertFalse(
+            self.storage.claim_publish(self.storage.create_draft(42, pixiv, "clean").id)
+        )
 
     def test_article_url_persists_and_migrates_legacy_drafts(self) -> None:
         article_post = Post(
@@ -233,15 +257,20 @@ class StorageTests(unittest.TestCase):
         )
         draft = self.storage.create_draft(42, article_post, "clean")
         self.storage.set_setting("telegraph_token", "secret-token")
-        self.storage.set_telegraph_page("art:v1", "https://telegra.ph/Essay-Title-01-01")
+        self.storage.set_telegraph_page(
+            "art:v1", "https://telegra.ph/Essay-Title-01-01"
+        )
         self.storage.close()
         self.storage = Storage(Path(self.temp.name) / "db.sqlite3")
 
         loaded = self.storage.get_draft(draft.id)
-        self.assertEqual(loaded.post.article_url, "https://telegra.ph/Essay-Title-01-01")
+        self.assertEqual(
+            loaded.post.article_url, "https://telegra.ph/Essay-Title-01-01"
+        )
         self.assertEqual(self.storage.get_setting("telegraph_token"), "secret-token")
         self.assertEqual(
-            self.storage.get_telegraph_page("art:v1"), "https://telegra.ph/Essay-Title-01-01"
+            self.storage.get_telegraph_page("art:v1"),
+            "https://telegra.ph/Essay-Title-01-01",
         )
 
         legacy_path = Path(self.temp.name) / "legacy-no-article.sqlite3"

@@ -35,7 +35,11 @@ class ConfigTests(unittest.TestCase):
             }
             with patch.dict(
                 os.environ,
-                base | {"INGEST_LISTEN": "127.0.0.1:8082", "INGEST_TOKEN": "secret-token-123456"},
+                base
+                | {
+                    "INGEST_LISTEN": "127.0.0.1:8082",
+                    "INGEST_TOKEN": "secret-token-123456",
+                },
                 clear=True,
             ):
                 cfg = Config.from_env()
@@ -43,8 +47,17 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(cfg.ingest_token, "secret-token-123456")
 
             for bad_env, pattern in (
-                ({"INGEST_LISTEN": "0.0.0.0:8082", "INGEST_TOKEN": "secret-token-123456"}, "INGEST_LISTEN"),
-                ({"INGEST_LISTEN": "127.0.0.1:8082", "INGEST_TOKEN": "short"}, "INGEST_TOKEN"),
+                (
+                    {
+                        "INGEST_LISTEN": "0.0.0.0:8082",
+                        "INGEST_TOKEN": "secret-token-123456",
+                    },
+                    "INGEST_LISTEN",
+                ),
+                (
+                    {"INGEST_LISTEN": "127.0.0.1:8082", "INGEST_TOKEN": "short"},
+                    "INGEST_TOKEN",
+                ),
                 ({"INGEST_LISTEN": "127.0.0.1:8082"}, "INGEST_TOKEN"),
             ):
                 with patch.dict(os.environ, base | bad_env, clear=True):
