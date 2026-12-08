@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 import httpx
 from telegram import (
     Bot,
+    InlineKeyboardMarkup,
     InputFile,
     InputMediaPhoto,
     InputMediaVideo,
@@ -93,6 +94,7 @@ async def send_draft(
     silent: bool = False,
     spoiler: bool = False,
     local_bot_api: bool = False,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> tuple[list[Message], tuple[MediaAsset, ...]]:
     messages: list[Message] = []
     posts = draft.posts
@@ -113,7 +115,7 @@ async def send_draft(
             article_urls = [post.article_url for post in posts if post.article_url]
             preview_url = article_urls[0] if len(article_urls) == 1 else None
             preview_attached = False
-            for text in texts:
+            for index, text in enumerate(texts):
                 send_kwargs: dict[str, object] = {
                     "chat_id": chat_id,
                     "text": text,
@@ -129,6 +131,8 @@ async def send_draft(
                     preview_attached = True
                 else:
                     send_kwargs["disable_web_page_preview"] = True
+                if reply_markup is not None and index == len(texts) - 1:
+                    send_kwargs["reply_markup"] = reply_markup
                 messages.append(await bot.send_message(**send_kwargs))
             return messages, ()
 
@@ -174,7 +178,8 @@ async def send_draft(
                 file_ids = []
                 for offset in range(0, len(media), RICH_MEDIA_LIMIT):
                     end = offset + RICH_MEDIA_LIMIT
-                    chunk_posts = draft.posts if end >= len(media) else ()
+                    is_last = end >= len(media)
+                    chunk_posts = draft.posts if is_last else ()
                     rich_message = await _send_rich(
                         bot,
                         chat_id,
@@ -185,6 +190,7 @@ async def send_draft(
                         silent=silent,
                         media_spoilers=media_spoilers[offset:end],
                         slideshow=slideshow,
+                        reply_markup=reply_markup if is_last else None,
                     )
                     messages.append(rich_message)
                     file_ids.extend(_rich_file_ids(rich_message))
@@ -198,9 +204,18 @@ async def send_draft(
                     silent=silent,
                     spoiler=spoiler,
                     media_spoilers=media_spoilers,
+                    reply_markup=reply_markup if len(media) == 1 else None,
                 )
                 messages.extend(media_messages)
                 file_ids = [_message_file_id(message) for message in media_messages]
+                if reply_markup is not None and len(media) > 1:
+                    control_message = await bot.send_message(
+                        chat_id=chat_id,
+                        text=f"共 {len(media)} 项媒体，可直接点按下方按钮操作。",
+                        disable_notification=True,
+                        reply_markup=reply_markup,
+                    )
+                    messages.append(control_message)
 
         if len(file_ids) != len(media):
             raise SendError("Telegram did not return a file ID for every media item")
@@ -234,9 +249,12 @@ async def _send_rich(
     silent: bool,
     media_spoilers: tuple[bool, ...],
     slideshow: bool,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> Message:
     with ExitStack() as stack:
         api_kwargs: dict[str, object] = {"chat_id": chat_id, "disable_notification": silent}
+        if reply_markup is not None:
+            api_kwargs["reply_markup"] = reply_markup
         payloads: list[dict[str, object]] = []
         for index, asset in enumerate(media):
             if asset.file_id:
@@ -294,6 +312,7 @@ async def _send_media(
     silent: bool,
     spoiler: bool,
     media_spoilers: tuple[bool, ...] | None = None,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> list[Message]:
     if len(media) > ALBUM_LIMIT:
         messages: list[Message] = []
@@ -393,6 +412,7 @@ async def _send_media(
             asset = media[0]
             item_spoiler = media_spoilers[0] if media_spoilers is not None else spoiler
             value = payloads[0] if asset.kind == "animation" else payloads[0].media
+            markup_kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
             if asset.kind == "photo":
                 message = await bot.send_photo(
                     chat_id=chat_id,
@@ -401,6 +421,7 @@ async def _send_media(
                     parse_mode=ParseMode.HTML,
                     disable_notification=silent,
                     has_spoiler=item_spoiler,
+                    **markup_kwargs,
                 )
             elif asset.kind == "video":
                 message = await bot.send_video(
@@ -413,6 +434,7 @@ async def _send_media(
                     supports_streaming=True,
                     disable_notification=silent,
                     has_spoiler=item_spoiler,
+                    **markup_kwargs,
                 )
             else:
                 message = await bot.send_animation(
@@ -424,6 +446,7 @@ async def _send_media(
                     height=asset.height,
                     disable_notification=silent,
                     has_spoiler=item_spoiler,
+                    **markup_kwargs,
                 )
             return [message]
 

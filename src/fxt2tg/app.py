@@ -16,6 +16,9 @@ from telegram import (
     Bot,
     BotCommand,
     BotCommandScopeChat,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     InlineQueryResult,
     InlineQueryResultArticle,
     InlineQueryResultCachedMpeg4Gif,
@@ -31,6 +34,7 @@ from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     InlineQueryHandler,
@@ -64,6 +68,29 @@ from .storage import Storage
 from .telegraph import TelegraphClient
 
 LOGGER = logging.getLogger("fxt2tg")
+PICK_PAGE_SIZE = 10
+OWNER_CALLBACK_ACTIONS = frozenset({"k", "i", "p", "ps", "r", "n"})
+SIMPLE_CALLBACK_ACTIONS = frozenset({"t", "s", "c", "m", "x", "b", "p", "ps", "r", "n"})
+ARG_CALLBACK_ACTIONS = frozenset({"k", "i"})
+
+
+def _parse_callback_data(data: str | None) -> tuple[str, int, int | None] | None:
+    if not data:
+        return None
+    parts = data.split(":")
+    if len(parts) == 3 and parts[0] == "a" and parts[1] in SIMPLE_CALLBACK_ACTIONS:
+        if parts[2].isascii() and parts[2].isdigit():
+            return parts[1], int(parts[2]), None
+        return None
+    if len(parts) == 4 and parts[0] == "a" and parts[1] in ARG_CALLBACK_ACTIONS:
+        if (
+            parts[2].isascii()
+            and parts[2].isdigit()
+            and parts[3].isascii()
+            and parts[3].isdigit()
+        ):
+            return parts[1], int(parts[2]), int(parts[3])
+    return None
 
 
 class RedactingFormatter(logging.Formatter):
@@ -114,25 +141,164 @@ class FxT2TGBot:
         chat = update.effective_chat
         return bool(user and chat and chat.type == "private" and user.id == self.config.owner_id)
 
-    def replied_preview_has_spoiler(self, message: Message, draft: Draft | None = None) -> bool:
-        reply = message.reply_to_message
-        if reply and draft and draft.other_posts:
+    def preview_has_spoiler(
+        self, chat_id: int, preview_message: Message | None, draft: Draft | None = None
+    ) -> bool:
+        if preview_message is None:
+            return False
+        if draft and draft.other_posts:
             # A combined preview can mix masked and unmasked media. The mapping flag
             # marks only an all-masked copy created with /spoiler.
-            return self.storage.message_has_spoiler(message.chat_id, reply.message_id)
+            return self.storage.message_has_spoiler(chat_id, preview_message.message_id)
         return bool(
-            reply
-            and (
-                getattr(reply, "has_media_spoiler", False)
-                or self.storage.message_has_spoiler(message.chat_id, reply.message_id)
-            )
+            getattr(preview_message, "has_media_spoiler", False)
+            or self.storage.message_has_spoiler(chat_id, preview_message.message_id)
         )
 
-    def replied_media_spoilers(self, message: Message, draft: Draft) -> tuple[bool, ...]:
+    def preview_media_spoilers(
+        self, chat_id: int, preview_message: Message | None, draft: Draft
+    ) -> tuple[bool, ...]:
         count = sum(len(post.media) for post in draft.posts)
-        if self.replied_preview_has_spoiler(message, draft):
+        if self.preview_has_spoiler(chat_id, preview_message, draft):
             return (True,) * count
         return draft.media_spoilers or (False,) * count
+
+    def replied_preview_has_spoiler(self, message: Message, draft: Draft | None = None) -> bool:
+        return self.preview_has_spoiler(message.chat_id, message.reply_to_message, draft)
+
+    def replied_media_spoilers(self, message: Message, draft: Draft) -> tuple[bool, ...]:
+        return self.preview_media_spoilers(message.chat_id, message.reply_to_message, draft)
+
+    def _build_preview_keyboard(
+        self,
+        draft: Draft,
+        user_id: int,
+        *,
+        has_spoiler: bool = False,
+    ) -> InlineKeyboardMarkup:
+        is_owner = user_id == self.config.owner_id
+        media_count = sum(len(post.media) for post in draft.posts)
+        has_media = media_count > 0
+        is_masked = has_spoiler or (
+            has_media
+            and len(draft.media_spoilers) == media_count
+            and all(draft.media_spoilers)
+        )
+
+        rows: list[list[InlineKeyboardButton]] = []
+        if is_owner:
+            published_exact = self.storage.published_for_draft(draft, exact=True)
+            published_any = (
+                published_exact
+                if published_exact is not None
+                else self.storage.published_for_draft(draft)
+            )
+            if published_exact is not None:
+                rows.append(
+                    [
+                        InlineKeyboardButton("已发布", callback_data=f"a:n:{draft.id}"),
+                        InlineKeyboardButton("重发", callback_data=f"a:r:{draft.id}"),
+                    ]
+                )
+            elif published_any is not None:
+                rows.append([InlineKeyboardButton("已发布", callback_data=f"a:n:{draft.id}")])
+            else:
+                publish_row = [InlineKeyboardButton("发布", callback_data=f"a:p:{draft.id}")]
+                if has_media and not is_masked:
+                    publish_row.append(
+                        InlineKeyboardButton("遮罩发布", callback_data=f"a:ps:{draft.id}")
+                    )
+                rows.append(publish_row)
+
+        action_row: list[InlineKeyboardButton] = []
+        if draft.mode == "clean":
+            action_row.append(InlineKeyboardButton("带正文", callback_data=f"a:t:{draft.id}"))
+        if has_media and not is_masked:
+            action_row.append(InlineKeyboardButton("加遮罩", callback_data=f"a:s:{draft.id}"))
+        if is_owner and media_count >= 2:
+            action_row.append(InlineKeyboardButton("选取", callback_data=f"a:k:{draft.id}:0"))
+        if action_row:
+            rows.append(action_row)
+
+        selected = self.storage.get_combine_selection(user_id)
+        is_selected = any(item.id == draft.id for item, _ in selected)
+        selected_count = len(selected)
+        combine_row = [
+            InlineKeyboardButton(
+                f"✓ 已选合并({selected_count})" if is_selected else "合并",
+                callback_data=f"a:c:{draft.id}",
+            )
+        ]
+        if selected_count >= 2:
+            combine_row.append(
+                InlineKeyboardButton(
+                    f"生成合并({selected_count})",
+                    callback_data=f"a:m:{draft.id}",
+                )
+            )
+        if selected_count >= 1:
+            combine_row.append(
+                InlineKeyboardButton("取消合并", callback_data=f"a:x:{draft.id}")
+            )
+        rows.append(combine_row)
+        return InlineKeyboardMarkup(rows)
+
+    @staticmethod
+    def _build_pick_keyboard(
+        draft: Draft,
+        total_media: int,
+        *,
+        page: int = 0,
+    ) -> InlineKeyboardMarkup:
+        total_pages = max(1, (total_media + PICK_PAGE_SIZE - 1) // PICK_PAGE_SIZE)
+        current_page = min(max(page, 0), total_pages - 1)
+        start = current_page * PICK_PAGE_SIZE + 1
+        end = min(total_media, start + PICK_PAGE_SIZE - 1)
+
+        rows: list[list[InlineKeyboardButton]] = []
+        buttons = [
+            InlineKeyboardButton(str(index), callback_data=f"a:i:{draft.id}:{index}")
+            for index in range(start, end + 1)
+        ]
+        for offset in range(0, len(buttons), 5):
+            rows.append(buttons[offset : offset + 5])
+
+        nav_row: list[InlineKeyboardButton] = []
+        if current_page > 0:
+            nav_row.append(
+                InlineKeyboardButton(
+                    "‹ 上一页", callback_data=f"a:k:{draft.id}:{current_page - 1}"
+                )
+            )
+        nav_row.append(InlineKeyboardButton("返回", callback_data=f"a:b:{draft.id}"))
+        if current_page + 1 < total_pages:
+            nav_row.append(
+                InlineKeyboardButton(
+                    "下一页 ›", callback_data=f"a:k:{draft.id}:{current_page + 1}"
+                )
+            )
+        rows.append(nav_row)
+        return InlineKeyboardMarkup(rows)
+
+    @staticmethod
+    async def _answer_callback(query: CallbackQuery, text: str) -> None:
+        try:
+            await query.answer(text)
+        except TelegramError as exc:
+            LOGGER.warning("Failed to answer callback query: %s", type(exc).__name__)
+
+    @staticmethod
+    async def _edit_callback_markup(
+        query: CallbackQuery, reply_markup: InlineKeyboardMarkup
+    ) -> bool:
+        try:
+            await query.edit_message_reply_markup(reply_markup=reply_markup)
+            return True
+        except TelegramError as exc:
+            if "message is not modified" in str(exc).lower():
+                return True
+            LOGGER.warning("Failed to edit callback keyboard: %s", type(exc).__name__)
+            return False
 
     async def reject_if_needed(self, update: Update) -> bool:
         if self.authorized(update):
@@ -652,6 +818,9 @@ class FxT2TGBot:
             await message.reply_text("这条预览没有媒体，无法添加遮罩。")
             return
 
+        reply_markup = self._build_preview_keyboard(
+            draft, update.effective_user.id, has_spoiler=True
+        )
         try:
             sent, cached_media = await send_draft(
                 context.bot,
@@ -659,6 +828,7 @@ class FxT2TGBot:
                 draft,
                 spoiler=True,
                 local_bot_api=bool(self.config.bot_api_base),
+                reply_markup=reply_markup,
             )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             LOGGER.warning(
@@ -735,6 +905,283 @@ class FxT2TGBot:
         else:
             self.storage.publish_succeeded(draft.id, channel_ids)
 
+    async def handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if query is None:
+            return
+        if not self.authorized(update):
+            await self._answer_callback(query, "无权限。")
+            return
+
+        parsed = _parse_callback_data(query.data)
+        if parsed is None:
+            await self._answer_callback(query, "无效操作。")
+            return
+        action, draft_id, arg = parsed
+
+        if action in OWNER_CALLBACK_ACTIONS and not self.owner_only(update):
+            await self._answer_callback(query, "无权限。")
+            return
+
+        message = query.message
+        if message is None or not hasattr(message, "message_id") or not hasattr(message, "chat_id"):
+            await self._answer_callback(query, "这条预览已失效。")
+            return
+
+        user_id = update.effective_user.id
+        draft = self.storage.find_by_message(message.chat_id, message.message_id)
+        if draft is None or draft.id != draft_id:
+            await self._answer_callback(query, "这条预览已失效。")
+            return
+        if draft.owner_id != user_id:
+            await self._answer_callback(query, "无权限操作这条预览。")
+            return
+
+        has_spoiler = self.preview_has_spoiler(message.chat_id, message, draft)
+
+        if action == "n":
+            await self._answer_callback(query, "这条内容已发布。")
+            return
+
+        if action == "t":
+            combined_options = (
+                {"other_posts": draft.other_posts, "media_spoilers": draft.media_spoilers}
+                if draft.other_posts
+                else {}
+            )
+            created = await self._send_new_draft(
+                context.bot,
+                user_id,
+                message.chat_id,
+                draft.post,
+                "text",
+                spoiler=has_spoiler,
+                **combined_options,
+            )
+            await self._answer_callback(
+                query, "已生成带正文预览。" if created else "预览生成失败，请重试。"
+            )
+            return
+
+        if action == "s":
+            if not any(post.media for post in draft.posts):
+                await self._answer_callback(query, "这条预览没有媒体，无法添加遮罩。")
+                return
+            reply_markup = self._build_preview_keyboard(draft, user_id, has_spoiler=True)
+            try:
+                sent, cached_media = await send_draft(
+                    context.bot,
+                    message.chat_id,
+                    draft,
+                    spoiler=True,
+                    local_bot_api=bool(self.config.bot_api_base),
+                    reply_markup=reply_markup,
+                )
+            except (TelegramError, SendError, httpx.HTTPError) as exc:
+                LOGGER.warning(
+                    "Spoiler callback failed for draft %s: %s", draft.id, type(exc).__name__
+                )
+                await self._answer_callback(query, "遮罩预览生成失败，请重试。")
+                return
+            self.storage.update_media(draft.id, cached_media)
+            self.storage.map_messages(
+                draft.id, message.chat_id, [item.message_id for item in sent], spoiler=True
+            )
+            await self._answer_callback(query, "已生成遮罩预览。")
+            return
+
+        if action == "c":
+            selected = self.storage.get_combine_selection(user_id)
+            if any(item.id == draft.id for item, _ in selected):
+                selected = [(item, masks) for item, masks in selected if item.id != draft.id]
+                self.storage.set_combine_selection(user_id, selected)
+                edited = await self._edit_callback_markup(
+                    query,
+                    self._build_preview_keyboard(draft, user_id, has_spoiler=has_spoiler),
+                )
+                await self._answer_callback(
+                    query,
+                    f"已取消选中（当前 {len(selected)} 份）。"
+                    if edited
+                    else "消息已过期，无法更新按钮。",
+                )
+                return
+            statuses = {post.status_id for item, _ in selected for post in item.posts}
+            if any(post.status_id in statuses for post in draft.posts):
+                await self._answer_callback(query, "与已选内容来源重复。")
+                return
+            if self.storage.published_for_draft(draft):
+                await self._answer_callback(query, "已发布的内容无法合并。")
+                return
+            selected.append((draft, self.preview_media_spoilers(message.chat_id, message, draft)))
+            self.storage.set_combine_selection(user_id, selected)
+            edited = await self._edit_callback_markup(
+                query,
+                self._build_preview_keyboard(draft, user_id, has_spoiler=has_spoiler),
+            )
+            if not edited:
+                await self._answer_callback(query, "消息已过期，无法更新按钮。")
+                return
+            await self._answer_callback(
+                query,
+                f"已选中 {len(selected)} 份，可点击「生成合并」。"
+                if len(selected) >= 2
+                else "已选中 1 份，请再选择其他预览。",
+            )
+            return
+
+        if action == "m":
+            selected = self.storage.get_combine_selection(user_id)
+            if len(selected) < 2:
+                await self._edit_callback_markup(
+                    query,
+                    self._build_preview_keyboard(draft, user_id, has_spoiler=has_spoiler),
+                )
+                await self._answer_callback(query, "请至少选择 2 份预览。")
+                return
+            if any(self.storage.published_for_draft(item) for item, _ in selected):
+                await self._answer_callback(query, "所选内容已有发布记录，请移除后再合并。")
+                return
+            posts = tuple(post for item, _ in selected for post in item.posts)
+            media_spoilers = tuple(mask for _, masks in selected for mask in masks)
+            created = await self._send_new_draft(
+                context.bot,
+                user_id,
+                message.chat_id,
+                posts[0],
+                "clean",
+                other_posts=posts[1:],
+                media_spoilers=media_spoilers,
+            )
+            if not created:
+                await self._answer_callback(query, "合并预览生成失败，请重试。")
+                return
+            self.storage.clear_combine_selection(user_id)
+            await self._edit_callback_markup(
+                query,
+                self._build_preview_keyboard(draft, user_id, has_spoiler=has_spoiler),
+            )
+            await self._answer_callback(query, "已生成合并预览。")
+            return
+
+        if action == "x":
+            self.storage.clear_combine_selection(user_id)
+            edited = await self._edit_callback_markup(
+                query,
+                self._build_preview_keyboard(draft, user_id, has_spoiler=has_spoiler),
+            )
+            await self._answer_callback(
+                query, "已取消合并选择。" if edited else "消息已过期，无法更新按钮。"
+            )
+            return
+
+        if action == "k":
+            media = [(post, asset) for post in draft.posts for asset in post.media]
+            if len(media) < 2:
+                await self._answer_callback(query, "这条预览没有多个媒体。")
+                return
+            assert arg is not None
+            edited = await self._edit_callback_markup(
+                query, self._build_pick_keyboard(draft, len(media), page=arg)
+            )
+            await self._answer_callback(
+                query, "请选择要提取的媒体序号。" if edited else "消息已过期，无法更新按钮。"
+            )
+            return
+
+        if action == "i":
+            media = [(post, asset) for post in draft.posts for asset in post.media]
+            assert arg is not None
+            if len(media) < 2 or not 1 <= arg <= len(media):
+                await self._answer_callback(query, "无效的媒体序号。")
+                return
+            source_post, asset = media[arg - 1]
+            selected_post = replace(source_post, media=(asset,))
+            item_spoiler = self.preview_media_spoilers(message.chat_id, message, draft)[arg - 1]
+            created = await self._send_new_draft(
+                context.bot,
+                user_id,
+                message.chat_id,
+                selected_post,
+                draft.mode,
+                spoiler=item_spoiler,
+            )
+            await self._answer_callback(
+                query,
+                f"已提取第 {arg} 项媒体。" if created else "提取媒体失败，请重试。",
+            )
+            return
+
+        if action == "b":
+            edited = await self._edit_callback_markup(
+                query,
+                self._build_preview_keyboard(draft, user_id, has_spoiler=has_spoiler),
+            )
+            await self._answer_callback(
+                query, "已返回操作菜单。" if edited else "消息已过期，无法更新按钮。"
+            )
+            return
+
+        if action in ("p", "ps", "r"):
+            repeat = action == "r"
+            force_spoiler = action == "ps"
+            published = self.storage.published_for_draft(draft, exact=repeat)
+            if repeat:
+                if published is None:
+                    await self._answer_callback(query, "这条内容尚未发布，请先发布。")
+                    return
+            else:
+                if published:
+                    await self._edit_callback_markup(
+                        query,
+                        self._build_preview_keyboard(draft, user_id, has_spoiler=has_spoiler),
+                    )
+                    await self._answer_callback(query, "这条内容已经发布过，如需重发请点「重发」。")
+                    return
+                if not self.storage.claim_publish(draft.id):
+                    await self._answer_callback(query, "这条内容正在发布，或已经发布过。")
+                    return
+
+            publish_spoiler = force_spoiler or has_spoiler
+            try:
+                sent, _ = await send_draft(
+                    context.bot,
+                    self.config.channel_username,
+                    draft,
+                    silent=True,
+                    spoiler=publish_spoiler,
+                    local_bot_api=bool(self.config.bot_api_base),
+                )
+            except (TelegramError, SendError, httpx.HTTPError) as exc:
+                if not repeat:
+                    self.storage.publish_failed(draft.id)
+                LOGGER.warning(
+                    "Publish callback failed for draft %s: %s", draft.id, type(exc).__name__
+                )
+                await self._answer_callback(
+                    query,
+                    "重发失败，请重试。" if repeat else "发布失败，请检查频道权限后重试。",
+                )
+                return
+
+            channel_ids = [item.message_id for item in sent]
+            if repeat:
+                self.storage.record_republication(draft.id, channel_ids, spoiler=publish_spoiler)
+            else:
+                self.storage.publish_succeeded(draft.id, channel_ids)
+
+            refreshed = self.storage.get_draft(draft.id)
+            await self._edit_callback_markup(
+                query,
+                self._build_preview_keyboard(refreshed, user_id, has_spoiler=has_spoiler),
+            )
+            if repeat:
+                await self._answer_callback(query, "已重发到频道。")
+            elif force_spoiler:
+                await self._answer_callback(query, "已加遮罩发布到频道。")
+            else:
+                await self._answer_callback(query, "已发布到频道。")
+
     async def _preview_status(
         self,
         update: Update,
@@ -769,6 +1216,50 @@ class FxT2TGBot:
             return
         await self._create_and_send(update, context, post, mode)
 
+    async def _send_new_draft(
+        self,
+        bot: Bot,
+        owner_id: int,
+        chat_id: int,
+        post: Post,
+        mode: DraftMode,
+        *,
+        silent: bool = False,
+        spoiler: bool = False,
+        other_posts: tuple[Post, ...] = (),
+        media_spoilers: tuple[bool, ...] = (),
+    ) -> bool:
+        draft = self.storage.create_draft(
+            owner_id,
+            post,
+            mode,
+            other_posts=other_posts,
+            media_spoilers=media_spoilers,
+        )
+        reply_markup = self._build_preview_keyboard(draft, owner_id, has_spoiler=spoiler)
+        try:
+            sent, cached_media = await send_draft(
+                bot,
+                chat_id,
+                draft,
+                silent=silent,
+                spoiler=spoiler,
+                local_bot_api=bool(self.config.bot_api_base),
+                reply_markup=reply_markup,
+            )
+        except (TelegramError, SendError, httpx.HTTPError) as exc:
+            self.storage.delete_pending_draft(draft.id)
+            LOGGER.warning("Preview failed for draft %s: %s", draft.id, type(exc).__name__)
+            return False
+        draft = self.storage.update_media(draft.id, cached_media)
+        self.storage.map_messages(
+            draft.id,
+            chat_id,
+            [item.message_id for item in sent],
+            spoiler=spoiler,
+        )
+        return True
+
     async def _create_and_send(
         self,
         update: Update,
@@ -780,34 +1271,19 @@ class FxT2TGBot:
         other_posts: tuple[Post, ...] = (),
         media_spoilers: tuple[bool, ...] = (),
     ) -> bool:
-        draft = self.storage.create_draft(
+        created = await self._send_new_draft(
+            context.bot,
             update.effective_user.id,
+            update.effective_chat.id,
             post,
             mode,
+            spoiler=spoiler,
             other_posts=other_posts,
             media_spoilers=media_spoilers,
         )
-        try:
-            sent, cached_media = await send_draft(
-                context.bot,
-                update.effective_chat.id,
-                draft,
-                spoiler=spoiler,
-                local_bot_api=bool(self.config.bot_api_base),
-            )
-        except (TelegramError, SendError, httpx.HTTPError) as exc:
-            self.storage.delete_pending_draft(draft.id)
-            LOGGER.warning("Preview failed for draft %s: %s", draft.id, type(exc).__name__)
+        if not created:
             await update.effective_message.reply_text("预览生成失败，媒体下载或 Telegram 上传没有成功。")
-            return False
-        draft = self.storage.update_media(draft.id, cached_media)
-        self.storage.map_messages(
-            draft.id,
-            update.effective_chat.id,
-            [item.message_id for item in sent],
-            spoiler=spoiler,
-        )
-        return True
+        return created
 
     async def post_init(self, application: Application) -> None:
         commands = [
@@ -998,19 +1474,16 @@ class FxT2TGBot:
                 pass
             return
 
-        draft = self.storage.create_draft(owner_id, post, mode)
-        try:
-            sent, cached_media = await send_draft(
-                bot,
-                owner_id,
-                draft,
-                silent=True,
-                spoiler=spoiler,
-                local_bot_api=bool(self.config.bot_api_base),
-            )
-        except (TelegramError, SendError, httpx.HTTPError) as exc:
-            self.storage.delete_pending_draft(draft.id)
-            LOGGER.warning("Ingest preview failed for draft %s: %s", draft.id, type(exc).__name__)
+        created = await self._send_new_draft(
+            bot,
+            owner_id,
+            owner_id,
+            post,
+            mode,
+            silent=True,
+            spoiler=spoiler,
+        )
+        if not created:
             try:
                 await bot.send_message(
                     owner_id,
@@ -1019,14 +1492,6 @@ class FxT2TGBot:
                 )
             except TelegramError:
                 pass
-            return
-        draft = self.storage.update_media(draft.id, cached_media)
-        self.storage.map_messages(
-            draft.id,
-            owner_id,
-            [item.message_id for item in sent],
-            spoiler=spoiler,
-        )
 
     async def post_shutdown(self, application: Application) -> None:
         if self._ingest_server is not None:
@@ -1056,6 +1521,7 @@ def build_application(config: Config) -> Application:
     )
     application.add_handler(MessageHandler(filters.UpdateType.GUEST_MESSAGE, service.guest_preview))
     application.add_handler(InlineQueryHandler(service.inline_preview))
+    application.add_handler(CallbackQueryHandler(service.handle_callback))
     application.add_handler(CommandHandler(["start", "help"], service.start))
     application.add_handler(CommandHandler("id", service.show_id))
     application.add_handler(CommandHandler(["allow", "revoke", "allowlist"], service.manage_access))
@@ -1084,6 +1550,6 @@ def main(argv: Sequence[str] | None = None) -> None:
     configure_logging(config.bot_token, config.ingest_token)
     application = build_application(config)
     application.run_polling(
-        allowed_updates=["message", "guest_message", "inline_query"],
+        allowed_updates=["message", "guest_message", "inline_query", "callback_query"],
         drop_pending_updates=False,
     )

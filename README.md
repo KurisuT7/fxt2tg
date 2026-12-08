@@ -113,6 +113,10 @@ sudo systemctl status fxt2tg.service
 
 ### Private chat commands
 
+Private previews include one-tap inline action buttons directly on single-media, text-only, and rich
+messages, and a silent companion control message immediately below native multi-message albums. All
+reply-based slash commands below remain supported.
+
 Available to `OWNER_ID` and allowlisted users:
 
 - Send a link or shorthand directly: generate a clean preview (`media + ❙ Source`).
