@@ -13,6 +13,7 @@ from fxt2tg.extractor import (
     original_photo_url,
     parse_pixiv_post,
     parse_post,
+    with_file_ids,
 )
 from fxt2tg.storage import Storage
 from fxt2tg.telegraph import TelegraphClient
@@ -271,6 +272,68 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(len(post.media), 2)
         self.assertEqual((post.media[0].width, post.media[0].height), (2048, 2720))
         self.assertEqual(post.media[0].referer, "https://www.pixiv.net/")
+        self.assertEqual(post.media[0].alt_text, "Artwork Title (1/2)")
+        self.assertEqual(post.media[1].alt_text, "Artwork Title (2/2)")
+
+    def test_parse_post_extracts_and_normalizes_alt_text(self) -> None:
+        payload = {
+            "code": 200,
+            "status": {
+                "id": "1000000000000000050",
+                "url": "https://x.com/user/status/1000000000000000050",
+                "text": "Accessible post",
+                "author": {"name": "User", "screen_name": "user"},
+                "media": {
+                    "all": [
+                        {
+                            "type": "photo",
+                            "url": "https://pbs.twimg.com/media/1.jpg",
+                            "altText": "  A   cat\non a windowsill  ",
+                        },
+                        {
+                            "type": "photo",
+                            "url": "https://pbs.twimg.com/media/2.jpg",
+                            "altText": "   \n\t  ",
+                        },
+                        {
+                            "type": "video",
+                            "url": "https://video.twimg.com/v.mp4",
+                            "ext_alt_text": "Ocean waves crashing",
+                        },
+                        {
+                            "type": "gif",
+                            "url": "https://video.twimg.com/tweet_video/g.mp4",
+                            "alt_text": "Waving mascot",
+                        },
+                    ]
+                },
+            },
+        }
+        post = parse_post(payload)
+        self.assertEqual(
+            [item.alt_text for item in post.media],
+            ["A cat on a windowsill", None, "Ocean waves crashing", "Waving mascot"],
+        )
+        cached = with_file_ids(post.media, ["f1", "f2", "f3", "f4"])
+        self.assertEqual(
+            [item.alt_text for item in cached],
+            ["A cat on a windowsill", None, "Ocean waves crashing", "Waving mascot"],
+        )
+
+    def test_parse_pixiv_post_sets_alt_text_for_single_page_and_untitled(self) -> None:
+        single = parse_pixiv_post(
+            "10000002",
+            {"error": False, "body": {"illustType": 0, "title": "  Single   Title  ", "userName": "Artist"}},
+            {"error": False, "body": [{"urls": {"original": "https://i.pximg.net/1.png"}}]},
+        )
+        self.assertEqual(single.media[0].alt_text, "Single Title")
+
+        untitled = parse_pixiv_post(
+            "10000003",
+            {"error": False, "body": {"illustType": 0, "title": "   ", "userName": "Artist"}},
+            {"error": False, "body": [{"urls": {"original": "https://i.pximg.net/1.png"}}]},
+        )
+        self.assertIsNone(untitled.media[0].alt_text)
 
     def test_parse_pixiv_post_rejects_ugoira(self) -> None:
         with self.assertRaisesRegex(ExtractError, "ugoira"):

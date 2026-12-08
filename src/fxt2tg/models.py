@@ -15,6 +15,7 @@ class MediaAsset:
     height: int | None = None
     file_id: str | None = None
     referer: str | None = None
+    alt_text: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -28,6 +29,7 @@ class MediaAsset:
             height=value.get("height"),
             file_id=value.get("file_id"),
             referer=value.get("referer"),
+            alt_text=value.get("alt_text"),
         )
 
 

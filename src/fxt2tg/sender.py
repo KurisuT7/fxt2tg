@@ -142,7 +142,11 @@ async def send_draft(
                 text_before, caption = combined_media_caption(posts, draft.mode)
             else:
                 before, caption = media_caption(draft.post, draft.mode)
-                text_before = text_messages(draft.post, include_source=False) if before else []
+                text_before = (
+                    text_messages(draft.post, include_source=False, mode=draft.mode)
+                    if before
+                    else []
+                )
             for chunk in text_before:
                 messages.append(
                     await bot.send_message(
@@ -212,6 +216,7 @@ async def send_draft(
                 item.height,
                 file_id,
                 item.referer,
+                item.alt_text,
             )
             for item, file_id in zip(media, file_ids, strict=True)
         )

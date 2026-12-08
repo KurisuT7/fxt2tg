@@ -793,6 +793,61 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("Author commentary", kwargs["text"])
 
+    async def test_cached_media_retains_alt_text_and_overflow_preserves_alt_text(self) -> None:
+        post_with_alt = Post(
+            "1234567890123456791",
+            "https://x.com/a/status/1234567890123456791",
+            "Post body",
+            "A",
+            "a",
+            (
+                MediaAsset(
+                    "photo",
+                    "https://pbs.twimg.com/a.jpg",
+                    file_id="input-file-id",
+                    alt_text="A red fox in snow",
+                ),
+            ),
+        )
+        bot = FakeBot()
+        _, cached = await send_draft(bot, 42, Draft(1, 42, post_with_alt, "clean", "pending"))
+        self.assertEqual(cached[0].file_id, "cached-photo")
+        self.assertEqual(cached[0].alt_text, "A red fox in snow")
+        self.assertIn("Alt: A red fox in snow", bot.calls[0][1]["caption"])
+
+        # Clean-mode alt-text overflow moves alt text to preceding message without leaking post body.
+        long_alt = "Description " * 120
+        clean_overflow = Post(
+            "1234567890123456792",
+            "https://x.com/a/status/1234567890123456792",
+            "Hidden clean body",
+            "A",
+            "a",
+            (
+                MediaAsset(
+                    "photo",
+                    "https://pbs.twimg.com/b.jpg",
+                    file_id="input-file-id",
+                    alt_text=long_alt,
+                ),
+            ),
+        )
+        bot = FakeBot()
+        _, cached = await send_draft(bot, 42, Draft(2, 42, clean_overflow, "clean", "pending"))
+        self.assertEqual([name for name, _ in bot.calls], ["message", "photo"])
+        self.assertIn("<blockquote expandable>Alt:", bot.calls[0][1]["text"])
+        self.assertNotIn("Hidden clean body", bot.calls[0][1]["text"])
+        self.assertIn("Source", bot.calls[1][1]["caption"])
+        self.assertEqual(cached[0].alt_text, long_alt)
+
+        # Text-mode overflow keeps both post body and alt text in preceding message.
+        bot = FakeBot()
+        await send_draft(bot, 42, Draft(3, 42, clean_overflow, "text", "pending"))
+        self.assertEqual([name for name, _ in bot.calls], ["message", "photo"])
+        self.assertIn("Hidden clean body", bot.calls[0][1]["text"])
+        self.assertIn("Alt:", bot.calls[0][1]["text"])
+        self.assertIn("Source", bot.calls[1][1]["caption"])
+
 
 if __name__ == "__main__":
     unittest.main()

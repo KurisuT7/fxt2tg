@@ -4,8 +4,10 @@ from fxt2tg.models import MediaAsset, Post
 from fxt2tg.render import (
     CAPTION_LIMIT,
     album_row_count,
+    combined_media_caption,
     combined_source_messages,
     combined_text_messages,
+    format_alt_text,
     media_caption,
     rich_message_blocks,
     should_use_slideshow,
@@ -217,6 +219,124 @@ class RenderTests(unittest.TestCase):
         seven_blocks = rich_message_blocks((seven,), "clean", seven_payloads)
         self.assertEqual(seven_blocks[0]["type"], "slideshow")
         self.assertEqual(len(seven_blocks[0]["blocks"]), 7)
+
+    def test_format_alt_text_handles_single_and_numbered_albums(self) -> None:
+        self.assertEqual(format_alt_text((MediaAsset("photo", "https://example.com/1.jpg"),)), "")
+        self.assertEqual(
+            format_alt_text((MediaAsset("photo", "https://example.com/1.jpg", alt_text="A cat"),)),
+            "Alt: A cat",
+        )
+        album = (
+            MediaAsset("photo", "https://example.com/1.jpg", alt_text="First photo"),
+            MediaAsset("photo", "https://example.com/2.jpg"),
+            MediaAsset("photo", "https://example.com/3.jpg", alt_text="Third photo"),
+        )
+        self.assertEqual(format_alt_text(album), "Alt:\n1. First photo\n3. Third photo")
+
+    def test_media_caption_includes_alt_text_folds_long_and_respects_limit(self) -> None:
+        described = Post(
+            "1",
+            "https://x.com/a/status/1",
+            "Hello world",
+            "A",
+            "a",
+            (MediaAsset("photo", "https://pbs.twimg.com/a.jpg", alt_text="A <cat> & dog"),),
+        )
+        before, caption = media_caption(described, "clean")
+        self.assertIsNone(before)
+        self.assertIn("Alt: A &lt;cat&gt; &amp; dog", caption)
+        self.assertNotIn("Hello world", caption)
+        self.assertLessEqual(len(caption), CAPTION_LIMIT)
+
+        before, caption = media_caption(described, "text")
+        self.assertIsNone(before)
+        self.assertIn("Hello world", caption)
+        self.assertIn("Alt: A &lt;cat&gt; &amp; dog", caption)
+        self.assertLessEqual(len(caption), CAPTION_LIMIT)
+
+        long_alt = "Detailed visual description " * 12
+        folded_post = Post(
+            "2",
+            "https://x.com/a/status/2",
+            "",
+            "A",
+            "a",
+            (MediaAsset("photo", "https://pbs.twimg.com/a.jpg", alt_text=long_alt),),
+        )
+        before, caption = media_caption(folded_post, "clean")
+        self.assertIsNone(before)
+        self.assertIn("<blockquote expandable>Alt:", caption)
+        self.assertLessEqual(len(caption), CAPTION_LIMIT)
+
+        overflow_post = Post(
+            "3",
+            "https://x.com/a/status/3",
+            "Body " * 120,
+            "A",
+            "a",
+            (MediaAsset("photo", "https://pbs.twimg.com/a.jpg", alt_text="Desc " * 120),),
+        )
+        before, caption = media_caption(overflow_post, "text")
+        self.assertIsNotNone(before)
+        assert before is not None
+        self.assertIn("Body", before)
+        self.assertIn("Alt:", before)
+        self.assertIn("Source", caption)
+        self.assertLessEqual(len(caption), CAPTION_LIMIT)
+
+    def test_combined_media_caption_and_rich_blocks_include_alt_text(self) -> None:
+        first = Post(
+            "1",
+            "https://x.com/a/status/1",
+            "First text",
+            "A",
+            "a",
+            (MediaAsset("photo", "https://pbs.twimg.com/1.jpg", alt_text="First alt"),),
+        )
+        second = Post(
+            "2",
+            "https://x.com/b/status/2",
+            "Second text",
+            "B",
+            "b",
+            (MediaAsset("photo", "https://pbs.twimg.com/2.jpg", alt_text="Second alt"),),
+        )
+
+        before_clean, caption_clean = combined_media_caption((first, second), "clean")
+        self.assertEqual(before_clean, [])
+        self.assertIn("Alt:\n1. First alt\n2. Second alt", caption_clean)
+        self.assertLessEqual(len(caption_clean), CAPTION_LIMIT)
+
+        before_text, caption_text = combined_media_caption((first, second), "text")
+        self.assertEqual(before_text, [])
+        self.assertIn("Alt: First alt", caption_text)
+        self.assertIn("Alt: Second alt", caption_text)
+        self.assertLessEqual(len(caption_text), CAPTION_LIMIT)
+
+        huge = Post(
+            "3",
+            "https://x.com/c/status/3",
+            "Text",
+            "C",
+            "c",
+            (MediaAsset("photo", "https://pbs.twimg.com/3.jpg", alt_text="Detail " * 200),),
+        )
+        overflow_before, overflow_caption = combined_media_caption((first, huge), "clean")
+        self.assertTrue(overflow_before)
+        self.assertEqual(overflow_caption, "")
+        self.assertIn("<blockquote expandable>Alt:", overflow_before[0])
+
+        short_blocks = rich_message_blocks((first,), "clean", [{"type": "photo", "media": "p1"}])
+        self.assertIn({"type": "paragraph", "text": "Alt: First alt"}, short_blocks)
+
+        long_blocks = rich_message_blocks((huge,), "clean", [{"type": "photo", "media": "p3"}])
+        self.assertTrue(
+            any(
+                block.get("type") == "expandable_blockquote"
+                and str(block.get("text", "")).startswith("Alt: Detail")
+                for block in long_blocks
+            )
+        )
 
 
 if __name__ == "__main__":

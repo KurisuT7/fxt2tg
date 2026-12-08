@@ -149,13 +149,30 @@ def _pick_article_video_url(info: dict[str, Any]) -> str | None:
     return _normalize_href(best.get("url"))
 
 
-def _media_node(media_obj: dict[str, Any], *, caption: str = "") -> dict[str, Any] | None:
+def _extract_media_alt(media_obj: dict[str, Any], info: dict[str, Any]) -> str:
+    for source in (info, media_obj):
+        for key in ("alt_text", "ext_alt_text", "altText"):
+            value = source.get(key)
+            if isinstance(value, str):
+                cleaned = " ".join(value.split())
+                if cleaned:
+                    return cleaned
+    return ""
+
+
+def _media_node(
+    media_obj: dict[str, Any],
+    *,
+    caption: str = "",
+    is_cover: bool = False,
+) -> dict[str, Any] | None:
     info = media_obj.get("media_info") if isinstance(media_obj.get("media_info"), dict) else media_obj
     if not isinstance(info, dict):
         return None
 
     typename = info.get("__typename")
     child: dict[str, Any] | None = None
+    is_video = False
     if typename == "ApiImage" or isinstance(info.get("original_img_url"), str):
         img_url = _normalize_href(info.get("original_img_url"))
         if img_url:
@@ -166,6 +183,7 @@ def _media_node(media_obj: dict[str, Any], *, caption: str = "") -> dict[str, An
         or "variants" in info
         or "video_info" in info
     ):
+        is_video = True
         video_url = _pick_article_video_url(info)
         if video_url:
             child = {"tag": "video", "attrs": {"src": video_url}}
@@ -177,10 +195,32 @@ def _media_node(media_obj: dict[str, Any], *, caption: str = "") -> dict[str, An
     if child is None:
         return None
 
-    children: list[Any] = [child]
     clean_caption = caption.strip()
-    if clean_caption:
-        children.append({"tag": "figcaption", "children": [clean_caption]})
+    alt_text = _extract_media_alt(media_obj, info)
+    if (
+        clean_caption
+        and alt_text
+        and " ".join(clean_caption.split()).casefold() != alt_text.casefold()
+    ):
+        description = f"{clean_caption} — {alt_text}"
+    else:
+        description = clean_caption or alt_text
+
+    if is_video:
+        if description:
+            figcaption_text = (
+                description
+                if description.casefold().startswith("video:")
+                else f"Video: {description}"
+            )
+        else:
+            figcaption_text = "Article cover video preview" if is_cover else "Video preview"
+    else:
+        figcaption_text = description or ("Article cover image" if is_cover else "")
+
+    children: list[Any] = [child]
+    if figcaption_text:
+        children.append({"tag": "figcaption", "children": [figcaption_text]})
     return {"tag": "figure", "children": children}
 
 
@@ -495,7 +535,7 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
     content = article.get("content") if isinstance(article.get("content"), dict) else {}
     blocks = content.get("blocks") if isinstance(content.get("blocks"), list) else []
     cover_media = article.get("cover_media") if isinstance(article.get("cover_media"), dict) else {}
-    cover_node = _media_node(cover_media) if cover_media else None
+    cover_node = _media_node(cover_media, is_cover=True) if cover_media else None
     raw_title = " ".join(str(article.get("title") or "").split())
     preview_text = " ".join(str(article.get("preview_text") or "").split())
 

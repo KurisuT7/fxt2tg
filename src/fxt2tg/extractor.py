@@ -84,6 +84,21 @@ def _positive_int(value: object) -> int | None:
     return None
 
 
+def _normalize_alt_text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = " ".join(value.split())
+    return normalized or None
+
+
+def _extract_alt_text(raw: dict[str, object]) -> str | None:
+    for key in ("altText", "ext_alt_text", "alt_text"):
+        normalized = _normalize_alt_text(raw.get(key))
+        if normalized is not None:
+            return normalized
+    return None
+
+
 def _best_video_url(item: dict[str, object]) -> str | None:
     formats = item.get("formats")
     candidates: list[dict[str, object]] = []
@@ -171,6 +186,7 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
         if not isinstance(raw, dict):
             continue
         media_type = raw.get("type")
+        alt_text = _extract_alt_text(raw)
         if media_type == "photo":
             url = raw.get("url")
             if isinstance(url, str) and url:
@@ -180,6 +196,7 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
                         original_photo_url(url),
                         _positive_int(raw.get("width")),
                         _positive_int(raw.get("height")),
+                        alt_text=alt_text,
                     )
                 )
         elif media_type in {"video", "gif"}:
@@ -191,6 +208,7 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
                         url,
                         _positive_int(raw.get("width")),
                         _positive_int(raw.get("height")),
+                        alt_text=alt_text,
                     )
                 )
 
@@ -233,7 +251,9 @@ def parse_pixiv_post(
     if detail.get("illustType") not in (0, 1):
         raise ExtractError("Pixiv returned an unsupported artwork type")
 
-    media: list[MediaAsset] = []
+    title = str(detail.get("title") or detail.get("illustTitle") or "").strip()
+    alt_title = _normalize_alt_text(title)
+    raw_media: list[tuple[str, int | None, int | None]] = []
     for raw in pages:
         if not isinstance(raw, dict):
             continue
@@ -242,19 +262,36 @@ def parse_pixiv_post(
             continue
         original = urls.get("original")
         if isinstance(original, str) and original:
-            media.append(
-                MediaAsset(
-                    "photo",
+            raw_media.append(
+                (
                     original,
                     _positive_int(raw.get("width")),
                     _positive_int(raw.get("height")),
-                    referer="https://www.pixiv.net/",
                 )
             )
-    if not media:
+    if not raw_media:
         raise ExtractError("Pixiv returned no downloadable images")
 
-    title = str(detail.get("title") or detail.get("illustTitle") or "").strip()
+    total_pages = len(raw_media)
+    media: list[MediaAsset] = []
+    for index, (original, width, height) in enumerate(raw_media, 1):
+        if alt_title is None:
+            page_alt = None
+        elif total_pages == 1:
+            page_alt = alt_title
+        else:
+            page_alt = f"{alt_title} ({index}/{total_pages})"
+        media.append(
+            MediaAsset(
+                "photo",
+                original,
+                width,
+                height,
+                referer="https://www.pixiv.net/",
+                alt_text=page_alt,
+            )
+        )
+
     description = _plain_text(detail.get("description") or detail.get("illustComment"))
     text = title
     if description and description != title:
@@ -345,6 +382,14 @@ class PixivClient:
 
 def with_file_ids(media: Iterable[MediaAsset], file_ids: Iterable[str]) -> tuple[MediaAsset, ...]:
     return tuple(
-        MediaAsset(item.kind, item.url, item.width, item.height, file_id, item.referer)
+        MediaAsset(
+            item.kind,
+            item.url,
+            item.width,
+            item.height,
+            file_id,
+            item.referer,
+            item.alt_text,
+        )
         for item, file_id in zip(media, file_ids, strict=True)
     )

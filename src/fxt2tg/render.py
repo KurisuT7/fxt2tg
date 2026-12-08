@@ -33,6 +33,28 @@ def text_body(text: str, *, fold: bool | None = None) -> str:
     return f"<blockquote expandable>{body}</blockquote>" if fold else body
 
 
+def format_alt_text(media: Sequence[MediaAsset]) -> str:
+    entries = [
+        (index, " ".join(item.alt_text.split()))
+        for index, item in enumerate(media, 1)
+        if item.alt_text and item.alt_text.strip()
+    ]
+    if not entries:
+        return ""
+    if len(media) == 1:
+        return f"Alt: {entries[0][1]}"
+    lines = ["Alt:"]
+    lines.extend(f"{index}. {text}" for index, text in entries)
+    return "\n".join(lines)
+
+
+def alt_text_block(media: Sequence[MediaAsset], *, fold: bool | None = None) -> str:
+    raw = format_alt_text(media)
+    if not raw:
+        return ""
+    return text_body(raw, fold=fold)
+
+
 def article_title_and_note(post: Post) -> tuple[str, str]:
     title, _, note = post.text.partition("\n\n")
     title = title.strip() or post.author_name or post.author_handle or "Article"
@@ -80,6 +102,22 @@ def text_messages(
             rendered.append("\n\n".join(parts))
         return rendered
 
+    raw_alt = format_alt_text(post.media)
+    alt_blocks = (
+        [text_body(chunk, fold=is_long_text(raw_alt)) for chunk in split_message(raw_alt, 3500)]
+        if raw_alt
+        else []
+    )
+    if post.media and (mode == "clean" or (not post.text and alt_blocks)):
+        rendered = list(alt_blocks)
+        if include_source:
+            source = source_link(post)
+            if rendered and len(rendered[-1]) + 2 + len(source) <= MESSAGE_LIMIT:
+                rendered[-1] = f"{rendered[-1]}\n\n{source}"
+            else:
+                rendered.append(source)
+        return rendered
+
     chunks = split_message(post.text, 3500) if post.text else [""]
     fold = is_long_text(post.text)
     rendered = []
@@ -89,18 +127,34 @@ def text_messages(
             parts.append(author_line(post))
         if chunk:
             parts.append(text_body(chunk, fold=fold))
-        if include_source and index == len(chunks) - 1:
-            parts.append(source_link(post))
         rendered.append("\n\n".join(parts))
+    if alt_blocks:
+        if len(alt_blocks) == 1 and rendered and len(rendered[-1]) + 2 + len(alt_blocks[0]) <= MESSAGE_LIMIT:
+            rendered[-1] = f"{rendered[-1]}\n\n{alt_blocks[0]}"
+        else:
+            rendered.extend(alt_blocks)
+    if include_source:
+        source = source_link(post)
+        if rendered and len(rendered[-1]) + 2 + len(source) <= MESSAGE_LIMIT:
+            rendered[-1] = f"{rendered[-1]}\n\n{source}"
+        else:
+            rendered.append(source)
     return rendered
 
 
 def media_caption(post: Post, mode: DraftMode) -> tuple[str | None, str]:
     source = source_link(post)
-    if mode == "clean" or not post.text:
+    alt = alt_text_block(post.media)
+    parts: list[str] = []
+    if mode == "text" and post.text:
+        parts.append(author_line(post))
+        parts.append(text_body(post.text))
+    if alt:
+        parts.append(alt)
+    if not parts:
         return None, source
 
-    body = f"{author_line(post)}\n\n{text_body(post.text)}"
+    body = "\n\n".join(parts)
     full = f"{body}\n\n{source}"
     if len(full) <= CAPTION_LIMIT:
         return None, full
@@ -123,8 +177,20 @@ def combined_text_messages(posts: tuple[Post, ...]) -> list[str]:
 
 
 def combined_source_messages(posts: tuple[Post, ...]) -> list[str]:
+    all_media = tuple(asset for post in posts for asset in post.media)
+    raw_alt = format_alt_text(all_media)
     messages: list[str] = []
     current = ""
+    if raw_alt:
+        alt_fold = is_long_text(raw_alt)
+        for chunk in split_message(raw_alt, 3500):
+            block = text_body(chunk, fold=alt_fold)
+            if current and len(current) + 2 + len(block) > MESSAGE_LIMIT:
+                messages.append(current)
+                current = ""
+            current = f"{current}\n\n{block}" if current else block
+
+    sources_started = False
     for post in posts:
         if post.article_url:
             title, _ = article_title_and_note(post)
@@ -134,10 +200,13 @@ def combined_source_messages(posts: tuple[Post, ...]) -> list[str]:
             )
         else:
             block = source_link(post)
-        if current and len(current) + 1 + len(block) > MESSAGE_LIMIT:
+        separator = "\n\n" if current and not sources_started else "\n"
+        if current and len(current) + len(separator) + len(block) > MESSAGE_LIMIT:
             messages.append(current)
             current = ""
-        current = f"{current}\n{block}" if current else block
+            separator = ""
+        current = f"{current}{separator}{block}" if current else block
+        sources_started = True
     if current:
         messages.append(current)
     return messages
@@ -343,6 +412,9 @@ def rich_message_blocks(
         if mode == "text" and post.text:
             blocks.append(_rich_author_block(post, index, numbered=len(posts) > 1))
             _append_rich_text_blocks(blocks, post.text)
+        alt = format_alt_text(post.media)
+        if alt:
+            _append_rich_text_blocks(blocks, alt)
         blocks.append(
             {"type": "paragraph", "text": {"type": "url", "text": "❙ Source", "url": post.source_url}}
         )

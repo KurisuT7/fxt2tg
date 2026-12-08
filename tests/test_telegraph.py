@@ -7,7 +7,7 @@ from urllib.parse import parse_qs
 import httpx
 
 from fxt2tg.storage import Storage
-from fxt2tg.telegraph import TelegraphClient, parse_article
+from fxt2tg.telegraph import TelegraphClient, _media_node, parse_article
 
 _ALLOWED_TAGS = {
     "a",
@@ -293,7 +293,13 @@ class ParseArticleTests(unittest.TestCase):
         )
         self.assertEqual(
             parsed.nodes[0],
-            {"tag": "figure", "children": [{"tag": "img", "attrs": {"src": "https://pbs.twimg.com/media/cover.jpg"}}]},
+            {
+                "tag": "figure",
+                "children": [
+                    {"tag": "img", "attrs": {"src": "https://pbs.twimg.com/media/cover.jpg"}},
+                    {"tag": "figcaption", "children": ["Article cover image"]},
+                ],
+            },
         )
         self.assertEqual(parsed.nodes[1], {"tag": "h3", "children": ["Section One"]})
         self.assertEqual(parsed.nodes[2], {"tag": "h4", "children": ["Subhead"]})
@@ -344,7 +350,13 @@ class ParseArticleTests(unittest.TestCase):
         )
         self.assertEqual(
             parsed.nodes[10],
-            {"tag": "figure", "children": [{"tag": "video", "attrs": {"src": "https://video/high.mp4"}}]},
+            {
+                "tag": "figure",
+                "children": [
+                    {"tag": "video", "attrs": {"src": "https://video/high.mp4"}},
+                    {"tag": "figcaption", "children": ["Video preview"]},
+                ],
+            },
         )
         self.assertEqual(parsed.nodes[11], {"tag": "pre", "children": ["print('hi')"]})
         self.assertEqual(
@@ -380,9 +392,145 @@ class ParseArticleTests(unittest.TestCase):
         }
         parsed = parse_article(status)
         assert parsed is not None
+        _assert_valid_telegraph_nodes(self, parsed.nodes)
         self.assertEqual(
             parsed.nodes[0],
-            {"tag": "figure", "children": [{"tag": "img", "attrs": {"src": "https://pbs.twimg.com/poster.jpg"}}]},
+            {
+                "tag": "figure",
+                "children": [
+                    {"tag": "img", "attrs": {"src": "https://pbs.twimg.com/poster.jpg"}},
+                    {"tag": "figcaption", "children": ["Article cover video preview"]},
+                ],
+            },
+        )
+
+    def test_media_node_emits_valid_figcaptions_for_alt_text_captions_and_videos(self) -> None:
+        img_with_alt = _media_node(
+            {
+                "media_info": {
+                    "__typename": "ApiImage",
+                    "original_img_url": "https://pbs.twimg.com/media/a.jpg",
+                    "alt_text": "  Sunset   over   hills  ",
+                }
+            }
+        )
+        assert img_with_alt is not None
+        _assert_valid_telegraph_nodes(self, [img_with_alt])
+        self.assertEqual(
+            img_with_alt,
+            {
+                "tag": "figure",
+                "children": [
+                    {"tag": "img", "attrs": {"src": "https://pbs.twimg.com/media/a.jpg"}},
+                    {"tag": "figcaption", "children": ["Sunset over hills"]},
+                ],
+            },
+        )
+
+        img_caption_and_alt = _media_node(
+            {
+                "altText": "Diagram of data flow",
+                "media_info": {
+                    "__typename": "ApiImage",
+                    "original_img_url": "https://pbs.twimg.com/media/b.jpg",
+                },
+            },
+            caption="Figure 1",
+        )
+        assert img_caption_and_alt is not None
+        _assert_valid_telegraph_nodes(self, [img_caption_and_alt])
+        self.assertEqual(
+            img_caption_and_alt["children"][1],
+            {"tag": "figcaption", "children": ["Figure 1 — Diagram of data flow"]},
+        )
+
+        img_same_caption_and_alt = _media_node(
+            {
+                "media_info": {
+                    "__typename": "ApiImage",
+                    "original_img_url": "https://pbs.twimg.com/media/c.jpg",
+                    "ext_alt_text": "Same text",
+                }
+            },
+            caption="Same text",
+        )
+        assert img_same_caption_and_alt is not None
+        _assert_valid_telegraph_nodes(self, [img_same_caption_and_alt])
+        self.assertEqual(
+            img_same_caption_and_alt["children"][1],
+            {"tag": "figcaption", "children": ["Same text"]},
+        )
+
+        video_with_desc = _media_node(
+            {
+                "media_info": {
+                    "__typename": "ApiVideo",
+                    "altText": "Rocket launch",
+                    "variants": [{"content_type": "video/mp4", "bitrate": 800, "url": "https://video/a.mp4"}],
+                }
+            }
+        )
+        assert video_with_desc is not None
+        _assert_valid_telegraph_nodes(self, [video_with_desc])
+        self.assertEqual(
+            video_with_desc["children"][1],
+            {"tag": "figcaption", "children": ["Video: Rocket launch"]},
+        )
+
+        poster_with_desc = _media_node(
+            {
+                "media_info": {
+                    "__typename": "ApiVideo",
+                    "media_url_https": "https://pbs.twimg.com/poster.jpg",
+                    "ext_alt_text": "Demo clip",
+                    "variants": [{"url": "https://video/stream.m3u8"}],
+                }
+            }
+        )
+        assert poster_with_desc is not None
+        _assert_valid_telegraph_nodes(self, [poster_with_desc])
+        self.assertEqual(
+            poster_with_desc,
+            {
+                "tag": "figure",
+                "children": [
+                    {"tag": "img", "attrs": {"src": "https://pbs.twimg.com/poster.jpg"}},
+                    {"tag": "figcaption", "children": ["Video: Demo clip"]},
+                ],
+            },
+        )
+
+        poster_without_desc = _media_node(
+            {
+                "media_info": {
+                    "__typename": "ApiVideo",
+                    "media_url_https": "https://pbs.twimg.com/poster.jpg",
+                    "variants": [{"url": "https://video/stream.m3u8"}],
+                }
+            }
+        )
+        assert poster_without_desc is not None
+        _assert_valid_telegraph_nodes(self, [poster_without_desc])
+        self.assertEqual(
+            poster_without_desc["children"][1],
+            {"tag": "figcaption", "children": ["Video preview"]},
+        )
+
+        cover_with_alt = _media_node(
+            {
+                "media_info": {
+                    "__typename": "ApiImage",
+                    "original_img_url": "https://pbs.twimg.com/media/cover.jpg",
+                    "altText": "Painted skyline banner",
+                }
+            },
+            is_cover=True,
+        )
+        assert cover_with_alt is not None
+        _assert_valid_telegraph_nodes(self, [cover_with_alt])
+        self.assertEqual(
+            cover_with_alt["children"][1],
+            {"tag": "figcaption", "children": ["Painted skyline banner"]},
         )
 
 

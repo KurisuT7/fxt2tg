@@ -281,6 +281,51 @@ class StorageTests(unittest.TestCase):
         finally:
             legacy.close()
 
+    def test_media_alt_text_round_trips_and_loads_legacy_json_without_alt_text(self) -> None:
+        asset = MediaAsset(
+            "photo",
+            "https://pbs.twimg.com/a.jpg",
+            800,
+            600,
+            file_id="file-1",
+            alt_text="Mountain lake at sunrise",
+        )
+        self.assertEqual(MediaAsset.from_dict(asset.to_dict()), asset)
+
+        legacy_dict = {
+            "kind": "photo",
+            "url": "https://pbs.twimg.com/legacy.jpg",
+            "width": 640,
+            "height": 480,
+            "file_id": "legacy-id",
+            "referer": None,
+        }
+        loaded_legacy = MediaAsset.from_dict(legacy_dict)
+        self.assertIsNone(loaded_legacy.alt_text)
+
+        post_with_alt = Post(
+            "1234567890123456790",
+            "https://x.com/a/status/1234567890123456790",
+            "caption",
+            "A",
+            "a",
+            (asset,),
+        )
+        draft = self.storage.create_draft(42, post_with_alt, "clean")
+        self.storage.close()
+        self.storage = Storage(Path(self.temp.name) / "db.sqlite3")
+        reloaded = self.storage.get_draft(draft.id)
+        self.assertEqual(reloaded.post.media[0].alt_text, "Mountain lake at sunrise")
+
+        # Simulate a legacy SQLite row whose media_json lacks the alt_text key.
+        self.storage._connection.execute(
+            "UPDATE drafts SET media_json = ? WHERE id = ?",
+            ('[{"kind": "photo", "url": "https://pbs.twimg.com/old.jpg", "width": 100, "height": 100}]', draft.id),
+        )
+        self.storage._connection.commit()
+        legacy_loaded = self.storage.get_draft(draft.id)
+        self.assertIsNone(legacy_loaded.post.media[0].alt_text)
+
 
 if __name__ == "__main__":
     unittest.main()
