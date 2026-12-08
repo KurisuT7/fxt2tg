@@ -12,7 +12,7 @@ from telegram.error import BadRequest
 from fxt2tg import __version__
 from fxt2tg.app import FxT2TGBot, build_application, main
 from fxt2tg.config import Config
-from fxt2tg.extractor import UnsupportedContentError
+from fxt2tg.extractor import PostReference, UnsupportedContentError
 from fxt2tg.models import MediaAsset, Post
 from fxt2tg.sender import SendError
 
@@ -1073,6 +1073,142 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     await service.telegraph.close()
                     service.storage.close()
 
+
+    async def test_create_and_send_failure_rolls_back_draft_and_replies(self) -> None:
+        update, message = self.update_for(42, self.post.source_url)
+        context = SimpleNamespace(bot=object())
+        send = AsyncMock(side_effect=SendError("upload failed"))
+
+        with (
+            patch("fxt2tg.app.send_draft", send),
+            self.assertLogs("fxt2tg", level="WARNING") as logs,
+        ):
+            created = await self.service._create_and_send(update, context, self.post, "clean")
+
+        self.assertFalse(created)
+        failed_draft = send.await_args.args[2]
+        send.assert_awaited_once_with(
+            context.bot, 42, failed_draft, spoiler=False, local_bot_api=False
+        )
+        with self.assertRaises(KeyError):
+            self.service.storage.get_draft(failed_draft.id)
+        message.reply_text.assert_awaited_once_with(
+            "预览生成失败，媒体下载或 Telegram 上传没有成功。"
+        )
+        self.assertTrue(
+            any(
+                f"Preview failed for draft {failed_draft.id}: SendError" in line
+                for line in logs.output
+            )
+        )
+
+    async def test_combine_keeps_selection_when_create_and_send_fails(self) -> None:
+        other_post = replace(
+            self.post,
+            status_id="9876543210987654321",
+            source_url="https://x.com/a/status/9876543210987654321",
+        )
+        other_draft = self.service.storage.create_draft(42, other_post, "clean")
+        self.service.storage.set_combine_selection(
+            42, [(self.draft, (False,)), (other_draft, (False,))]
+        )
+        update, message = self.update_for(42, "/combine")
+        send = AsyncMock(side_effect=SendError("upload failed"))
+
+        with (
+            patch("fxt2tg.app.send_draft", send),
+            self.assertLogs("fxt2tg", level="WARNING"),
+        ):
+            await self.service.combine(update, SimpleNamespace(bot=object()))
+
+        failed_draft = send.await_args.args[2]
+        with self.assertRaises(KeyError):
+            self.service.storage.get_draft(failed_draft.id)
+        self.assertEqual(
+            [item.id for item, _ in self.service.storage.get_combine_selection(42)],
+            [self.draft.id, other_draft.id],
+        )
+        message.reply_text.assert_awaited_once_with(
+            "预览生成失败，媒体下载或 Telegram 上传没有成功。"
+        )
+
+    async def test_ingest_to_owner_failure_rolls_back_draft_and_notifies_silently(self) -> None:
+        bot = AsyncMock()
+        reference = PostReference("x", self.post.status_id)
+        send = AsyncMock(side_effect=httpx.ConnectError("network error"))
+
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch("fxt2tg.app.send_draft", send),
+            self.assertLogs("fxt2tg", level="WARNING") as logs,
+        ):
+            await self.service.ingest_to_owner(bot, reference, mode="text", spoiler=True)
+
+        failed_draft = send.await_args.args[2]
+        send.assert_awaited_once_with(
+            bot, 42, failed_draft, spoiler=True, local_bot_api=False, silent=True
+        )
+        with self.assertRaises(KeyError):
+            self.service.storage.get_draft(failed_draft.id)
+        bot.send_message.assert_awaited_once_with(
+            42,
+            "预览生成失败，媒体下载或 Telegram 上传没有成功。",
+            disable_notification=True,
+        )
+        self.assertTrue(
+            any(
+                f"Ingest preview failed for draft {failed_draft.id}: ConnectError" in line
+                for line in logs.output
+            )
+        )
+
+    async def test_ingest_to_owner_failure_swallows_telegram_error_on_notice(self) -> None:
+        bot = AsyncMock()
+        bot.send_message.side_effect = BadRequest("chat not found")
+        reference = PostReference("x", self.post.status_id)
+        send = AsyncMock(side_effect=SendError("upload failed"))
+
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch("fxt2tg.app.send_draft", send),
+            self.assertLogs("fxt2tg", level="WARNING"),
+        ):
+            await self.service.ingest_to_owner(bot, reference)
+
+        failed_draft = send.await_args.args[2]
+        with self.assertRaises(KeyError):
+            self.service.storage.get_draft(failed_draft.id)
+        bot.send_message.assert_awaited_once_with(
+            42,
+            "预览生成失败，媒体下载或 Telegram 上传没有成功。",
+            disable_notification=True,
+        )
+
+    async def test_spoiler_failure_keeps_existing_draft_and_replies(self) -> None:
+        update, message = self.update_for(42, "/spoiler", SimpleNamespace(message_id=100))
+        context = SimpleNamespace(bot=object())
+        send = AsyncMock(side_effect=BadRequest("failed to send"))
+
+        with (
+            patch("fxt2tg.app.send_draft", send),
+            self.assertLogs("fxt2tg", level="WARNING") as logs,
+        ):
+            await self.service.spoiler(update, context)
+
+        send.assert_awaited_once_with(
+            context.bot, 42, self.draft, spoiler=True, local_bot_api=False
+        )
+        self.assertEqual(self.service.storage.get_draft(self.draft.id).id, self.draft.id)
+        self.assertEqual(self.service.storage.find_by_message(42, 100).id, self.draft.id)
+        message.reply_text.assert_awaited_once_with(
+            "遮罩预览生成失败，媒体下载或 Telegram 上传没有成功。"
+        )
+        self.assertTrue(
+            any(
+                f"Spoiler preview failed for draft {self.draft.id}: BadRequest" in line
+                for line in logs.output
+            )
+        )
 
     def test_cli_version_exits_cleanly_without_env(self) -> None:
         import io

@@ -652,25 +652,14 @@ class FxT2TGBot:
             await message.reply_text("这条预览没有媒体，无法添加遮罩。")
             return
 
-        try:
-            sent, cached_media = await send_draft(
-                context.bot,
-                message.chat_id,
-                draft,
-                spoiler=True,
-                local_bot_api=bool(self.config.bot_api_base),
-            )
-        except (TelegramError, SendError, httpx.HTTPError) as exc:
-            LOGGER.warning(
-                "Spoiler preview failed for draft %s: %s", draft.id, type(exc).__name__
-            )
+        if not await self._send_and_persist_draft(
+            context.bot,
+            message.chat_id,
+            draft,
+            spoiler=True,
+            failure_label="Spoiler preview",
+        ):
             await message.reply_text("遮罩预览生成失败，媒体下载或 Telegram 上传没有成功。")
-            return
-
-        draft = self.storage.update_media(draft.id, cached_media)
-        self.storage.map_messages(
-            draft.id, message.chat_id, [item.message_id for item in sent], spoiler=True
-        )
 
     async def _publish(
         self,
@@ -769,6 +758,72 @@ class FxT2TGBot:
             return
         await self._create_and_send(update, context, post, mode)
 
+    async def _send_and_persist_draft(
+        self,
+        bot: Bot,
+        chat_id: int,
+        draft: Draft,
+        *,
+        spoiler: bool = False,
+        silent: bool = False,
+        rollback_on_failure: bool = False,
+        failure_label: str = "Preview",
+    ) -> bool:
+        send_kwargs: dict[str, bool] = {
+            "spoiler": spoiler,
+            "local_bot_api": bool(self.config.bot_api_base),
+        }
+        if silent:
+            send_kwargs["silent"] = True
+        try:
+            sent, cached_media = await send_draft(bot, chat_id, draft, **send_kwargs)
+        except (TelegramError, SendError, httpx.HTTPError) as exc:
+            if rollback_on_failure:
+                self.storage.delete_pending_draft(draft.id)
+            LOGGER.warning(
+                "%s failed for draft %s: %s", failure_label, draft.id, type(exc).__name__
+            )
+            return False
+        self.storage.update_media(draft.id, cached_media)
+        self.storage.map_messages(
+            draft.id,
+            chat_id,
+            [item.message_id for item in sent],
+            spoiler=spoiler,
+        )
+        return True
+
+    async def _create_and_deliver_draft(
+        self,
+        bot: Bot,
+        owner_id: int,
+        chat_id: int,
+        post: Post,
+        mode: DraftMode,
+        *,
+        spoiler: bool = False,
+        silent: bool = False,
+        other_posts: tuple[Post, ...] = (),
+        media_spoilers: tuple[bool, ...] = (),
+        failure_label: str = "Preview",
+    ) -> bool:
+        draft = self.storage.create_draft(
+            owner_id,
+            post,
+            mode,
+            other_posts=other_posts,
+            media_spoilers=media_spoilers,
+        )
+        return await self._send_and_persist_draft(
+            bot,
+            chat_id,
+            draft,
+            spoiler=spoiler,
+            silent=silent,
+            rollback_on_failure=True,
+            failure_label=failure_label,
+        )
+
     async def _create_and_send(
         self,
         update: Update,
@@ -780,34 +835,20 @@ class FxT2TGBot:
         other_posts: tuple[Post, ...] = (),
         media_spoilers: tuple[bool, ...] = (),
     ) -> bool:
-        draft = self.storage.create_draft(
+        delivered = await self._create_and_deliver_draft(
+            context.bot,
             update.effective_user.id,
+            update.effective_chat.id,
             post,
             mode,
+            spoiler=spoiler,
             other_posts=other_posts,
             media_spoilers=media_spoilers,
+            failure_label="Preview",
         )
-        try:
-            sent, cached_media = await send_draft(
-                context.bot,
-                update.effective_chat.id,
-                draft,
-                spoiler=spoiler,
-                local_bot_api=bool(self.config.bot_api_base),
-            )
-        except (TelegramError, SendError, httpx.HTTPError) as exc:
-            self.storage.delete_pending_draft(draft.id)
-            LOGGER.warning("Preview failed for draft %s: %s", draft.id, type(exc).__name__)
+        if not delivered:
             await update.effective_message.reply_text("预览生成失败，媒体下载或 Telegram 上传没有成功。")
-            return False
-        draft = self.storage.update_media(draft.id, cached_media)
-        self.storage.map_messages(
-            draft.id,
-            update.effective_chat.id,
-            [item.message_id for item in sent],
-            spoiler=spoiler,
-        )
-        return True
+        return delivered
 
     async def post_init(self, application: Application) -> None:
         commands = [
@@ -998,19 +1039,16 @@ class FxT2TGBot:
                 pass
             return
 
-        draft = self.storage.create_draft(owner_id, post, mode)
-        try:
-            sent, cached_media = await send_draft(
-                bot,
-                owner_id,
-                draft,
-                silent=True,
-                spoiler=spoiler,
-                local_bot_api=bool(self.config.bot_api_base),
-            )
-        except (TelegramError, SendError, httpx.HTTPError) as exc:
-            self.storage.delete_pending_draft(draft.id)
-            LOGGER.warning("Ingest preview failed for draft %s: %s", draft.id, type(exc).__name__)
+        if not await self._create_and_deliver_draft(
+            bot,
+            owner_id,
+            owner_id,
+            post,
+            mode,
+            spoiler=spoiler,
+            silent=True,
+            failure_label="Ingest preview",
+        ):
             try:
                 await bot.send_message(
                     owner_id,
@@ -1019,14 +1057,6 @@ class FxT2TGBot:
                 )
             except TelegramError:
                 pass
-            return
-        draft = self.storage.update_media(draft.id, cached_media)
-        self.storage.map_messages(
-            draft.id,
-            owner_id,
-            [item.message_id for item in sent],
-            spoiler=spoiler,
-        )
 
     async def post_shutdown(self, application: Application) -> None:
         if self._ingest_server is not None:
