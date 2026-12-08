@@ -31,8 +31,10 @@
 
 ## Validation
 
+- Install dev dependencies: `python -m pip install -e ".[dev]"`
 - Lint: `ruff check src tests`
 - Unit tests: `PYTHONPATH=src python -m unittest discover -s tests`
+- Dependency audit: `pip-audit --strict --vulnerability-service osv`
 - Packaging (when `pyproject.toml`, entry points, or included files change):
   `python -m build && python -m twine check dist/*`
 - Keep `README.md`, `README.zh-CN.md`, `docs/`, and `shortcuts/` synchronized whenever user-facing
