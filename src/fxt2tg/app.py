@@ -7,8 +7,10 @@ import json
 import logging
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
+from html import escape
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -26,7 +28,7 @@ from telegram import (
     Message,
     Update,
 )
-from telegram.constants import ParseMode
+from telegram.constants import ChatAction, ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
@@ -64,6 +66,64 @@ from .storage import Storage
 from .telegraph import TelegraphClient
 
 LOGGER = logging.getLogger("fxt2tg")
+CHAT_ACTION_INTERVAL = 4.0
+
+
+def _channel_post_url(channel_username: str, message_id: int) -> str | None:
+    if channel_username.startswith("@"):
+        username = channel_username.removeprefix("@")
+        return f"https://t.me/{username}/{message_id}" if username else None
+    if channel_username.startswith("-100"):
+        internal_id = channel_username.removeprefix("-100")
+        return f"https://t.me/c/{internal_id}/{message_id}" if internal_id.isdigit() else None
+    return None
+
+
+def _draft_chat_action(draft: Draft) -> ChatAction:
+    media = tuple(asset for post in draft.posts for asset in post.media)
+    if not media:
+        return ChatAction.TYPING
+    if any(asset.kind in {"video", "animation"} for asset in media):
+        return ChatAction.UPLOAD_VIDEO
+    return ChatAction.UPLOAD_PHOTO
+
+
+@asynccontextmanager
+async def _chat_action(
+    bot: Bot,
+    chat_id: int | str,
+    action: str,
+    *,
+    interval: float | None = None,
+) -> AsyncIterator[None]:
+    send_action = getattr(bot, "send_chat_action", None)
+    if not callable(send_action):
+        yield
+        return
+
+    delay = CHAT_ACTION_INTERVAL if interval is None else interval
+
+    async def _heartbeat() -> None:
+        while True:
+            try:
+                await send_action(chat_id=chat_id, action=action)
+            except Exception as exc:
+                LOGGER.debug(
+                    "Chat action %s failed for chat %s: %s",
+                    action,
+                    chat_id,
+                    type(exc).__name__,
+                )
+            await asyncio.sleep(delay)
+
+    task = asyncio.create_task(_heartbeat())
+    try:
+        await asyncio.sleep(0)
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 class RedactingFormatter(logging.Formatter):
@@ -653,13 +713,14 @@ class FxT2TGBot:
             return
 
         try:
-            sent, cached_media = await send_draft(
-                context.bot,
-                message.chat_id,
-                draft,
-                spoiler=True,
-                local_bot_api=bool(self.config.bot_api_base),
-            )
+            async with _chat_action(context.bot, message.chat_id, _draft_chat_action(draft)):
+                sent, cached_media = await send_draft(
+                    context.bot,
+                    message.chat_id,
+                    draft,
+                    spoiler=True,
+                    local_bot_api=bool(self.config.bot_api_base),
+                )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             LOGGER.warning(
                 "Spoiler preview failed for draft %s: %s", draft.id, type(exc).__name__
@@ -710,14 +771,15 @@ class FxT2TGBot:
         has_spoiler = spoiler or self.replied_preview_has_spoiler(message, draft)
 
         try:
-            sent, _ = await send_draft(
-                context.bot,
-                self.config.channel_username,
-                draft,
-                silent=True,
-                spoiler=has_spoiler,
-                local_bot_api=bool(self.config.bot_api_base),
-            )
+            async with _chat_action(context.bot, message.chat_id, _draft_chat_action(draft)):
+                sent, _ = await send_draft(
+                    context.bot,
+                    self.config.channel_username,
+                    draft,
+                    silent=True,
+                    spoiler=has_spoiler,
+                    local_bot_api=bool(self.config.bot_api_base),
+                )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             if not repeat:
                 self.storage.publish_failed(draft.id)
@@ -735,6 +797,29 @@ class FxT2TGBot:
         else:
             self.storage.publish_succeeded(draft.id, channel_ids)
 
+        label = "已重发到频道" if repeat else "已发布到频道"
+        post_url = (
+            _channel_post_url(self.config.channel_username, channel_ids[0])
+            if channel_ids
+            else None
+        )
+        confirmation = (
+            f'{label}：<a href="{escape(post_url, quote=True)}">查看消息</a>'
+            if post_url
+            else f"{label}。"
+        )
+        try:
+            await message.reply_text(
+                confirmation,
+                parse_mode=ParseMode.HTML,
+                disable_notification=True,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except TelegramError as exc:
+            LOGGER.warning(
+                "Publish confirmation failed for draft %s: %s", draft.id, type(exc).__name__
+            )
+
     async def _preview_status(
         self,
         update: Update,
@@ -748,7 +833,8 @@ class FxT2TGBot:
             return
         try:
             client = self.fx if reference.provider == "x" else self.pixiv
-            post = await client.get_post(reference.post_id)
+            async with _chat_action(context.bot, update.effective_chat.id, ChatAction.TYPING):
+                post = await client.get_post(reference.post_id)
         except UnsupportedContentError as exc:
             LOGGER.info(
                 "Unsupported content for %s:%s: %s",
@@ -788,13 +874,16 @@ class FxT2TGBot:
             media_spoilers=media_spoilers,
         )
         try:
-            sent, cached_media = await send_draft(
-                context.bot,
-                update.effective_chat.id,
-                draft,
-                spoiler=spoiler,
-                local_bot_api=bool(self.config.bot_api_base),
-            )
+            async with _chat_action(
+                context.bot, update.effective_chat.id, _draft_chat_action(draft)
+            ):
+                sent, cached_media = await send_draft(
+                    context.bot,
+                    update.effective_chat.id,
+                    draft,
+                    spoiler=spoiler,
+                    local_bot_api=bool(self.config.bot_api_base),
+                )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
             LOGGER.warning("Preview failed for draft %s: %s", draft.id, type(exc).__name__)

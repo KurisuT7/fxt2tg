@@ -75,7 +75,8 @@ fxt2tg
 
 The bot uses Telegram long polling and requires no inbound public port. Send an X post link in a
 private chat with the bot: it replies with the extracted media and a `❙ Source` link. Reply to that
-preview with `/publish` to post it silently to `CHANNEL_USERNAME`.
+preview with `/publish` to post it silently to `CHANNEL_USERNAME` and receive a silent confirmation
+reply with a direct link to the channel post.
 
 ### 3. Deploy with systemd (Linux)
 
@@ -131,10 +132,12 @@ Available to `OWNER_ID` only:
 - Reply `/pick <index>` to a multi-media preview (1-based): create a standalone preview from that
   single item.
 - Reply `/publish` to a preview: post it silently to the channel, preserving any spoiler masks on
-  the replied preview.
-- Reply `/publish_spoiler` to a preview: post it silently with media spoilers applied.
+  the replied preview, and reply silently in private chat with a direct link to the channel post.
+- Reply `/publish_spoiler` to a preview: post it silently with media spoilers applied and reply
+  silently in private chat with a direct link to the channel post.
 - Reply `/republish` to a previously published preview: explicitly post it to the channel again
-  (for example, after deleting the earlier channel message manually).
+  (for example, after deleting the earlier channel message manually) and reply silently in private
+  chat with a direct link to the new channel post.
 - `/allow <user_id>`, `/revoke <user_id>`, `/allowlist`: manage preview access by numeric user ID.
 
 ### Guest Mode and Inline Mode

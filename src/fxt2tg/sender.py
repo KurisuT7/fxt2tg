@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import tempfile
 from contextlib import AsyncExitStack, ExitStack, suppress
 from html import escape
@@ -33,6 +34,7 @@ MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 LOCAL_MAX_VIDEO_BYTES = 2_000_000_000
 ALBUM_LIMIT = 10
 RICH_MEDIA_LIMIT = 50
+MAX_CONCURRENT_DOWNLOADS = 4
 
 
 class SendError(RuntimeError):
@@ -155,8 +157,9 @@ async def send_draft(
                 )
 
         async with AsyncExitStack() as stack:
-            paths: list[Path] | None = None
-            if not all(item.file_id for item in media):
+            paths: list[Path | None] | None = None
+            missing = [(index, asset) for index, asset in enumerate(media) if not asset.file_id]
+            if missing:
                 client = await stack.enter_async_context(
                     httpx.AsyncClient(
                         timeout=httpx.Timeout(90.0),
@@ -165,11 +168,27 @@ async def send_draft(
                     )
                 )
                 temp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="fxt2tg-"))
-                paths = []
-                for index, asset in enumerate(media):
+                paths = [None] * len(media)
+                semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+
+                async def download_item(index: int, asset: MediaAsset) -> None:
                     path = Path(temp_dir) / f"media-{index}{_temporary_suffix(asset)}"
-                    await _download(client, asset, path, local_bot_api=local_bot_api)
-                    paths.append(path)
+                    async with semaphore:
+                        await _download(client, asset, path, local_bot_api=local_bot_api)
+                    paths[index] = path
+
+                tasks = [
+                    asyncio.create_task(download_item(index, asset))
+                    for index, asset in missing
+                ]
+                try:
+                    await asyncio.gather(*tasks)
+                except BaseException:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
             if rich:
                 file_ids = []
                 for offset in range(0, len(media), RICH_MEDIA_LIMIT):
@@ -229,7 +248,7 @@ async def _send_rich(
     posts: tuple[Post, ...],
     mode: DraftMode,
     media: tuple[MediaAsset, ...],
-    paths: list[Path] | None,
+    paths: list[Path | None] | None,
     *,
     silent: bool,
     media_spoilers: tuple[bool, ...],
@@ -241,7 +260,7 @@ async def _send_rich(
         for index, asset in enumerate(media):
             if asset.file_id:
                 value = asset.file_id
-            elif paths is not None:
+            elif paths is not None and paths[index] is not None:
                 # Uploaded as a separate multipart field and referenced from the block.
                 name = f"media{index}"
                 file = stack.enter_context(paths[index].open("rb"))
@@ -289,7 +308,7 @@ async def _send_media(
     chat_id: int | str,
     media: tuple[MediaAsset, ...],
     caption: str,
-    paths: list[Path] | None,
+    paths: list[Path | None] | None,
     *,
     silent: bool,
     spoiler: bool,
@@ -358,7 +377,7 @@ async def _send_media(
             value: object
             if asset.file_id:
                 value = asset.file_id
-            elif paths is not None:
+            elif paths is not None and paths[index] is not None:
                 file = stack.enter_context(paths[index].open("rb"))
                 value = InputFile(file, attach=len(media) > 1, read_file_handle=False)
             else:

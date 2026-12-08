@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import unittest
@@ -11,7 +12,13 @@ from telegram import InputFile, LinkPreviewOptions
 from telegram.request._requestparameter import RequestParameter
 
 from fxt2tg.models import Draft, MediaAsset, Post
-from fxt2tg.sender import SendError, _download, _send_media, send_draft
+from fxt2tg.sender import (
+    MAX_CONCURRENT_DOWNLOADS,
+    SendError,
+    _download,
+    _send_media,
+    send_draft,
+)
 
 
 class FakeBot:
@@ -105,6 +112,9 @@ class FakeBot:
 
     async def delete_message(self, **kwargs):
         self.calls.append(("delete", kwargs))
+
+    async def send_chat_action(self, **kwargs):
+        self.calls.append(("chat_action", kwargs))
 
 
 def draft(mode="clean", text="#tag") -> Draft:
@@ -792,6 +802,145 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             LinkPreviewOptions(url="https://telegra.ph/Example-Article-Title-01-01"),
         )
         self.assertIn("Author commentary", kwargs["text"])
+
+    async def test_mixed_cached_and_uncached_media_downloads_only_uncached_items(self) -> None:
+        requested_urls: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requested_urls.append(str(request.url))
+            return httpx.Response(200, content=b"downloaded-bytes")
+
+        transport = httpx.MockTransport(handler)
+        original = httpx.AsyncClient
+
+        def client(**kwargs):
+            return original(transport=transport, **kwargs)
+
+        # Native media group path (_send_media): 1st and 3rd cached, 2nd uncached
+        base = draft()
+        album_post = replace(
+            base.post,
+            media=(
+                MediaAsset("photo", "https://pbs.twimg.com/cached-0.jpg", file_id="file-0"),
+                MediaAsset("photo", "https://pbs.twimg.com/uncached-1.jpg"),
+                MediaAsset("photo", "https://pbs.twimg.com/cached-2.jpg", file_id="file-2"),
+            ),
+        )
+        bot = FakeBot()
+        with patch("fxt2tg.sender.httpx.AsyncClient", client):
+            _, cached = await send_draft(bot, 42, replace(base, post=album_post))
+
+        self.assertEqual(requested_urls, ["https://pbs.twimg.com/uncached-1.jpg"])
+        self.assertEqual([name for name, _ in bot.calls], ["media_group"])
+        album_items = bot.calls[0][1]["media"]
+        self.assertEqual(album_items[0].media, "file-0")
+        self.assertIsInstance(album_items[1].media, InputFile)
+        self.assertEqual(album_items[2].media, "file-2")
+        self.assertEqual(len(cached), 3)
+
+        # Rich message path (_send_rich): cached photo + uncached animation + cached photo
+        requested_urls.clear()
+        rich_post = replace(
+            base.post,
+            media=(
+                MediaAsset("photo", "https://pbs.twimg.com/cached-a.jpg", file_id="rich-file-a"),
+                MediaAsset("animation", "https://video.twimg.com/uncached-b.mp4", 320, 240),
+                MediaAsset("photo", "https://pbs.twimg.com/cached-c.jpg", file_id="rich-file-c"),
+            ),
+        )
+        bot = FakeBot()
+        with patch("fxt2tg.sender.httpx.AsyncClient", client):
+            _, cached = await send_draft(bot, 42, replace(base, post=rich_post))
+
+        self.assertEqual(requested_urls, ["https://video.twimg.com/uncached-b.mp4"])
+        self.assertEqual([name for name, _ in bot.calls], ["rich"])
+        api_kwargs = bot.calls[0][1]
+        blocks = api_kwargs["rich_message"]["blocks"]
+        self.assertEqual(blocks[0]["photo"]["media"], "rich-file-a")
+        self.assertEqual(blocks[1]["animation"]["media"], "attach://media1")
+        self.assertEqual(blocks[2]["photo"]["media"], "rich-file-c")
+        self.assertNotIn("media0", api_kwargs)
+        self.assertIn("media1", api_kwargs)
+        self.assertNotIn("media2", api_kwargs)
+        self.assertEqual([item.file_id for item in cached], ["rich-1", "rich-2", "rich-3"])
+
+    async def test_uncached_media_downloads_concurrently_with_bounded_limit(self) -> None:
+        in_flight = 0
+        max_in_flight = 0
+        started = 0
+        batch_ready = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, max_in_flight, started
+            in_flight += 1
+            started += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            if started >= MAX_CONCURRENT_DOWNLOADS:
+                batch_ready.set()
+            try:
+                await asyncio.wait_for(batch_ready.wait(), timeout=1.0)
+                await asyncio.sleep(0.01)
+                return httpx.Response(200, content=b"img")
+            finally:
+                in_flight -= 1
+
+        transport = httpx.MockTransport(handler)
+        original = httpx.AsyncClient
+
+        def client(**kwargs):
+            return original(transport=transport, **kwargs)
+
+        base = draft()
+        assets = tuple(
+            MediaAsset("photo", f"https://i.pximg.net/{index}.jpg", 900, 1200)
+            for index in range(MAX_CONCURRENT_DOWNLOADS + 2)
+        )
+        bot = FakeBot()
+        with patch("fxt2tg.sender.httpx.AsyncClient", client):
+            _, cached = await send_draft(
+                bot, 42, replace(base, post=replace(base.post, media=assets))
+            )
+
+        self.assertGreater(max_in_flight, 1)
+        self.assertLessEqual(max_in_flight, MAX_CONCURRENT_DOWNLOADS)
+        self.assertEqual(len(cached), len(assets))
+
+    async def test_concurrent_download_failure_propagates_error_and_cancels_siblings(self) -> None:
+        sibling_cancelled = False
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal sibling_cancelled
+            if request.url.path.endswith("/oversize.mp4"):
+                return httpx.Response(200, headers={"content-length": str(51 * 1024 * 1024)})
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                sibling_cancelled = True
+                raise
+            return httpx.Response(200, content=b"ok")
+
+        transport = httpx.MockTransport(handler)
+        original = httpx.AsyncClient
+
+        def client(**kwargs):
+            return original(transport=transport, **kwargs)
+
+        base = draft()
+        post = replace(
+            base.post,
+            media=(
+                MediaAsset("photo", "https://pbs.twimg.com/slow.jpg"),
+                MediaAsset("video", "https://video.twimg.com/oversize.mp4"),
+            ),
+        )
+        bot = FakeBot()
+        with (
+            patch("fxt2tg.sender.httpx.AsyncClient", client),
+            self.assertRaisesRegex(SendError, "50 MB"),
+        ):
+            await send_draft(bot, 42, replace(base, post=post))
+
+        self.assertTrue(sibling_cancelled)
 
 
 if __name__ == "__main__":

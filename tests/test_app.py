@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from dataclasses import replace
@@ -6,7 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
-from telegram import Update
+from telegram import LinkPreviewOptions, Update
+from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest
 
 from fxt2tg import __version__
@@ -383,7 +385,12 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             bot, "@channel", self.draft, silent=True, spoiler=False, local_bot_api=False
         )
         self.assertEqual(self.service.storage.published_for_status(self.post.status_id).id, self.draft.id)
-        message.reply_text.assert_not_awaited()
+        message.reply_text.assert_awaited_once_with(
+            '已发布到频道：<a href="https://t.me/channel/900">查看消息</a>',
+            parse_mode=ParseMode.HTML,
+            disable_notification=True,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
 
     async def test_publish_preserves_replied_spoiler_preview(self) -> None:
         preview, _ = self.update_for(42, "/spoiler", SimpleNamespace(message_id=100))
@@ -407,7 +414,12 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             bot, "@channel", self.draft, silent=True, spoiler=True, local_bot_api=False
         )
         self.assertEqual(self.service.storage.published_for_status(self.post.status_id).id, self.draft.id)
-        message.reply_text.assert_not_awaited()
+        message.reply_text.assert_awaited_once_with(
+            '已发布到频道：<a href="https://t.me/channel/900">查看消息</a>',
+            parse_mode=ParseMode.HTML,
+            disable_notification=True,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
 
     async def test_text_preview_keeps_spoiler_from_replied_preview(self) -> None:
         update, message = self.update_for(
@@ -469,7 +481,12 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             spoiler=True,
             local_bot_api=False,
         )
-        retry_message.reply_text.assert_not_awaited()
+        retry_message.reply_text.assert_awaited_once_with(
+            '已重发到频道：<a href="https://t.me/channel/901">查看消息</a>',
+            parse_mode=ParseMode.HTML,
+            disable_notification=True,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
         self.assertEqual(self.service.storage.get_draft(self.draft.id).published_message_ids, (900,))
         rows = self.service.storage._connection.execute(
             "SELECT draft_id, channel_message_ids, has_spoiler FROM republications"
@@ -1084,6 +1101,275 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(buf.getvalue().strip(), __version__)
+
+    async def test_publish_spoiler_and_numeric_channel_confirmation_links(self) -> None:
+        update, message = self.update_for(42, "/publish_spoiler", SimpleNamespace(message_id=100))
+        bot = AsyncMock()
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=912)], self.post.media)),
+        ):
+            await self.service.publish_spoiler(update, SimpleNamespace(bot=bot))
+        message.reply_text.assert_awaited_once_with(
+            '已发布到频道：<a href="https://t.me/channel/912">查看消息</a>',
+            parse_mode=ParseMode.HTML,
+            disable_notification=True,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+        bot.send_chat_action.assert_awaited_with(chat_id=42, action=ChatAction.UPLOAD_PHOTO)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            numeric_service = FxT2TGBot(
+                Config(
+                    bot_token="123:token",
+                    owner_id=42,
+                    channel_username="-1001234567890",
+                    data_dir=Path(temp_dir),
+                    fx_api_base="https://api.fxtwitter.com",
+                )
+            )
+            try:
+                draft = numeric_service.storage.create_draft(42, self.post, "clean")
+                numeric_service.storage.map_messages(draft.id, 42, [100])
+                num_update, num_message = self.update_for(
+                    42, "/publish", SimpleNamespace(message_id=100)
+                )
+                with patch(
+                    "fxt2tg.app.send_draft",
+                    AsyncMock(return_value=([SimpleNamespace(message_id=456)], self.post.media)),
+                ):
+                    await numeric_service.publish(num_update, SimpleNamespace(bot=AsyncMock()))
+                num_message.reply_text.assert_awaited_once_with(
+                    '已发布到频道：<a href="https://t.me/c/1234567890/456">查看消息</a>',
+                    parse_mode=ParseMode.HTML,
+                    disable_notification=True,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+            finally:
+                await numeric_service.fx.close()
+                await numeric_service.pixiv.close()
+                await numeric_service.telegraph.close()
+                numeric_service.storage.close()
+
+    async def test_failed_publish_sends_error_without_confirmation(self) -> None:
+        update, message = self.update_for(42, "/publish", SimpleNamespace(message_id=100))
+        with patch("fxt2tg.app.send_draft", AsyncMock(side_effect=SendError("boom"))):
+            await self.service.publish(update, SimpleNamespace(bot=AsyncMock()))
+        message.reply_text.assert_awaited_once_with(
+            "发布失败，频道权限或媒体上传可能有问题；没有记录为已发布，可以重试。"
+        )
+        self.assertIsNone(self.service.storage.published_for_status(self.post.status_id))
+
+    async def test_private_handlers_emit_phase_matched_chat_actions(self) -> None:
+        video_post = replace(
+            self.post,
+            media=(MediaAsset("video", "https://video.twimg.com/v.mp4", file_id="cached-video"),),
+        )
+        text_post = replace(self.post, media=())
+
+        # preview_link: typing during extraction, then upload_video during send_draft
+        bot = AsyncMock()
+        update, _ = self.update_for(42, video_post.source_url)
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=video_post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=201)], video_post.media)),
+            ),
+        ):
+            await self.service.preview_link(update, SimpleNamespace(bot=bot))
+        self.assertEqual(
+            [call.kwargs for call in bot.send_chat_action.await_args_list],
+            [
+                {"chat_id": 42, "action": ChatAction.TYPING},
+                {"chat_id": 42, "action": ChatAction.UPLOAD_VIDEO},
+            ],
+        )
+
+        # text_preview on text-only post: typing during both extraction and send
+        bot = AsyncMock()
+        update, _ = self.update_for(42, f"/text {text_post.source_url}")
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=text_post)),
+            patch("fxt2tg.app.send_draft", AsyncMock(return_value=([SimpleNamespace(message_id=202)], ()))),
+        ):
+            await self.service.text_preview(
+                update, SimpleNamespace(bot=bot, args=[text_post.source_url])
+            )
+        self.assertEqual(
+            [call.kwargs for call in bot.send_chat_action.await_args_list],
+            [
+                {"chat_id": 42, "action": ChatAction.TYPING},
+                {"chat_id": 42, "action": ChatAction.TYPING},
+            ],
+        )
+
+        # pick: upload_video when picking a video item
+        multi_post = replace(
+            self.post,
+            media=(
+                MediaAsset("photo", "https://pbs.twimg.com/a.jpg", file_id="p1"),
+                MediaAsset("video", "https://video.twimg.com/b.mp4", file_id="v2"),
+            ),
+        )
+        multi_draft = self.service.storage.create_draft(42, multi_post, "clean")
+        self.service.storage.map_messages(multi_draft.id, 42, [300, 301])
+        bot = AsyncMock()
+        pick_update, _ = self.update_for(42, "/pick 2", SimpleNamespace(message_id=300))
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=302)], (multi_post.media[1],))),
+        ):
+            await self.service.pick(pick_update, SimpleNamespace(bot=bot, args=["2"]))
+        self.assertEqual(
+            [call.kwargs for call in bot.send_chat_action.await_args_list],
+            [{"chat_id": 42, "action": ChatAction.UPLOAD_VIDEO}],
+        )
+
+        # spoiler: upload_photo for photo draft
+        bot = AsyncMock()
+        spoiler_update, _ = self.update_for(42, "/spoiler", SimpleNamespace(message_id=100))
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=303)], self.post.media)),
+        ):
+            await self.service.spoiler(spoiler_update, SimpleNamespace(bot=bot))
+        self.assertEqual(
+            [call.kwargs for call in bot.send_chat_action.await_args_list],
+            [{"chat_id": 42, "action": ChatAction.UPLOAD_PHOTO}],
+        )
+
+        # combine: upload_photo when finalizing two photo drafts
+        second_post = replace(
+            self.post,
+            status_id="987654321",
+            source_url="https://x.com/b/status/987654321",
+        )
+        second_draft = self.service.storage.create_draft(42, second_post, "clean")
+        self.service.storage.map_messages(second_draft.id, 42, [310])
+        bot = AsyncMock()
+        for msg_id in (100, 310):
+            sel_update, _ = self.update_for(42, "/combine", SimpleNamespace(message_id=msg_id))
+            await self.service.combine(sel_update, SimpleNamespace(bot=bot))
+        finish_update, _ = self.update_for(42, "/combine")
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(
+                return_value=(
+                    [SimpleNamespace(message_id=311), SimpleNamespace(message_id=312)],
+                    (*self.post.media, *second_post.media),
+                )
+            ),
+        ):
+            await self.service.combine(finish_update, SimpleNamespace(bot=bot))
+        self.assertEqual(
+            [call.kwargs for call in bot.send_chat_action.await_args_list],
+            [{"chat_id": 42, "action": ChatAction.UPLOAD_PHOTO}],
+        )
+
+    async def test_chat_action_heartbeat_refreshes_and_cancels_cleanly(self) -> None:
+        bot = AsyncMock()
+
+        async def slow_extract(_status_id: str) -> Post:
+            await asyncio.sleep(0.035)
+            return self.post
+
+        async def failing_send(*_args, **_kwargs):
+            await asyncio.sleep(0.025)
+            raise SendError("upload failed")
+
+        update, message = self.update_for(42, self.post.source_url)
+        with (
+            patch("fxt2tg.app.CHAT_ACTION_INTERVAL", 0.01),
+            patch.object(self.service.fx, "get_post", side_effect=slow_extract),
+            patch("fxt2tg.app.send_draft", side_effect=failing_send),
+        ):
+            await self.service.preview_link(update, SimpleNamespace(bot=bot))
+
+        actions = [call.kwargs["action"] for call in bot.send_chat_action.await_args_list]
+        self.assertGreaterEqual(actions.count(ChatAction.TYPING), 2)
+        self.assertGreaterEqual(actions.count(ChatAction.UPLOAD_PHOTO), 2)
+        count_after_return = bot.send_chat_action.await_count
+        await asyncio.sleep(0.03)
+        self.assertEqual(bot.send_chat_action.await_count, count_after_return)
+        message.reply_text.assert_awaited_once_with("预览生成失败，媒体下载或 Telegram 上传没有成功。")
+
+    async def test_chat_action_errors_are_suppressed(self) -> None:
+        bot = AsyncMock()
+        bot.send_chat_action.side_effect = BadRequest("chat action failed")
+
+        update, message = self.update_for(42, "/publish", SimpleNamespace(message_id=100))
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=920)], self.post.media)),
+        ):
+            await self.service.publish(update, SimpleNamespace(bot=bot))
+
+        bot.send_chat_action.assert_awaited()
+        self.assertEqual(
+            self.service.storage.published_for_status(self.post.status_id).id, self.draft.id
+        )
+        message.reply_text.assert_awaited_once_with(
+            '已发布到频道：<a href="https://t.me/channel/920">查看消息</a>',
+            parse_mode=ParseMode.HTML,
+            disable_notification=True,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+
+    async def test_guest_inline_and_ingest_do_not_emit_chat_actions(self) -> None:
+        guest_bot = AsyncMock(username="testbot")
+        guest_msg = SimpleNamespace(
+            guest_query_id="guest-no-action",
+            from_user=SimpleNamespace(id=42),
+            sender_chat=None,
+            text=f"@testbot {self.post.source_url}",
+            caption=None,
+            reply_to_message=None,
+        )
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=401)], self.post.media)),
+            ),
+        ):
+            await self.service.guest_preview(
+                SimpleNamespace(guest_message=guest_msg), SimpleNamespace(bot=guest_bot)
+            )
+        guest_bot.send_chat_action.assert_not_awaited()
+
+        inline_bot = AsyncMock()
+        inline_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query=self.post.source_url,
+            answer=AsyncMock(),
+        )
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=402)], self.post.media)),
+            ),
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=inline_bot)
+            )
+        inline_bot.send_chat_action.assert_not_awaited()
+
+        ingest_bot = AsyncMock()
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=403)], self.post.media)),
+            ),
+        ):
+            from fxt2tg.extractor import PostReference
+
+            await self.service.ingest_to_owner(
+                ingest_bot, PostReference("x", self.post.status_id)
+            )
+        ingest_bot.send_chat_action.assert_not_awaited()
 
 
 if __name__ == "__main__":
