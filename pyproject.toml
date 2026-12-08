@@ -31,6 +31,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "build>=1.2,<2",
+    "mypy>=1.15,<3",
     "ruff>=0.9,<1",
     "twine>=6,<8",
 ]
@@ -44,6 +45,12 @@ Issues = "https://github.com/KurisuT7/fxt2tg/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+fxt2tg = ["py.typed"]
+
+[tool.mypy]
+python_version = "3.11"
 
 [tool.ruff]
 target-version = "py311"

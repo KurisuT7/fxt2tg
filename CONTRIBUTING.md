@@ -10,6 +10,7 @@ python3 -m venv .venv
 . .venv/bin/activate             # Windows PowerShell: .venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"
 ruff check src tests
+mypy src
 python -m unittest discover -s tests
 python -m build
 python -m twine check dist/*

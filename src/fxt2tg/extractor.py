@@ -56,14 +56,15 @@ def extract_status_id(text: str) -> str | None:
 
 
 def extract_post_reference(text: str) -> PostReference | None:
+    provider_patterns: tuple[tuple[Literal["x", "pixiv"], re.Pattern[str]], ...] = (
+        ("x", _STATUS_RE),
+        ("x", _SHORT_STATUS_RE),
+        ("pixiv", _PIXIV_ARTWORK_RE),
+        ("pixiv", _SHORT_PIXIV_RE),
+    )
     matches = [
         (match.start(), PostReference(provider, match.group(1)))
-        for provider, pattern in (
-            ("x", _STATUS_RE),
-            ("x", _SHORT_STATUS_RE),
-            ("pixiv", _PIXIV_ARTWORK_RE),
-            ("pixiv", _SHORT_PIXIV_RE),
-        )
+        for provider, pattern in provider_patterns
         if (match := pattern.search(text)) is not None
     ]
     return min(matches, key=lambda item: item[0])[1] if matches else None
@@ -146,7 +147,8 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
     if not status_id or not source_url:
         raise ExtractError("FxTwitter returned an incomplete post")
 
-    author = status.get("author") if isinstance(status.get("author"), dict) else {}
+    raw_author = status.get("author")
+    author = raw_author if isinstance(raw_author, dict) else {}
     article = parse_article(status)
     if article is not None and article_url:
         extra = _typed_links(article.extra_text, status.get("raw_text")).strip()

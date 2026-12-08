@@ -220,7 +220,10 @@ class Storage:
                 mode,
             ),
         )
-        draft_id = int(cursor.lastrowid)
+        lastrowid = cursor.lastrowid
+        if lastrowid is None:
+            raise RuntimeError("Failed to create draft")
+        draft_id = int(lastrowid)
         self._connection.executemany(
             "INSERT INTO draft_sources (draft_id, status_id) VALUES (?, ?)",
             [(draft_id, item.status_id) for item in posts],

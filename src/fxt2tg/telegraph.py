@@ -225,14 +225,16 @@ def _collect_inline_links(
             end = max(0, min(offset + length, text_len))
             if start >= end:
                 continue
-            edata = entity.get("data") if isinstance(entity.get("data"), dict) else {}
+            raw_edata = entity.get("data")
+            edata = raw_edata if isinstance(raw_edata, dict) else {}
             href = _normalize_href(edata.get("url") or edata.get("href"))
             if href:
                 span = _LinkSpan(start, end, href)
                 if not _overlaps(span, links):
                     links.append(span)
 
-    data = block.get("data") if isinstance(block.get("data"), dict) else {}
+    raw_data = block.get("data")
+    data = raw_data if isinstance(raw_data, dict) else {}
     data_specs = (
         ("urls", lambda item: _normalize_href(item.get("url") or item.get("text"), allow_bare_domain=True)),
         (
@@ -342,12 +344,12 @@ def _render_inline(
     if not text:
         return []
     boundaries = {0, len(text)}
-    for span in style_spans:
-        boundaries.add(span.start)
-        boundaries.add(span.end)
-    for span in link_spans:
-        boundaries.add(span.start)
-        boundaries.add(span.end)
+    for style_span in style_spans:
+        boundaries.add(style_span.start)
+        boundaries.add(style_span.end)
+    for link_span in link_spans:
+        boundaries.add(link_span.start)
+        boundaries.add(link_span.end)
     points = sorted(boundaries)
 
     children: list[Any] = []
@@ -415,16 +417,21 @@ def _entity_block_nodes(
     if not isinstance(raw_ranges, list):
         return nodes, consumed_ranges
 
+    def _entity_offset(item: dict[str, Any]) -> int:
+        offset = item.get("offset")
+        return offset if isinstance(offset, int) else 0
+
     ordered = sorted(
         (item for item in raw_ranges if isinstance(item, dict)),
-        key=lambda item: item.get("offset") if isinstance(item.get("offset"), int) else 0,
+        key=_entity_offset,
     )
     for er in ordered:
         entity = entity_map.get(str(er.get("key")))
         if not isinstance(entity, dict):
             continue
         etype = str(entity.get("type") or "").upper()
-        edata = entity.get("data") if isinstance(entity.get("data"), dict) else {}
+        raw_edata = entity.get("data")
+        edata = raw_edata if isinstance(raw_edata, dict) else {}
         offset = er.get("offset")
         length = er.get("length")
         if isinstance(offset, int) and isinstance(length, int) and length > 0:
@@ -492,9 +499,12 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
     if not isinstance(article, dict) or not article:
         return None
 
-    content = article.get("content") if isinstance(article.get("content"), dict) else {}
-    blocks = content.get("blocks") if isinstance(content.get("blocks"), list) else []
-    cover_media = article.get("cover_media") if isinstance(article.get("cover_media"), dict) else {}
+    raw_content = article.get("content")
+    content = raw_content if isinstance(raw_content, dict) else {}
+    raw_blocks = content.get("blocks")
+    blocks = raw_blocks if isinstance(raw_blocks, list) else []
+    raw_cover = article.get("cover_media")
+    cover_media = raw_cover if isinstance(raw_cover, dict) else {}
     cover_node = _media_node(cover_media) if cover_media else None
     raw_title = " ".join(str(article.get("title") or "").split())
     preview_text = " ".join(str(article.get("preview_text") or "").split())
@@ -502,7 +512,8 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
     if not raw_title and not blocks and cover_node is None and not preview_text:
         return None
 
-    author = status.get("author") if isinstance(status.get("author"), dict) else {}
+    raw_author = status.get("author")
+    author = raw_author if isinstance(raw_author, dict) else {}
     author_handle = str(author.get("screen_name") or "").strip().lstrip("@")
     author_name = str(author.get("name") or author_handle or "X").strip()
     author_url = f"https://x.com/{author_handle}" if author_handle else None

@@ -9,6 +9,7 @@ import re
 import time
 from collections.abc import Sequence
 from dataclasses import replace
+from typing import cast
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -21,6 +22,7 @@ from telegram import (
     InlineQueryResultCachedMpeg4Gif,
     InlineQueryResultCachedPhoto,
     InlineQueryResultCachedVideo,
+    InputMessageContent,
     InputTextMessageContent,
     LinkPreviewOptions,
     Message,
@@ -159,7 +161,10 @@ class FxT2TGBot:
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self.reject_if_needed(update):
             return
-        await update.effective_message.reply_text(
+        message = update.effective_message
+        if message is None:
+            return
+        await message.reply_text(
             "发送 X 或 Pixiv 作品链接生成干净预览。\n\n"
             "/text <链接>：生成带原帖文字的预览\n"
             "/text：回复预览后生成带文字版\n"
@@ -178,7 +183,12 @@ class FxT2TGBot:
         )
 
     async def show_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if update.effective_chat and update.effective_chat.type == "private" and update.effective_user:
+        if (
+            update.effective_chat
+            and update.effective_chat.type == "private"
+            and update.effective_user
+            and update.effective_message
+        ):
             await update.effective_message.reply_text(f"你的 Telegram 用户 ID：{update.effective_user.id}")
 
     async def guest_preview(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -194,6 +204,7 @@ class FxT2TGBot:
         mode: DraftMode = "text" if re.search(r"(?<!\S)t(?!\S)", query, re.I) else "clean"
 
         user = message.from_user
+        result: InlineQueryResult
         if (
             user is None
             or message.sender_chat is not None
@@ -423,19 +434,22 @@ class FxT2TGBot:
         text_before, caption = media_caption(post, mode)
         if len(media) == 1 and not spoiler and text_before is None:
             item = media[0]
+            file_id = item.file_id
+            if not file_id:
+                raise SendError("Guest media has no reusable Telegram file IDs")
             if item.kind == "photo":
                 return InlineQueryResultCachedPhoto(
-                    id=post.status_id, photo_file_id=item.file_id,
+                    id=post.status_id, photo_file_id=file_id,
                     caption=caption, parse_mode=ParseMode.HTML,
                 )
             if item.kind == "video":
                 return InlineQueryResultCachedVideo(
-                    id=post.status_id, video_file_id=item.file_id,
+                    id=post.status_id, video_file_id=file_id,
                     title=post.author_name or "视频预览",
                     caption=caption, parse_mode=ParseMode.HTML,
                 )
             return InlineQueryResultCachedMpeg4Gif(
-                id=post.status_id, mpeg4_file_id=item.file_id,
+                id=post.status_id, mpeg4_file_id=file_id,
                 caption=caption, parse_mode=ParseMode.HTML,
             )
 
@@ -452,7 +466,7 @@ class FxT2TGBot:
             id=post.status_id,
             title=post.author_name or "作品预览",
             # PTB 22.8 supports guest queries but does not model Bot API 10.3 rich content.
-            input_message_content={"rich_message": {"blocks": blocks}},
+            input_message_content=cast(InputMessageContent, {"rich_message": {"blocks": blocks}}),
         )
 
     async def manage_access(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -460,6 +474,8 @@ class FxT2TGBot:
             return
 
         message = update.effective_message
+        if message is None or not message.text:
+            return
         command = message.text.split()[0].split("@", 1)[0].lower()
         if command == "/allowlist":
             users = self.storage.allowed_users()
@@ -469,15 +485,16 @@ class FxT2TGBot:
             )
             return
 
+        args = context.args or []
         if (
-            len(context.args) != 1
-            or not context.args[0].isascii()
-            or not context.args[0].isdigit()
-            or len(context.args[0]) > 19
+            len(args) != 1
+            or not args[0].isascii()
+            or not args[0].isdigit()
+            or len(args[0]) > 19
         ):
             await message.reply_text(f"用法：{command} <Telegram 用户 ID>。对方可向 bot 发送 /id 查看。")
             return
-        user_id = int(context.args[0])
+        user_id = int(args[0])
         if user_id <= 0 or user_id > 2**63 - 1:
             await message.reply_text("请输入有效的 Telegram 用户 ID。")
             return
@@ -495,7 +512,10 @@ class FxT2TGBot:
     async def preview_link(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self.reject_if_needed(update):
             return
-        text = update.effective_message.text or ""
+        message = update.effective_message
+        if message is None:
+            return
+        text = message.text or ""
         await self._preview_status(update, context, text, "clean")
 
     async def text_preview(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -503,26 +523,35 @@ class FxT2TGBot:
             return
 
         message = update.effective_message
+        user = update.effective_user
+        if message is None or user is None:
+            return
         reply = message.reply_to_message
         if reply:
             source = self.storage.find_by_message(message.chat_id, reply.message_id)
-            if source and source.owner_id == update.effective_user.id:
-                combined_options = (
-                    {"other_posts": source.other_posts, "media_spoilers": source.media_spoilers}
-                    if source.other_posts
-                    else {}
-                )
-                await self._create_and_send(
-                    update,
-                    context,
-                    source.post,
-                    "text",
-                    spoiler=self.replied_preview_has_spoiler(message, source),
-                    **combined_options,
-                )
+            if source and source.owner_id == user.id:
+                has_spoiler = self.replied_preview_has_spoiler(message, source)
+                if source.other_posts:
+                    await self._create_and_send(
+                        update,
+                        context,
+                        source.post,
+                        "text",
+                        spoiler=has_spoiler,
+                        other_posts=source.other_posts,
+                        media_spoilers=source.media_spoilers,
+                    )
+                else:
+                    await self._create_and_send(
+                        update,
+                        context,
+                        source.post,
+                        "text",
+                        spoiler=has_spoiler,
+                    )
                 return
 
-        command_text = " ".join(context.args)
+        command_text = " ".join(context.args or [])
         if not extract_post_reference(command_text):
             await message.reply_text("请在命令后附 X 或 Pixiv 作品链接，或回复一个预览发送 /text。")
             return
@@ -533,24 +562,28 @@ class FxT2TGBot:
             return
 
         message = update.effective_message
+        user = update.effective_user
+        if message is None or user is None:
+            return
         reply = message.reply_to_message
         if not reply:
             await message.reply_text("请回复多媒体预览，再发送 /pick <序号>。")
             return
 
         draft = self.storage.find_by_message(message.chat_id, reply.message_id)
-        if draft is None or draft.owner_id != update.effective_user.id:
+        if draft is None or draft.owner_id != user.id:
             await message.reply_text("这不是可选取媒体的预览。")
             return
         media = [(post, asset) for post in draft.posts for asset in post.media]
         if len(media) < 2:
             await message.reply_text("这条预览没有多个媒体，无需选取。")
             return
-        if len(context.args) != 1 or not context.args[0].isdigit():
+        args = context.args or []
+        if len(args) != 1 or not args[0].isdigit():
             await message.reply_text(f"请输入 1 到 {len(media)} 之间的序号。")
             return
 
-        index = int(context.args[0])
+        index = int(args[0])
         if not 1 <= index <= len(media):
             await message.reply_text(f"请输入 1 到 {len(media)} 之间的序号。")
             return
@@ -570,12 +603,15 @@ class FxT2TGBot:
             return
 
         message = update.effective_message
+        user = update.effective_user
+        if message is None or user is None:
+            return
         reply = message.reply_to_message
-        selected = self.storage.get_combine_selection(update.effective_user.id)
+        selected = self.storage.get_combine_selection(user.id)
         if not reply:
             if len(selected) < 2:
                 if selected:
-                    self.storage.clear_combine_selection(update.effective_user.id)
+                    self.storage.clear_combine_selection(user.id)
                     await message.reply_text("已取消合并选择。")
                 else:
                     await message.reply_text(
@@ -597,17 +633,17 @@ class FxT2TGBot:
                 media_spoilers=media_spoilers,
             )
             if created:
-                self.storage.clear_combine_selection(update.effective_user.id)
+                self.storage.clear_combine_selection(user.id)
             return
 
         draft = self.storage.find_by_message(message.chat_id, reply.message_id)
-        if draft is None or draft.owner_id != update.effective_user.id:
+        if draft is None or draft.owner_id != user.id:
             await message.reply_text("这不是可合并的预览。")
             return
 
         if any(item.id == draft.id for item, _ in selected):
             selected = [(item, masks) for item, masks in selected if item.id != draft.id]
-            self.storage.set_combine_selection(update.effective_user.id, selected)
+            self.storage.set_combine_selection(user.id, selected)
             await message.reply_text(f"已移除这份预览，当前选中 {len(selected)} 份。")
             return
         statuses = {post.status_id for item, _ in selected for post in item.posts}
@@ -618,7 +654,7 @@ class FxT2TGBot:
             await message.reply_text("所选内容已有发布记录，无法合并为新的待发布投稿。")
             return
         selected.append((draft, self.replied_media_spoilers(message, draft)))
-        self.storage.set_combine_selection(update.effective_user.id, selected)
+        self.storage.set_combine_selection(user.id, selected)
         await message.reply_text(
             f"已选中 {len(selected)} 份预览。继续回复其他预览发送 /combine；"
             "选完后直接发送 /combine 生成合并预览。"
@@ -639,13 +675,16 @@ class FxT2TGBot:
         if await self.reject_if_needed(update):
             return
         message = update.effective_message
+        user = update.effective_user
+        if message is None or user is None:
+            return
         reply = message.reply_to_message
         if not reply:
             await message.reply_text("请回复要添加遮罩的预览，再发送 /spoiler。")
             return
 
         draft = self.storage.find_by_message(message.chat_id, reply.message_id)
-        if draft is None or draft.owner_id != update.effective_user.id:
+        if draft is None or draft.owner_id != user.id:
             await message.reply_text("这不是可添加遮罩的预览。")
             return
         if not any(post.media for post in draft.posts):
@@ -684,13 +723,16 @@ class FxT2TGBot:
         if await self.reject_owner_if_needed(update):
             return
         message = update.effective_message
+        user = update.effective_user
+        if message is None or user is None:
+            return
         reply = message.reply_to_message
         if not reply:
             await message.reply_text(f"请回复你要发布的预览，再发送 {command}。")
             return
 
         draft = self.storage.find_by_message(message.chat_id, reply.message_id)
-        if draft is None or draft.owner_id != update.effective_user.id:
+        if draft is None or draft.owner_id != user.id:
             await message.reply_text("这不是可发布的预览。")
             return
 
@@ -742,9 +784,12 @@ class FxT2TGBot:
         text: str,
         mode: DraftMode,
     ) -> None:
+        message = update.effective_message
+        if message is None:
+            return
         reference = extract_post_reference(text)
         if not reference:
-            await update.effective_message.reply_text("没有找到有效的 X 或 Pixiv 作品链接。")
+            await message.reply_text("没有找到有效的 X 或 Pixiv 作品链接。")
             return
         try:
             client = self.fx if reference.provider == "x" else self.pixiv
@@ -756,7 +801,7 @@ class FxT2TGBot:
                 reference.post_id,
                 str(exc),
             )
-            await update.effective_message.reply_text("暂不支持 Pixiv 动图（ugoira）。")
+            await message.reply_text("暂不支持 Pixiv 动图（ugoira）。")
             return
         except ExtractError as exc:
             LOGGER.info(
@@ -765,7 +810,7 @@ class FxT2TGBot:
                 reference.post_id,
                 str(exc),
             )
-            await update.effective_message.reply_text("无法读取这条内容。")
+            await message.reply_text("无法读取这条内容。")
             return
         await self._create_and_send(update, context, post, mode)
 
@@ -780,8 +825,13 @@ class FxT2TGBot:
         other_posts: tuple[Post, ...] = (),
         media_spoilers: tuple[bool, ...] = (),
     ) -> bool:
+        message = update.effective_message
+        user = update.effective_user
+        chat = update.effective_chat
+        if message is None or user is None or chat is None:
+            return False
         draft = self.storage.create_draft(
-            update.effective_user.id,
+            user.id,
             post,
             mode,
             other_posts=other_posts,
@@ -790,7 +840,7 @@ class FxT2TGBot:
         try:
             sent, cached_media = await send_draft(
                 context.bot,
-                update.effective_chat.id,
+                chat.id,
                 draft,
                 spoiler=spoiler,
                 local_bot_api=bool(self.config.bot_api_base),
@@ -798,12 +848,12 @@ class FxT2TGBot:
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
             LOGGER.warning("Preview failed for draft %s: %s", draft.id, type(exc).__name__)
-            await update.effective_message.reply_text("预览生成失败，媒体下载或 Telegram 上传没有成功。")
+            await message.reply_text("预览生成失败，媒体下载或 Telegram 上传没有成功。")
             return False
         draft = self.storage.update_media(draft.id, cached_media)
         self.storage.map_messages(
             draft.id,
-            update.effective_chat.id,
+            chat.id,
             [item.message_id for item in sent],
             spoiler=spoiler,
         )

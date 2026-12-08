@@ -114,22 +114,31 @@ async def send_draft(
             preview_url = article_urls[0] if len(article_urls) == 1 else None
             preview_attached = False
             for text in texts:
-                send_kwargs: dict[str, object] = {
-                    "chat_id": chat_id,
-                    "text": text,
-                    "parse_mode": ParseMode.HTML,
-                    "disable_notification": silent,
-                }
                 if (
                     preview_url
                     and not preview_attached
                     and (preview_url in text or escape(preview_url, quote=True) in text)
                 ):
-                    send_kwargs["link_preview_options"] = LinkPreviewOptions(url=preview_url)
                     preview_attached = True
+                    messages.append(
+                        await bot.send_message(
+                            chat_id=chat_id,
+                            text=text,
+                            parse_mode=ParseMode.HTML,
+                            disable_notification=silent,
+                            link_preview_options=LinkPreviewOptions(url=preview_url),
+                        )
+                    )
                 else:
-                    send_kwargs["disable_web_page_preview"] = True
-                messages.append(await bot.send_message(**send_kwargs))
+                    messages.append(
+                        await bot.send_message(
+                            chat_id=chat_id,
+                            text=text,
+                            parse_mode=ParseMode.HTML,
+                            disable_notification=silent,
+                            disable_web_page_preview=True,
+                        )
+                    )
             return messages, ()
 
         # Keep native albums to two rows; deeper galleries and GIF mixes use rich messages.
@@ -267,20 +276,34 @@ async def _send_rich(
 
 
 def _rich_file_ids(message: Message) -> list[str]:
-    rich_message = message.api_kwargs.get("rich_message") or {}
+    rich_message = message.api_kwargs.get("rich_message")
+    if not isinstance(rich_message, dict):
+        return []
     file_ids: list[str] = []
 
-    def collect(blocks: list[dict[str, object]]) -> None:
+    def collect(blocks: object) -> None:
+        if not isinstance(blocks, list):
+            return
         for block in blocks:
+            if not isinstance(block, dict):
+                continue
             kind = block.get("type")
             if kind in {"collage", "slideshow"}:
-                collect(block.get("blocks") or [])
-            elif kind == "photo" and block.get("photo"):
-                file_ids.append(block["photo"][-1]["file_id"])
-            elif kind in {"video", "animation"} and block.get(kind):
-                file_ids.append(block[kind]["file_id"])
+                collect(block.get("blocks"))
+            elif kind == "photo":
+                photo = block.get("photo")
+                if isinstance(photo, list) and photo and isinstance(photo[-1], dict):
+                    file_id = photo[-1].get("file_id")
+                    if isinstance(file_id, str):
+                        file_ids.append(file_id)
+            elif kind in {"video", "animation"}:
+                media_obj = block.get(kind)
+                if isinstance(media_obj, dict):
+                    file_id = media_obj.get("file_id")
+                    if isinstance(file_id, str):
+                        file_ids.append(file_id)
 
-    collect(rich_message.get("blocks") or [])
+    collect(rich_message.get("blocks"))
     return file_ids
 
 
@@ -324,7 +347,7 @@ async def _send_media(
         return messages
 
     if len(media) > 1 and any(asset.kind == "animation" for asset in media):
-        messages: list[Message] = []
+        messages = []
         try:
             for index, asset in enumerate(media):
                 asset_paths = [paths[index]] if paths is not None else None
@@ -352,10 +375,11 @@ async def _send_media(
         return messages
 
     with ExitStack() as stack:
-        payloads: list[object] = []
+        media_values: list[str | InputFile] = []
+        album_payloads: list[InputMediaPhoto | InputMediaVideo] = []
         for index, asset in enumerate(media):
             item_spoiler = media_spoilers[index] if media_spoilers is not None else spoiler
-            value: object
+            value: str | InputFile
             if asset.file_id:
                 value = asset.file_id
             elif paths is not None:
@@ -364,9 +388,10 @@ async def _send_media(
             else:
                 raise SendError("Media has neither a Telegram file ID nor a local file")
 
+            media_values.append(value)
             item_caption = caption if index == 0 else None
             if asset.kind == "photo":
-                payloads.append(
+                album_payloads.append(
                     InputMediaPhoto(
                         value,
                         caption=item_caption,
@@ -375,7 +400,7 @@ async def _send_media(
                     )
                 )
             elif asset.kind == "video":
-                payloads.append(
+                album_payloads.append(
                     InputMediaVideo(
                         value,
                         caption=item_caption,
@@ -386,13 +411,11 @@ async def _send_media(
                         has_spoiler=item_spoiler,
                     )
                 )
-            else:
-                payloads.append(value)
 
-        if len(payloads) == 1:
+        if len(media) == 1:
             asset = media[0]
             item_spoiler = media_spoilers[0] if media_spoilers is not None else spoiler
-            value = payloads[0] if asset.kind == "animation" else payloads[0].media
+            value = media_values[0]
             if asset.kind == "photo":
                 message = await bot.send_photo(
                     chat_id=chat_id,
@@ -430,7 +453,7 @@ async def _send_media(
         return list(
             await bot.send_media_group(
                 chat_id=chat_id,
-                media=payloads,
+                media=album_payloads,
                 disable_notification=silent,
             )
         )

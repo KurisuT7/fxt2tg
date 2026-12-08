@@ -279,13 +279,16 @@ def rich_message_blocks(
             if len(post_media) == len(media):
                 slideshow = should_use_slideshow(post_media)
             else:
-                sizes = [
-                    (
-                        item.get("width") if isinstance(item.get("width"), int) else None,
-                        item.get("height") if isinstance(item.get("height"), int) else None,
+                sizes: list[tuple[int | None, int | None]] = []
+                for item in media:
+                    width = item.get("width")
+                    height = item.get("height")
+                    sizes.append(
+                        (
+                            width if isinstance(width, int) else None,
+                            height if isinstance(height, int) else None,
+                        )
                     )
-                    for item in media
-                ]
                 slideshow = _layout_row_count(sizes) > MAX_ALBUM_ROWS
 
     if slideshow and len(media) > 1:
@@ -312,7 +315,7 @@ def rich_message_blocks(
 
         for payload in media:
             kind = str(payload["type"])
-            block = {"type": kind, kind: payload}
+            block: dict[str, object] = {"type": kind, kind: payload}
             if kind == "animation":
                 flush_collage()
                 blocks.append(block)
