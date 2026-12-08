@@ -793,6 +793,60 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("Author commentary", kwargs["text"])
 
+    async def test_quote_tweet_with_quoted_only_media_and_parent_plus_quoted_order(self) -> None:
+        quoted = Post(
+            "200",
+            "https://x.com/b/status/200",
+            "Quoted body",
+            "B",
+            "b",
+            (MediaAsset("photo", "https://pbs.twimg.com/q.jpg", file_id="quoted-photo"),),
+        )
+        quoted_only = Draft(
+            1,
+            42,
+            Post("100", "https://x.com/a/status/100", "Parent commentary", "A", "a", (), quoted_post=quoted),
+            "clean",
+            "pending",
+        )
+        bot = FakeBot()
+        messages, cached = await send_draft(bot, 42, quoted_only)
+        self.assertEqual([name for name, _ in bot.calls], ["photo"])
+        self.assertEqual(bot.calls[0][1]["photo"], "quoted-photo")
+        self.assertEqual(
+            bot.calls[0][1]["caption"],
+            '❙ <a href="https://x.com/a/status/100">Source</a>\n'
+            '❙ <a href="https://x.com/b/status/200">Quoted Source</a>',
+        )
+        self.assertEqual(len(messages), 1)
+        self.assertEqual([item.file_id for item in cached], ["cached-photo"])
+
+        both = Draft(
+            2,
+            42,
+            Post(
+                "101",
+                "https://x.com/a/status/101",
+                "字" * 1100,
+                "A",
+                "a",
+                (MediaAsset("photo", "https://pbs.twimg.com/p.jpg", file_id="parent-photo"),),
+                quoted_post=quoted,
+            ),
+            "text",
+            "pending",
+            media_spoilers=(True, False),
+        )
+        bot = FakeBot()
+        _, cached = await send_draft(bot, 42, both)
+        self.assertEqual([name for name, _ in bot.calls], ["message", "media_group"])
+        self.assertIn("Quoted body", bot.calls[0][1]["text"])
+        album = bot.calls[1][1]["media"]
+        self.assertEqual([item.media for item in album], ["parent-photo", "quoted-photo"])
+        self.assertEqual([item.has_spoiler for item in album], [True, False])
+        self.assertIn("Quoted Source", album[0].caption)
+        self.assertEqual(len(cached), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

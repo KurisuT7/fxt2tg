@@ -53,9 +53,10 @@ from .render import (
     article_title_and_note,
     author_line,
     media_caption,
+    post_source_links,
+    quoted_author_line,
     rich_message_blocks,
     should_use_slideshow,
-    source_link,
     text_body,
     text_messages,
 )
@@ -129,7 +130,7 @@ class FxT2TGBot:
         )
 
     def replied_media_spoilers(self, message: Message, draft: Draft) -> tuple[bool, ...]:
-        count = sum(len(post.media) for post in draft.posts)
+        count = sum(len(post.all_media) for post in draft.posts)
         if self.replied_preview_has_spoiler(message, draft):
             return (True,) * count
         return draft.media_spoilers or (False,) * count
@@ -218,7 +219,7 @@ class FxT2TGBot:
                     LOGGER.info("Guest extraction failed for %s:%s: %s", reference.provider, reference.post_id, exc)
                     result = self._guest_notice("无法读取这条内容。")
                 else:
-                    if post.media:
+                    if post.all_media:
                         staged: list[Message] = []
                         try:
                             staged, media = await send_draft(
@@ -296,7 +297,7 @@ class FxT2TGBot:
             return
 
         clean_link = self._clean_link_result(post)
-        if post.media:
+        if post.all_media:
             staged: list[Message] = []
             try:
                 staged, media = await send_draft(
@@ -374,11 +375,17 @@ class FxT2TGBot:
 
     @staticmethod
     def _guest_result(post: Post, *, mode: DraftMode = "clean") -> InlineQueryResultArticle:
+        quote = post.quoted_post
         if post.article_url:
             title, note = article_title_and_note(post)
             rendered_post = post
-            if mode == "text" and len(note) > 3000:
-                rendered_post = replace(post, text=f"{title}\n\n{note[:3000]}…")
+            note_limit = 1500 if quote is not None else 3000
+            if mode == "text" and len(note) > note_limit:
+                rendered_post = replace(rendered_post, text=f"{title}\n\n{note[:note_limit]}…")
+            if quote is not None and len(quote.text) > 1500:
+                rendered_post = replace(
+                    rendered_post, quoted_post=replace(quote, text=f"{quote.text[:1500]}…")
+                )
             message_text = text_messages(rendered_post, include_source=True, mode=mode)[0]
             return InlineQueryResultArticle(
                 id=post.status_id,
@@ -391,17 +398,25 @@ class FxT2TGBot:
                 ),
             )
 
+        text_limit = 1500 if quote is not None else 3000
         parts = [author_line(post)]
         if post.text:
-            body = post.text[:3000]
-            if len(post.text) > 3000:
+            body = post.text[:text_limit]
+            if len(post.text) > text_limit:
                 body += "…"
             parts.append(text_body(body))
-        parts.append(source_link(post))
+        if quote is not None:
+            parts.append(quoted_author_line(quote))
+            if quote.text:
+                quote_body = quote.text[:text_limit]
+                if len(quote.text) > text_limit:
+                    quote_body += "…"
+                parts.append(text_body(quote_body))
+        parts.append(post_source_links(post))
         return InlineQueryResultArticle(
             id=post.status_id,
             title=post.author_name or post.author_handle or "作品预览",
-            description=post.text[:100] or post.source_url,
+            description=post.text[:100] or (quote.text[:100] if quote else "") or post.source_url,
             input_message_content=InputTextMessageContent(
                 "\n\n".join(parts),
                 parse_mode=ParseMode.HTML,
@@ -417,7 +432,7 @@ class FxT2TGBot:
         mode: DraftMode = "clean",
         spoiler: bool = False,
     ) -> InlineQueryResult:
-        if len(media) != len(post.media) or any(not item.file_id for item in media):
+        if len(media) != len(post.all_media) or any(not item.file_id for item in media):
             raise SendError("Guest media has no reusable Telegram file IDs")
 
         text_before, caption = media_caption(post, mode)
@@ -542,7 +557,13 @@ class FxT2TGBot:
         if draft is None or draft.owner_id != update.effective_user.id:
             await message.reply_text("这不是可选取媒体的预览。")
             return
-        media = [(post, asset) for post in draft.posts for asset in post.media]
+        media: list[tuple[Post, MediaAsset, bool]] = []
+        for post in draft.posts:
+            for asset in post.media:
+                media.append((post, asset, False))
+            if post.quoted_post is not None:
+                for asset in post.quoted_post.media:
+                    media.append((post, asset, True))
         if len(media) < 2:
             await message.reply_text("这条预览没有多个媒体，无需选取。")
             return
@@ -555,8 +576,21 @@ class FxT2TGBot:
             await message.reply_text(f"请输入 1 到 {len(media)} 之间的序号。")
             return
 
-        source_post, asset = media[index - 1]
-        selected_post = replace(source_post, media=(asset,))
+        source_post, asset, is_quoted = media[index - 1]
+        if is_quoted:
+            assert source_post.quoted_post is not None
+            selected_post = replace(
+                source_post,
+                media=(),
+                quoted_post=replace(source_post.quoted_post, media=(asset,)),
+            )
+        else:
+            quoted_post = (
+                replace(source_post.quoted_post, media=())
+                if source_post.quoted_post is not None
+                else None
+            )
+            selected_post = replace(source_post, media=(asset,), quoted_post=quoted_post)
         await self._create_and_send(
             update,
             context,
@@ -648,7 +682,7 @@ class FxT2TGBot:
         if draft is None or draft.owner_id != update.effective_user.id:
             await message.reply_text("这不是可添加遮罩的预览。")
             return
-        if not any(post.media for post in draft.posts):
+        if not any(post.all_media for post in draft.posts):
             await message.reply_text("这条预览没有媒体，无法添加遮罩。")
             return
 

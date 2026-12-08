@@ -135,16 +135,25 @@ def _typed_links(text: str, raw_text: object) -> str:
     return text
 
 
-def parse_post(payload: dict[str, object], *, article_url: str | None = None) -> Post:
-    code = payload.get("code")
-    status = payload.get("status")
-    if code != 200 or not isinstance(status, dict):
-        raise ExtractError("FxTwitter could not read this post")
-
-    status_id = str(status.get("id") or "")
-    source_url = str(status.get("url") or "")
+def _parse_status(
+    status: dict[str, object],
+    *,
+    article_url: str | None = None,
+    include_quote: bool = True,
+) -> Post:
+    status_id = str(status.get("id") or "").strip()
+    source_url = str(status.get("url") or "").strip()
     if not status_id or not source_url:
         raise ExtractError("FxTwitter returned an incomplete post")
+
+    quoted_post: Post | None = None
+    if include_quote:
+        raw_quote = status.get("quote")
+        if isinstance(raw_quote, dict):
+            try:
+                quoted_post = _parse_status(raw_quote, article_url=None, include_quote=False)
+            except ExtractError:
+                quoted_post = None
 
     author = status.get("author") if isinstance(status.get("author"), dict) else {}
     article = parse_article(status)
@@ -159,6 +168,7 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
             author_handle=str(author.get("screen_name") or "").strip(),
             media=(),
             article_url=article_url,
+            quoted_post=quoted_post,
         )
 
     media_container = status.get("media") if isinstance(status.get("media"), dict) else {}
@@ -201,7 +211,16 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
         author_name=str(author.get("name") or "").strip(),
         author_handle=str(author.get("screen_name") or "").strip(),
         media=tuple(media),
+        quoted_post=quoted_post,
     )
+
+
+def parse_post(payload: dict[str, object], *, article_url: str | None = None) -> Post:
+    code = payload.get("code")
+    status = payload.get("status")
+    if code != 200 or not isinstance(status, dict):
+        raise ExtractError("FxTwitter could not read this post")
+    return _parse_status(status, article_url=article_url, include_quote=True)
 
 
 def _plain_text(value: object) -> str:

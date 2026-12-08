@@ -218,6 +218,80 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(seven_blocks[0]["type"], "slideshow")
         self.assertEqual(len(seven_blocks[0]["blocks"]), 7)
 
+    def test_quoted_post_rendering_across_clean_text_overflow_and_rich_blocks(self) -> None:
+        quoted = Post(
+            "200",
+            "https://x.com/b/status/200",
+            "Quoted <text>",
+            "B",
+            "b",
+            (MediaAsset("photo", "https://pbs.twimg.com/q.jpg", 900, 1200),),
+        )
+        parent = Post(
+            "100",
+            "https://x.com/a/status/100",
+            "Parent <comment>",
+            "A",
+            "a",
+            (),
+            quoted_post=quoted,
+        )
+
+        before, clean_caption = media_caption(parent, "clean")
+        self.assertIsNone(before)
+        self.assertEqual(
+            clean_caption,
+            '❙ <a href="https://x.com/a/status/100">Source</a>\n'
+            '❙ <a href="https://x.com/b/status/200">Quoted Source</a>',
+        )
+
+        before, text_caption = media_caption(parent, "text")
+        self.assertIsNone(before)
+        self.assertEqual(
+            text_caption,
+            '<a href="https://x.com/a">A</a>:\n\nParent &lt;comment&gt;\n\n'
+            'Quoted <a href="https://x.com/b">B</a>:\n\nQuoted &lt;text&gt;\n\n'
+            '❙ <a href="https://x.com/a/status/100">Source</a>\n'
+            '❙ <a href="https://x.com/b/status/200">Quoted Source</a>',
+        )
+
+        long_parent = Post(
+            "100",
+            "https://x.com/a/status/100",
+            "字" * CAPTION_LIMIT,
+            "A",
+            "a",
+            (),
+            quoted_post=quoted,
+        )
+        overflow_before, overflow_caption = media_caption(long_parent, "text")
+        self.assertIsNotNone(overflow_before)
+        assert overflow_before is not None
+        self.assertIn("Quoted <a href=\"https://x.com/b\">B</a>:", overflow_before)
+        self.assertEqual(overflow_caption, clean_caption)
+
+        messages = text_messages(parent, include_source=True)
+        self.assertEqual(messages, [text_caption])
+
+        combined_sources = combined_source_messages((parent,))
+        self.assertEqual(combined_sources, [clean_caption])
+
+        rich_clean = rich_message_blocks((parent,), "clean", [{"type": "photo", "media": "q1"}])
+        self.assertEqual(rich_clean[-2]["text"]["text"], "❙ Source")
+        self.assertEqual(rich_clean[-1]["text"]["text"], "❙ Quoted Source")
+        self.assertEqual(rich_clean[-1]["text"]["url"], "https://x.com/b/status/200")
+
+        rich_text = rich_message_blocks((parent,), "text", [{"type": "photo", "media": "q1"}])
+        self.assertEqual(
+            rich_text[3],
+            {
+                "type": "paragraph",
+                "text": ["Quoted ", {"type": "url", "text": "B", "url": "https://x.com/b"}, ":"],
+            },
+        )
+        self.assertEqual(rich_text[4], {"type": "paragraph", "text": "Quoted <text>"})
+        self.assertEqual(rich_text[-1]["text"]["url"], "https://x.com/b/status/200")
+
 
 if __name__ == "__main__":
     unittest.main()

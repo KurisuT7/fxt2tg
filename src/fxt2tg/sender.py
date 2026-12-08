@@ -96,7 +96,7 @@ async def send_draft(
 ) -> tuple[list[Message], tuple[MediaAsset, ...]]:
     messages: list[Message] = []
     posts = draft.posts
-    media = tuple(asset for post in posts for asset in post.media)
+    media = tuple(asset for post in posts for asset in post.all_media)
     media_spoilers = (
         (True,) * len(media) if spoiler else draft.media_spoilers or (False,) * len(media)
     )

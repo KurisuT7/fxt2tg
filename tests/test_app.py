@@ -1085,6 +1085,175 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(buf.getvalue().strip(), __version__)
 
+    async def test_guest_and_inline_support_quoted_only_media_with_text_and_spoiler(self) -> None:
+        quoted = Post(
+            "200",
+            "https://x.com/b/status/200",
+            "Quoted caption",
+            "B",
+            "b",
+            (MediaAsset("photo", "https://pbs.twimg.com/q.jpg", file_id="quoted-file"),),
+        )
+        quote_post = Post(
+            "100",
+            "https://x.com/a/status/100",
+            "Parent commentary",
+            "A",
+            "a",
+            (),
+            quoted_post=quoted,
+        )
+        guest_msg = SimpleNamespace(
+            guest_query_id="guest-quote",
+            from_user=SimpleNamespace(id=42),
+            sender_chat=None,
+            text=f"@testbot t s {quote_post.source_url}",
+            caption=None,
+            reply_to_message=None,
+        )
+        guest_bot = AsyncMock(username="testbot")
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=quote_post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=401)], quoted.media)),
+            ) as send_mock,
+        ):
+            await self.service.guest_preview(
+                SimpleNamespace(guest_message=guest_msg), SimpleNamespace(bot=guest_bot)
+            )
+        send_mock.assert_awaited_once()
+        self.assertTrue(send_mock.await_args.kwargs["spoiler"])
+        result = guest_bot.answer_guest_query.await_args.args[1]
+        blocks = result.input_message_content["rich_message"]["blocks"]
+        self.assertEqual(blocks[0]["photo"]["media"], "quoted-file")
+        self.assertTrue(blocks[0]["photo"]["has_spoiler"])
+        self.assertEqual(blocks[-1]["text"]["url"], quoted.source_url)
+        guest_bot.delete_message.assert_awaited_once_with(42, 401)
+
+        inline_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query=quote_post.source_url,
+            answer=AsyncMock(),
+        )
+        inline_bot = AsyncMock()
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=quote_post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=402)], quoted.media)),
+            ),
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=inline_bot)
+            )
+        results = inline_query.answer.await_args.args[0]
+        self.assertEqual(results[0].type, "photo")
+        self.assertIn("Quoted Source", results[0].caption)
+        inline_bot.delete_message.assert_awaited_once_with(42, 402)
+
+    async def test_pick_spoiler_combine_and_publish_with_quoted_post(self) -> None:
+        quoted = Post(
+            "300",
+            "https://x.com/b/status/300",
+            "Quoted text",
+            "B",
+            "b",
+            (
+                MediaAsset("photo", "https://pbs.twimg.com/q1.jpg", file_id="q1"),
+                MediaAsset("photo", "https://pbs.twimg.com/q2.jpg", file_id="q2"),
+            ),
+        )
+        quote_post = Post(
+            "301",
+            "https://x.com/a/status/301",
+            "Parent text",
+            "A",
+            "a",
+            (MediaAsset("photo", "https://pbs.twimg.com/p1.jpg", file_id="p1"),),
+            quoted_post=quoted,
+        )
+        draft = self.service.storage.create_draft(42, quote_post, "clean")
+        self.service.storage.map_messages(draft.id, 42, [600])
+
+        # /pick 2 selects the first quoted photo (index 1 is parent, 2-3 are quoted).
+        update, message = self.update_for(
+            42, text="/pick 2", reply_to_message=SimpleNamespace(message_id=600)
+        )
+        with patch.object(self.service, "_create_and_send", AsyncMock()) as create_and_send:
+            await self.service.pick(update, SimpleNamespace(bot=object(), args=["2"]))
+        selected_post = create_and_send.await_args.args[2]
+        self.assertEqual(selected_post.media, ())
+        assert selected_post.quoted_post is not None
+        self.assertEqual(selected_post.quoted_post.media, (quoted.media[0],))
+        self.assertEqual(selected_post.all_media, (quoted.media[0],))
+        message.reply_text.assert_not_awaited()
+
+        # /spoiler works when media exists only on the quoted post.
+        quoted_only_post = replace(quote_post, status_id="302", media=())
+        quoted_only_draft = self.service.storage.create_draft(42, quoted_only_post, "clean")
+        self.service.storage.map_messages(quoted_only_draft.id, 42, [601])
+        update, message = self.update_for(
+            42, text="/spoiler", reply_to_message=SimpleNamespace(message_id=601)
+        )
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=([SimpleNamespace(message_id=602)], quoted.media)),
+        ):
+            await self.service.spoiler(update, SimpleNamespace(bot=object()))
+        message.reply_text.assert_not_awaited()
+        self.assertTrue(self.service.storage.message_has_spoiler(42, 602))
+
+        # /combine aligns spoiler masks across parent + quoted media counts without ValueError.
+        for reply_id in (100, 602):
+            update, _ = self.update_for(
+                42, text="/combine", reply_to_message=SimpleNamespace(message_id=reply_id)
+            )
+            await self.service.combine(update, SimpleNamespace(bot=object()))
+        update, message = self.update_for(42, text="/combine")
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(
+                return_value=(
+                    [SimpleNamespace(message_id=603)],
+                    (*self.post.media, *quoted.media),
+                )
+            ),
+        ) as send_mock:
+            await self.service.combine(update, SimpleNamespace(bot=object()))
+        combined_draft = send_mock.await_args.args[2]
+        self.assertEqual(combined_draft.media_spoilers, (False, True, True))
+        message.reply_text.assert_not_awaited()
+
+        # /pick 1 isolates the parent photo and strips quoted media.
+        update, message = self.update_for(
+            42, text="/pick 1", reply_to_message=SimpleNamespace(message_id=600)
+        )
+        with patch.object(self.service, "_create_and_send", AsyncMock()) as create_and_send:
+            await self.service.pick(update, SimpleNamespace(bot=object(), args=["1"]))
+        picked_parent = create_and_send.await_args.args[2]
+        self.assertEqual(picked_parent.media, (quote_post.media[0],))
+        assert picked_parent.quoted_post is not None
+        self.assertEqual(picked_parent.quoted_post.media, ())
+        self.assertEqual(picked_parent.all_media, (quote_post.media[0],))
+
+        # Guest text-only quote-tweet includes quoted author, text, and both source links.
+        text_only_quote = Post(
+            "401",
+            "https://x.com/a/status/401",
+            "My comment",
+            "A",
+            "a",
+            (),
+            quoted_post=Post("400", "https://x.com/b/status/400", "Original thought", "B", "b", ()),
+        )
+        guest_article = self.service._guest_result(text_only_quote, mode="clean")
+        guest_html = guest_article.input_message_content.message_text
+        self.assertIn("My comment", guest_html)
+        self.assertIn('Quoted <a href="https://x.com/b">B</a>:', guest_html)
+        self.assertIn("Original thought", guest_html)
+        self.assertIn("Quoted Source", guest_html)
+
 
 if __name__ == "__main__":
     unittest.main()

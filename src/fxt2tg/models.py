@@ -40,12 +40,21 @@ class Post:
     author_handle: str
     media: tuple[MediaAsset, ...]
     article_url: str | None = None
+    quoted_post: Post | None = None
+
+    @property
+    def all_media(self) -> tuple[MediaAsset, ...]:
+        if self.quoted_post is None:
+            return self.media
+        return (*self.media, *self.quoted_post.media)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> Post:
+        raw_quote = value.get("quoted_post")
+        quoted_post = cls.from_dict(raw_quote) if isinstance(raw_quote, dict) else None
         return cls(
             status_id=value["status_id"],
             source_url=value["source_url"],
@@ -54,6 +63,7 @@ class Post:
             author_handle=value["author_handle"],
             media=tuple(MediaAsset.from_dict(item) for item in value["media"]),
             article_url=value.get("article_url"),
+            quoted_post=quoted_post,
         )
 
 

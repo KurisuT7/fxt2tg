@@ -49,6 +49,16 @@ def source_link(post: Post) -> str:
     return f'❙ <a href="{escape(post.source_url, quote=True)}">Source</a>'
 
 
+def quoted_source_link(post: Post) -> str:
+    return f'❙ <a href="{escape(post.source_url, quote=True)}">Quoted Source</a>'
+
+
+def post_source_links(post: Post) -> str:
+    if post.quoted_post is None:
+        return source_link(post)
+    return f"{source_link(post)}\n{quoted_source_link(post.quoted_post)}"
+
+
 def author_line(post: Post) -> str:
     name = escape(post.author_name or post.author_handle or "X")
     if not post.author_handle:
@@ -58,25 +68,25 @@ def author_line(post: Post) -> str:
     return f'<a href="{profile_url}">{name}</a>:'
 
 
-def text_messages(
-    post: Post, *, include_source: bool, mode: DraftMode = "text"
+def quoted_author_line(post: Post) -> str:
+    return f"Quoted {author_line(post)}"
+
+
+def _single_post_text_chunks(
+    post: Post, *, author_prefix: str = "", mode: DraftMode = "text"
 ) -> list[str]:
+    header = f"{author_prefix}{author_line(post)}"
     if post.article_url:
         _, note = article_title_and_note(post)
         body_note = note if mode == "text" else ""
         if not body_note:
-            parts = [author_line(post), article_link(post)]
-            if include_source:
-                parts.append(source_link(post))
-            return ["\n\n".join(parts)]
+            return [f"{header}\n\n{article_link(post)}"]
         chunks = split_message(body_note, 3500)
         fold = is_long_text(body_note)
         rendered: list[str] = []
         for index, chunk in enumerate(chunks):
-            parts = [author_line(post), article_link(post)] if index == 0 else []
+            parts = [header, article_link(post)] if index == 0 else []
             parts.append(text_body(chunk, fold=fold))
-            if include_source and index == len(chunks) - 1:
-                parts.append(source_link(post))
             rendered.append("\n\n".join(parts))
         return rendered
 
@@ -84,23 +94,68 @@ def text_messages(
     fold = is_long_text(post.text)
     rendered = []
     for index, chunk in enumerate(chunks):
-        parts = []
-        if index == 0:
-            parts.append(author_line(post))
+        parts = [header] if index == 0 else []
         if chunk:
             parts.append(text_body(chunk, fold=fold))
-        if include_source and index == len(chunks) - 1:
-            parts.append(source_link(post))
         rendered.append("\n\n".join(parts))
     return rendered
 
 
+def _pack_chunks(chunks: list[str], *, footer: str | None = None) -> list[str]:
+    messages: list[str] = []
+    current = ""
+    for chunk in chunks:
+        if not chunk:
+            continue
+        if current and len(current) + 2 + len(chunk) > MESSAGE_LIMIT:
+            messages.append(current)
+            current = chunk
+        else:
+            current = f"{current}\n\n{chunk}" if current else chunk
+    if footer:
+        if current and len(current) + 2 + len(footer) <= MESSAGE_LIMIT:
+            current = f"{current}\n\n{footer}"
+        else:
+            if current:
+                messages.append(current)
+            current = footer
+    if current:
+        messages.append(current)
+    return messages
+
+
+def text_messages(
+    post: Post, *, include_source: bool, mode: DraftMode = "text"
+) -> list[str]:
+    chunks = _single_post_text_chunks(post, mode=mode)
+    if post.quoted_post is not None:
+        chunks.extend(_single_post_text_chunks(post.quoted_post, author_prefix="Quoted ", mode="text"))
+    return _pack_chunks(chunks, footer=post_source_links(post) if include_source else None)
+
+
 def media_caption(post: Post, mode: DraftMode) -> tuple[str | None, str]:
-    source = source_link(post)
-    if mode == "clean" or not post.text:
+    source = post_source_links(post)
+    if mode == "clean":
         return None, source
 
-    body = f"{author_line(post)}\n\n{text_body(post.text)}"
+    quote = post.quoted_post
+    if quote is None:
+        if not post.text:
+            return None, source
+        body = f"{author_line(post)}\n\n{text_body(post.text)}"
+    else:
+        if not post.text and not quote.text:
+            return None, source
+        parent_block = (
+            f"{author_line(post)}\n\n{text_body(post.text)}" if post.text else author_line(post)
+        )
+        quoted_block = (
+            f"{quoted_author_line(quote)}\n\n{text_body(quote.text)}"
+            if quote.text
+            else quoted_author_line(quote)
+        )
+        body = f"{parent_block}\n\n{quoted_block}"
+
     full = f"{body}\n\n{source}"
     if len(full) <= CAPTION_LIMIT:
         return None, full
@@ -134,6 +189,8 @@ def combined_source_messages(posts: tuple[Post, ...]) -> list[str]:
             )
         else:
             block = source_link(post)
+        if post.quoted_post is not None:
+            block = f"{block}\n{quoted_source_link(post.quoted_post)}"
         if current and len(current) + 1 + len(block) > MESSAGE_LIMIT:
             messages.append(current)
             current = ""
@@ -159,6 +216,17 @@ def _rich_author_block(post: Post, index: int, *, numbered: bool) -> dict[str, o
     else:
         author.append(f"{name}:")
     return {"type": "paragraph", "text": author if len(author) > 1 else author[0]}
+
+
+def _rich_quoted_author_block(post: Post) -> dict[str, object]:
+    name = post.author_name or post.author_handle or "X"
+    handle = post.author_handle.lstrip("@")
+    if handle:
+        return {
+            "type": "paragraph",
+            "text": ["Quoted ", {"type": "url", "text": name, "url": f"https://x.com/{handle}"}, ":"],
+        }
+    return {"type": "paragraph", "text": f"Quoted {name}:"}
 
 
 def _append_rich_text_blocks(blocks: list[dict[str, object]], text: str) -> None:
@@ -275,7 +343,7 @@ def rich_message_blocks(
         if len(media) <= 1:
             slideshow = False
         else:
-            post_media = [asset for post in posts for asset in post.media]
+            post_media = [asset for post in posts for asset in post.all_media]
             if len(post_media) == len(media):
                 slideshow = should_use_slideshow(post_media)
             else:
@@ -323,12 +391,17 @@ def rich_message_blocks(
         flush_collage()
 
     for index, post in enumerate(posts, 1):
+        quote = post.quoted_post
         if post.article_url:
             title, note = article_title_and_note(post)
             if mode == "text":
                 blocks.append(_rich_author_block(post, index, numbered=len(posts) > 1))
                 if note:
                     _append_rich_text_blocks(blocks, note)
+                if quote is not None:
+                    blocks.append(_rich_quoted_author_block(quote))
+                    if quote.text:
+                        _append_rich_text_blocks(blocks, quote.text)
             blocks.append(
                 {
                     "type": "paragraph",
@@ -339,13 +412,33 @@ def rich_message_blocks(
                     ],
                 }
             )
+            if quote is not None:
+                blocks.append(
+                    {
+                        "type": "paragraph",
+                        "text": {"type": "url", "text": "❙ Quoted Source", "url": quote.source_url},
+                    }
+                )
             continue
-        if mode == "text" and post.text:
-            blocks.append(_rich_author_block(post, index, numbered=len(posts) > 1))
-            _append_rich_text_blocks(blocks, post.text)
+        if mode == "text":
+            if post.text or (quote is not None and quote.text):
+                blocks.append(_rich_author_block(post, index, numbered=len(posts) > 1))
+                if post.text:
+                    _append_rich_text_blocks(blocks, post.text)
+                if quote is not None:
+                    blocks.append(_rich_quoted_author_block(quote))
+                    if quote.text:
+                        _append_rich_text_blocks(blocks, quote.text)
         blocks.append(
             {"type": "paragraph", "text": {"type": "url", "text": "❙ Source", "url": post.source_url}}
         )
+        if quote is not None:
+            blocks.append(
+                {
+                    "type": "paragraph",
+                    "text": {"type": "url", "text": "❙ Quoted Source", "url": quote.source_url},
+                }
+            )
     return blocks
 
 

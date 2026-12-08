@@ -278,8 +278,90 @@ class StorageTests(unittest.TestCase):
         legacy = Storage(legacy_path)
         try:
             self.assertIsNone(legacy.get_draft(1).post.article_url)
+            self.assertIsNone(legacy.get_draft(1).post.quoted_post)
         finally:
             legacy.close()
+
+    def test_quoted_post_persists_caches_media_and_does_not_block_independent_publish(self) -> None:
+        quoted = Post(
+            "9990000000000000002",
+            "https://x.com/b/status/9990000000000000002",
+            "Quoted text",
+            "B",
+            "b",
+            (MediaAsset("photo", "https://pbs.twimg.com/q.jpg"),),
+        )
+        parent = Post(
+            "9990000000000000001",
+            "https://x.com/a/status/9990000000000000001",
+            "Parent text",
+            "A",
+            "a",
+            (MediaAsset("photo", "https://pbs.twimg.com/p.jpg"),),
+            quoted_post=quoted,
+        )
+        draft = self.storage.create_draft(42, parent, "clean", media_spoilers=(True, False))
+        self.storage.close()
+        self.storage = Storage(Path(self.temp.name) / "db.sqlite3")
+
+        loaded = self.storage.get_draft(draft.id)
+        self.assertEqual(loaded.post, parent)
+        self.assertEqual(loaded.media_spoilers, (True, False))
+
+        updated = self.storage.update_media(
+            draft.id,
+            (
+                MediaAsset("photo", "https://pbs.twimg.com/p.jpg", file_id="parent-file"),
+                MediaAsset("photo", "https://pbs.twimg.com/q.jpg", file_id="quoted-file"),
+            ),
+        )
+        self.assertEqual(updated.post.media[0].file_id, "parent-file")
+        assert updated.post.quoted_post is not None
+        self.assertEqual(updated.post.quoted_post.media[0].file_id, "quoted-file")
+
+        # Publishing the quote-tweet records only the parent status_id in draft_sources.
+        self.assertTrue(self.storage.claim_publish(draft.id))
+        self.storage.publish_succeeded(draft.id, [900, 901])
+        self.assertEqual(self.storage.published_for_status(parent.status_id).id, draft.id)
+        self.assertIsNone(self.storage.published_for_status(quoted.status_id))
+
+        standalone = self.storage.create_draft(42, quoted, "clean")
+        self.assertTrue(self.storage.claim_publish(standalone.id))
+        self.storage.publish_succeeded(standalone.id, [902])
+        self.assertEqual(self.storage.published_for_status(quoted.status_id).id, standalone.id)
+
+    def test_combined_draft_updates_cached_media_for_quoted_other_posts(self) -> None:
+        quoted = Post(
+            "8880000000000000002",
+            "https://x.com/q/status/8880000000000000002",
+            "Quoted",
+            "Q",
+            "q",
+            (MediaAsset("photo", "https://pbs.twimg.com/q2.jpg"),),
+        )
+        quote_tweet = Post(
+            "8880000000000000001",
+            "https://x.com/p/status/8880000000000000001",
+            "Comment",
+            "P",
+            "p",
+            (),
+            quoted_post=quoted,
+        )
+        combined = self.storage.create_draft(
+            42, self.post, "clean", other_posts=(quote_tweet,), media_spoilers=(False, True)
+        )
+        updated = self.storage.update_media(
+            combined.id,
+            (
+                MediaAsset("photo", self.post.media[0].url, file_id="first-id"),
+                MediaAsset("photo", quoted.media[0].url, file_id="quoted-other-id"),
+            ),
+        )
+        self.assertEqual(updated.post.media[0].file_id, "first-id")
+        self.assertEqual(updated.other_posts[0].media, ())
+        assert updated.other_posts[0].quoted_post is not None
+        self.assertEqual(updated.other_posts[0].quoted_post.media[0].file_id, "quoted-other-id")
 
 
 if __name__ == "__main__":

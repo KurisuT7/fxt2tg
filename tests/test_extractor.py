@@ -309,8 +309,189 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(post.media, ())
         self.assertEqual(post.text, "Example Article Title\n\nMy thoughts example.com/ref")
 
+    def test_parse_post_extracts_quoted_post_with_media_and_typed_links(self) -> None:
+        payload = {
+            "code": 200,
+            "status": {
+                "id": "2000000000000000001",
+                "url": "https://twitter.com/parent/status/2000000000000000001",
+                "text": "Look at this http://example.com/p",
+                "raw_text": {"facets": [{"type": "url", "replacement": "http://example.com/p"}]},
+                "author": {"name": "Parent", "screen_name": "parent"},
+                "media": {"all": []},
+                "quote": {
+                    "id": "2000000000000000002",
+                    "url": "https://twitter.com/quoted/status/2000000000000000002",
+                    "text": "Original post http://example.org/q",
+                    "raw_text": {
+                        "facets": [{"type": "url", "replacement": "http://example.org/q"}]
+                    },
+                    "author": {"name": "Quoted Author", "screen_name": "quoted"},
+                    "media": {
+                        "all": [
+                            {
+                                "type": "photo",
+                                "url": "https://pbs.twimg.com/media/q1.jpg?name=large",
+                                "width": 800,
+                                "height": 600,
+                            },
+                            {
+                                "type": "video",
+                                "width": 1280,
+                                "height": 720,
+                                "formats": [
+                                    {
+                                        "container": "mp4",
+                                        "codec": "h264",
+                                        "url": "https://video.twimg.com/q2.mp4",
+                                        "width": 1280,
+                                        "height": 720,
+                                        "bitrate": 800,
+                                    }
+                                ],
+                            },
+                        ]
+                    },
+                },
+            },
+        }
+        post = parse_post(payload)
+        self.assertEqual(post.text, "Look at this example.com/p")
+        self.assertEqual(post.media, ())
+        self.assertIsNotNone(post.quoted_post)
+        assert post.quoted_post is not None
+        self.assertEqual(post.quoted_post.status_id, "2000000000000000002")
+        self.assertEqual(
+            post.quoted_post.source_url, "https://x.com/quoted/status/2000000000000000002"
+        )
+        self.assertEqual(post.quoted_post.author_name, "Quoted Author")
+        self.assertEqual(post.quoted_post.author_handle, "quoted")
+        self.assertEqual(post.quoted_post.text, "Original post example.org/q")
+        self.assertEqual([item.kind for item in post.quoted_post.media], ["photo", "video"])
+        self.assertTrue(post.quoted_post.media[0].url.endswith("name=orig"))
+        self.assertEqual(post.quoted_post.media[1].url, "https://video.twimg.com/q2.mp4")
+        self.assertEqual(post.all_media, post.quoted_post.media)
+
+    def test_parse_post_ignores_missing_malformed_and_deeply_nested_quotes(self) -> None:
+        for bad_quote in (None, "invalid", {}, {"id": "123"}, {"url": "https://x.com/a/status/1"}):
+            post = parse_post(
+                {
+                    "code": 200,
+                    "status": {
+                        "id": "10",
+                        "url": "https://x.com/a/status/10",
+                        "text": "parent",
+                        "author": {"name": "A", "screen_name": "a"},
+                        "media": {"all": []},
+                        "quote": bad_quote,
+                    },
+                }
+            )
+            self.assertIsNone(post.quoted_post)
+
+        nested = parse_post(
+            {
+                "code": 200,
+                "status": {
+                    "id": "10",
+                    "url": "https://x.com/a/status/10",
+                    "text": "level 0",
+                    "author": {"name": "A", "screen_name": "a"},
+                    "media": {"all": []},
+                    "quote": {
+                        "id": "20",
+                        "url": "https://x.com/b/status/20",
+                        "text": "level 1",
+                        "author": {"name": "B", "screen_name": "b"},
+                        "media": {"all": []},
+                        "quote": {
+                            "id": "30",
+                            "url": "https://x.com/c/status/30",
+                            "text": "level 2",
+                            "author": {"name": "C", "screen_name": "c"},
+                            "media": {"all": []},
+                        },
+                    },
+                },
+            }
+        )
+        self.assertIsNotNone(nested.quoted_post)
+        assert nested.quoted_post is not None
+        self.assertEqual(nested.quoted_post.status_id, "20")
+        self.assertIsNone(nested.quoted_post.quoted_post)
+
 
 class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fxtwitter_client_does_not_publish_quoted_article_to_telegraph(self) -> None:
+        fx_payload = {
+            "code": 200,
+            "status": {
+                "id": "1000000000000000031",
+                "url": "https://x.com/reader/status/1000000000000000031",
+                "text": "Great read",
+                "author": {"name": "Reader", "screen_name": "reader"},
+                "media": {},
+                "quote": {
+                    "id": "1000000000000000030",
+                    "url": "https://x.com/author/status/1000000000000000030",
+                    "text": "https://x.com/i/article/99",
+                    "author": {"name": "Author", "screen_name": "author"},
+                    "media": {},
+                    "article": {
+                        "id": "99",
+                        "title": "Quoted Article",
+                        "created_at": "2026-01-01T00:00:00.000Z",
+                        "cover_media": {},
+                        "media_entities": [],
+                        "content": {
+                            "entityMap": [],
+                            "blocks": [
+                                {
+                                    "type": "unstyled",
+                                    "text": "Body",
+                                    "inlineStyleRanges": [],
+                                    "entityRanges": [],
+                                    "data": {},
+                                }
+                            ],
+                        },
+                    },
+                },
+            },
+        }
+        telegraph_calls = 0
+
+        async def fx_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=fx_payload)
+
+        async def tg_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal telegraph_calls
+            telegraph_calls += 1
+            return httpx.Response(200, json={"ok": True, "result": {}})
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage = Storage(Path(temp_dir) / "db.sqlite3")
+            telegraph = TelegraphClient(storage, transport=httpx.MockTransport(tg_handler))
+            fx = FxTwitterClient(
+                "https://api.fxtwitter.com",
+                telegraph=telegraph,
+                transport=httpx.MockTransport(fx_handler),
+            )
+            try:
+                post = await fx.get_post("1000000000000000031")
+                self.assertEqual(telegraph_calls, 0)
+                self.assertIsNone(post.article_url)
+                self.assertIsNotNone(post.quoted_post)
+                assert post.quoted_post is not None
+                self.assertIsNone(post.quoted_post.article_url)
+                self.assertEqual(
+                    post.quoted_post.source_url,
+                    "https://x.com/author/status/1000000000000000030",
+                )
+            finally:
+                await fx.close()
+                await telegraph.close()
+                storage.close()
     async def test_fxtwitter_client_publishes_article_to_telegraph(self) -> None:
         fx_payload = {
             "code": 200,
