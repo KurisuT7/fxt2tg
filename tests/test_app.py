@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from dataclasses import replace
@@ -10,9 +11,16 @@ from telegram import Update
 from telegram.error import BadRequest
 
 from fxt2tg import __version__
-from fxt2tg.app import FxT2TGBot, build_application, main
+from fxt2tg.app import (
+    MAX_COMBINE_DRAFTS,
+    MAX_COMBINE_MEDIA,
+    MAX_INGEST_TASKS,
+    FxT2TGBot,
+    build_application,
+    main,
+)
 from fxt2tg.config import Config
-from fxt2tg.extractor import UnsupportedContentError
+from fxt2tg.extractor import MAX_MEDIA_ITEMS, MediaLimitError, UnsupportedContentError
 from fxt2tg.models import MediaAsset, Post
 from fxt2tg.sender import SendError
 
@@ -1084,6 +1092,143 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(buf.getvalue().strip(), __version__)
+
+    async def test_media_limit_error_returns_clear_notice(self) -> None:
+        update, message = self.update_for(42, "https://www.pixiv.net/artworks/123")
+        with patch.object(
+            self.service.pixiv,
+            "get_post",
+            AsyncMock(side_effect=MediaLimitError("too many items")),
+        ):
+            await self.service.preview_link(update, SimpleNamespace(bot=object()))
+        message.reply_text.assert_awaited_once_with(
+            f"这条内容的媒体数量超过上限（最多 {MAX_MEDIA_ITEMS} 项）。"
+        )
+
+    async def test_combine_enforces_draft_and_media_limits(self) -> None:
+        context = SimpleNamespace(bot=object())
+        last_message = None
+        for index in range(60):
+            post = Post(
+                f"1000000000000000{index:03d}",
+                f"https://x.com/a/status/1000000000000000{index:03d}",
+                f"post {index}",
+                "A",
+                "a",
+                (MediaAsset("photo", f"https://pbs.twimg.com/{index}.jpg", file_id=f"f-{index}"),),
+            )
+            created = self.service.storage.create_draft(42, post, "clean")
+            message_id = 1000 + index
+            self.service.storage.map_messages(created.id, 42, [message_id])
+            update, msg = self.update_for(42, "/combine", SimpleNamespace(message_id=message_id))
+            await self.service.combine(update, context)
+            last_message = msg
+
+        self.assertEqual(len(self.service.storage.get_combine_selection(42)), MAX_COMBINE_DRAFTS)
+        assert last_message is not None
+        last_message.reply_text.assert_awaited_once_with(f"最多只能合并 {MAX_COMBINE_DRAFTS} 份预览。")
+
+        self.service.storage.clear_combine_selection(42)
+        large_a = Post(
+            "2000000000000000001",
+            "https://x.com/a/status/2000000000000000001",
+            "",
+            "A",
+            "a",
+            tuple(
+                MediaAsset("photo", f"https://pbs.twimg.com/a-{i}.jpg", file_id=f"fa-{i}")
+                for i in range(60)
+            ),
+        )
+        large_b = Post(
+            "2000000000000000002",
+            "https://x.com/a/status/2000000000000000002",
+            "",
+            "A",
+            "a",
+            tuple(
+                MediaAsset("photo", f"https://pbs.twimg.com/b-{i}.jpg", file_id=f"fb-{i}")
+                for i in range(50)
+            ),
+        )
+        draft_a = self.service.storage.create_draft(42, large_a, "clean")
+        draft_b = self.service.storage.create_draft(42, large_b, "clean")
+        self.service.storage.map_messages(draft_a.id, 42, [2001])
+        self.service.storage.map_messages(draft_b.id, 42, [2002])
+
+        u1, _ = self.update_for(42, "/combine", SimpleNamespace(message_id=2001))
+        await self.service.combine(u1, context)
+        u2, msg2 = self.update_for(42, "/combine", SimpleNamespace(message_id=2002))
+        await self.service.combine(u2, context)
+
+        self.assertEqual(len(self.service.storage.get_combine_selection(42)), 1)
+        msg2.reply_text.assert_awaited_once_with(f"合并后的媒体总数不能超过 {MAX_COMBINE_MEDIA} 项。")
+
+    async def test_http_ingest_burst_caps_tasks_and_returns_429(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = FxT2TGBot(
+                Config(
+                    bot_token="123:token",
+                    owner_id=42,
+                    channel_username="@channel",
+                    data_dir=Path(temp_dir),
+                    fx_api_base="https://api.fxtwitter.com",
+                    ingest_listen=("127.0.0.1", 0),
+                    ingest_token="secret-ingest-token-1234",
+                )
+            )
+            bot = AsyncMock()
+            release = asyncio.Event()
+            started = 0
+            peak_tasks = 0
+
+            async def slow_send(*args, **kwargs):
+                nonlocal started, peak_tasks
+                started += 1
+                peak_tasks = max(peak_tasks, len(service._ingest_tasks))
+                await release.wait()
+                return [SimpleNamespace(message_id=501)], self.post.media
+
+            try:
+                await service.start_ingest_server(bot)
+                assert service._ingest_server is not None
+                port = service._ingest_server.sockets[0].getsockname()[1]
+
+                with (
+                    patch.object(service.fx, "get_post", AsyncMock(return_value=self.post)),
+                    patch("fxt2tg.app.send_draft", side_effect=slow_send),
+                ):
+                    async with httpx.AsyncClient(
+                        base_url=f"http://127.0.0.1:{port}", trust_env=False
+                    ) as client:
+                        responses = await asyncio.gather(
+                            *(
+                                client.post(
+                                    "/ingest",
+                                    headers={"Authorization": "Bearer secret-ingest-token-1234"},
+                                    json={"url": f"https://x.com/a/status/10000000000000001{i:02d}"},
+                                )
+                                for i in range(20)
+                            )
+                        )
+                    codes = [response.status_code for response in responses]
+                    self.assertEqual(codes.count(202), MAX_INGEST_TASKS)
+                    self.assertEqual(codes.count(429), 20 - MAX_INGEST_TASKS)
+                    self.assertLessEqual(len(service._ingest_tasks), MAX_INGEST_TASKS)
+                    release.set()
+                    await service.post_shutdown(SimpleNamespace())
+
+                self.assertEqual(started, MAX_INGEST_TASKS)
+                self.assertLessEqual(peak_tasks, MAX_INGEST_TASKS)
+            finally:
+                release.set()
+                if service._ingest_server is not None:
+                    await service.post_shutdown(SimpleNamespace())
+                else:
+                    await service.fx.close()
+                    await service.pixiv.close()
+                    await service.telegraph.close()
+                    service.storage.close()
 
 
 if __name__ == "__main__":

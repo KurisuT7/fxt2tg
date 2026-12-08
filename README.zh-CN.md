@@ -95,7 +95,7 @@ sudo systemctl status fxt2tg.service
 - 直接发送链接或短标识：生成仅含媒体与 `❙ Source` 的干净预览。
 - `/text <链接>` 或回复已有预览发送 `/text`：生成带作者链接与原帖正文（或 Pixiv 标题及说明）的预览。
 - 回复已有预览发送 `/spoiler`：生成带媒体遮罩的新预览。
-- 依次回复至少两份预览发送 `/combine`，选完后单独发送 `/combine`：按选取顺序合成一份仅含媒体与来源链接的合并预览，保留各媒体原有的遮罩状态。再次回复已选预览发送 `/combine` 可移出选择；选中不足两份时单独发送 `/combine` 取消选择；回复合并预览发送 `/text` 可附上各条原文。
+- 依次回复至少两份预览发送 `/combine`，选完后单独发送 `/combine`：按选取顺序合成一份仅含媒体与来源链接的合并预览，保留各媒体原有的遮罩状态（最多 20 份预览、100 项媒体）。再次回复已选预览发送 `/combine` 可移出选择；选中不足两份时单独发送 `/combine` 取消选择；回复合并预览发送 `/text` 可附上各条原文。
 - `/help`：查看命令说明。
 - `/id`：查看自己的 Telegram 数字用户 ID（未授权用户也可调用）。
 
@@ -145,7 +145,7 @@ curl -X POST http://127.0.0.1:8082/fxt2tg/ingest \
   -d '{"url": "https://x.com/example/status/1000000000000000001?s=12"}'
 ```
 
-路径支持 `/ingest` 与 `/fxt2tg/ingest`。鉴权通过后立即返回 `202 Accepted`，并在后台静默将预览草稿发给 `OWNER_ID`。可通过 JSON 字段 `"mode": "text"`、`"spoiler": true`（或查询参数 `?mode=text&spoiler=1`）指定附加模式。
+路径支持 `/ingest` 与 `/fxt2tg/ingest`。鉴权通过后立即返回 `202 Accepted`，并在后台静默将预览草稿发给 `OWNER_ID`（后台队列已满时返回 `429 Too Many Requests`）。可通过 JSON 字段 `"mode": "text"`、`"spoiler": true`（或查询参数 `?mode=text&spoiler=1`）指定附加模式。
 
 ### 上传大于 50 MB 的视频
 
@@ -167,7 +167,7 @@ Telegram 云端 Bot API 的新视频上传上限为 50 MB。在同一台机器�
 ## 数据流向与使用边界
 
 - X 帖子元数据请求 `FX_API_BASE`（默认由 [FxEmbed](https://github.com/FxEmbed/FxEmbed) 提供）；Pixiv 作品信息与原图请求 `www.pixiv.net` 和 `i.pximg.net`；X 长文在 `telegra.ph` 生成不公开列表页；预览与频道消息上传至 Telegram。
-- 下载的媒体文件存放在系统临时目录，每次发送尝试结束后自动删除。`DATA_DIR/fxt2tg.sqlite3` 持久化白名单、预览草稿、消息映射、发布去重记录与 Telegraph 令牌缓存；`BOT_TOKEN` 与 `INGEST_TOKEN` 仅从环境变量读取，不写入数据库。
+- 下载的媒体文件按上传批次存放在系统临时目录，每批上传结束后立即清理（单条帖子最多解析 100 项媒体，并受单文件大小、单次草稿总下载字节上限与共享并发下载数约束）。`DATA_DIR/fxt2tg.sqlite3` 持久化白名单、预览草稿、消息映射、发布去重记录与 Telegraph 令牌缓存；`BOT_TOKEN` 与 `INGEST_TOKEN` 仅从环境变量读取，不写入数据库。
 - 单独的 `https://x.com/i/article/<id>` 链接无法直接由上游帖子接口反查，请使用原推文的 `/status/<id>` 链接。
 - 请勿让多个运行实例共用同一个 `BOT_TOKEN` 同时轮询。
 

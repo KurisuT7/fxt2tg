@@ -38,11 +38,18 @@ class PostReference:
     post_id: str
 
 
+MAX_MEDIA_ITEMS = 100
+
+
 class ExtractError(RuntimeError):
     pass
 
 
 class UnsupportedContentError(ExtractError):
+    pass
+
+
+class MediaLimitError(ExtractError):
     pass
 
 
@@ -135,7 +142,12 @@ def _typed_links(text: str, raw_text: object) -> str:
     return text
 
 
-def parse_post(payload: dict[str, object], *, article_url: str | None = None) -> Post:
+def parse_post(
+    payload: dict[str, object],
+    *,
+    article_url: str | None = None,
+    max_media: int = MAX_MEDIA_ITEMS,
+) -> Post:
     code = payload.get("code")
     status = payload.get("status")
     if code != 200 or not isinstance(status, dict):
@@ -171,28 +183,29 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
         if not isinstance(raw, dict):
             continue
         media_type = raw.get("type")
+        asset: MediaAsset | None = None
         if media_type == "photo":
             url = raw.get("url")
             if isinstance(url, str) and url:
-                media.append(
-                    MediaAsset(
-                        "photo",
-                        original_photo_url(url),
-                        _positive_int(raw.get("width")),
-                        _positive_int(raw.get("height")),
-                    )
+                asset = MediaAsset(
+                    "photo",
+                    original_photo_url(url),
+                    _positive_int(raw.get("width")),
+                    _positive_int(raw.get("height")),
                 )
         elif media_type in {"video", "gif"}:
             url = _best_video_url(raw)
             if url:
-                media.append(
-                    MediaAsset(
-                        "animation" if media_type == "gif" else "video",
-                        url,
-                        _positive_int(raw.get("width")),
-                        _positive_int(raw.get("height")),
-                    )
+                asset = MediaAsset(
+                    "animation" if media_type == "gif" else "video",
+                    url,
+                    _positive_int(raw.get("width")),
+                    _positive_int(raw.get("height")),
                 )
+        if asset is not None:
+            if len(media) >= max_media:
+                raise MediaLimitError(f"Post exceeds maximum of {max_media} media items")
+            media.append(asset)
 
     return Post(
         status_id=status_id,
@@ -217,6 +230,8 @@ def parse_pixiv_post(
     artwork_id: str,
     detail_payload: dict[str, object],
     pages_payload: dict[str, object],
+    *,
+    max_media: int = MAX_MEDIA_ITEMS,
 ) -> Post:
     detail = detail_payload.get("body")
     pages = pages_payload.get("body")
@@ -242,6 +257,8 @@ def parse_pixiv_post(
             continue
         original = urls.get("original")
         if isinstance(original, str) and original:
+            if len(media) >= max_media:
+                raise MediaLimitError(f"Artwork exceeds maximum of {max_media} media items")
             media.append(
                 MediaAsset(
                     "photo",

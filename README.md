@@ -120,9 +120,10 @@ Available to `OWNER_ID` and allowlisted users:
   text (or Pixiv title and description).
 - Reply `/spoiler` to an existing preview: generate a copy with media spoiler masks.
 - Reply `/combine` to at least two previews in order, then send `/combine` alone: combine their
-  media and source links into one draft while keeping per-item spoiler masks. Reply `/combine` to a
-  selected preview again to remove it, or send `/combine` with fewer than two items selected to
-  cancel. Reply `/text` to a combined preview to include each post's text.
+  media and source links into one draft while keeping per-item spoiler masks (up to 20 previews and
+  100 media items). Reply `/combine` to a selected preview again to remove it, or send `/combine`
+  with fewer than two items selected to cancel. Reply `/text` to a combined preview to include each
+  post's text.
 - `/help`: show command summary.
 - `/id`: show the caller's numeric Telegram user ID (also available to unlisted users).
 
@@ -190,8 +191,9 @@ curl -X POST http://127.0.0.1:8082/fxt2tg/ingest \
 ```
 
 Both `/ingest` and `/fxt2tg/ingest` are accepted. Valid requests return `202 Accepted` immediately
-and deliver a silent preview draft to `OWNER_ID`. Pass `"mode": "text"` or `"spoiler": true` in the
-JSON body (or `?mode=text&spoiler=1`) when needed.
+and deliver a silent preview draft to `OWNER_ID` (returning `429 Too Many Requests` if the
+background ingest queue is full). Pass `"mode": "text"` or `"spoiler": true` in the JSON body (or
+`?mode=text&spoiler=1`) when needed.
 
 ### Videos larger than 50 MB
 
@@ -219,10 +221,11 @@ step and a 10-minute cloud re-login cooldown.
 - X post metadata is fetched from `FX_API_BASE` ([FxEmbed](https://github.com/FxEmbed/FxEmbed));
   Pixiv metadata and images are fetched from `www.pixiv.net` and `i.pximg.net`; X Articles create
   unlisted pages on `telegra.ph`; media previews and channel posts are uploaded to Telegram.
-- Downloaded media files are written to temporary directories and deleted after each upload
-  attempt. SQLite state in `DATA_DIR/fxt2tg.sqlite3` persists allowlisted user IDs, drafts,
-  message mappings, publication records, and Telegraph tokens/URLs; bot and ingest tokens are read
-  only from environment variables.
+- Downloaded media files are staged in temporary directories one upload batch at a time and deleted
+  after each batch (capped at 100 media items per post and bounded by per-file and per-draft byte
+  budgets plus a shared download concurrency limit). SQLite state in `DATA_DIR/fxt2tg.sqlite3`
+  persists allowlisted user IDs, drafts, message mappings, publication records, and Telegraph
+  tokens/URLs; bot and ingest tokens are read only from environment variables.
 - Standalone `https://x.com/i/article/<id>` URLs are not resolved by the upstream status endpoint;
   share the parent `/status/<id>` post URL instead.
 - Do not run multiple polling instances with the same `BOT_TOKEN`.

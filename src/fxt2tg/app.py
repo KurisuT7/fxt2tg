@@ -41,8 +41,10 @@ from telegram.ext import (
 from . import __version__
 from .config import Config
 from .extractor import (
+    MAX_MEDIA_ITEMS,
     ExtractError,
     FxTwitterClient,
+    MediaLimitError,
     PixivClient,
     PostReference,
     UnsupportedContentError,
@@ -64,6 +66,10 @@ from .storage import Storage
 from .telegraph import TelegraphClient
 
 LOGGER = logging.getLogger("fxt2tg")
+
+MAX_COMBINE_DRAFTS = 20
+MAX_COMBINE_MEDIA = MAX_MEDIA_ITEMS
+MAX_INGEST_TASKS = 8
 
 
 class RedactingFormatter(logging.Formatter):
@@ -214,6 +220,10 @@ class FxT2TGBot:
                     post = await client.get_post(reference.post_id)
                 except UnsupportedContentError:
                     result = self._guest_notice("暂不支持 Pixiv 动图（ugoira）。")
+                except MediaLimitError:
+                    result = self._guest_notice(
+                        f"这条内容的媒体数量超过上限（最多 {MAX_MEDIA_ITEMS} 项）。"
+                    )
                 except ExtractError as exc:
                     LOGGER.info("Guest extraction failed for %s:%s: %s", reference.provider, reference.post_id, exc)
                     result = self._guest_notice("无法读取这条内容。")
@@ -585,6 +595,14 @@ class FxT2TGBot:
 
             posts = tuple(post for draft, _ in selected for post in draft.posts)
             media_spoilers = tuple(mask for _, masks in selected for mask in masks)
+            if len(selected) > MAX_COMBINE_DRAFTS:
+                await message.reply_text(f"最多只能合并 {MAX_COMBINE_DRAFTS} 份预览，请先移除多余项。")
+                return
+            if sum(len(post.media) for post in posts) > MAX_COMBINE_MEDIA:
+                await message.reply_text(
+                    f"合并后的媒体总数不能超过 {MAX_COMBINE_MEDIA} 项，请先移除多余项。"
+                )
+                return
             if any(self.storage.published_for_draft(draft) for draft, _ in selected):
                 await message.reply_text("所选内容已有发布记录，请移除后再生成合并预览。")
                 return
@@ -616,6 +634,14 @@ class FxT2TGBot:
             return
         if self.storage.published_for_draft(draft):
             await message.reply_text("所选内容已有发布记录，无法合并为新的待发布投稿。")
+            return
+        if len(selected) >= MAX_COMBINE_DRAFTS:
+            await message.reply_text(f"最多只能合并 {MAX_COMBINE_DRAFTS} 份预览。")
+            return
+        selected_media = sum(len(post.media) for item, _ in selected for post in item.posts)
+        draft_media = sum(len(post.media) for post in draft.posts)
+        if selected_media + draft_media > MAX_COMBINE_MEDIA:
+            await message.reply_text(f"合并后的媒体总数不能超过 {MAX_COMBINE_MEDIA} 项。")
             return
         selected.append((draft, self.replied_media_spoilers(message, draft)))
         self.storage.set_combine_selection(update.effective_user.id, selected)
@@ -758,6 +784,17 @@ class FxT2TGBot:
             )
             await update.effective_message.reply_text("暂不支持 Pixiv 动图（ugoira）。")
             return
+        except MediaLimitError as exc:
+            LOGGER.info(
+                "Media limit exceeded for %s:%s: %s",
+                reference.provider,
+                reference.post_id,
+                str(exc),
+            )
+            await update.effective_message.reply_text(
+                f"这条内容的媒体数量超过上限（最多 {MAX_MEDIA_ITEMS} 项）。"
+            )
+            return
         except ExtractError as exc:
             LOGGER.info(
                 "Post extraction failed for %s:%s: %s",
@@ -895,6 +932,10 @@ class FxT2TGBot:
                 await self._write_http(writer, 400, {"ok": False, "error": "invalid_link"})
                 return
 
+            if len(self._ingest_tasks) >= MAX_INGEST_TASKS:
+                await self._write_http(writer, 429, {"ok": False, "error": "too_many_requests"})
+                return
+
             task = asyncio.create_task(
                 self.ingest_to_owner(bot, reference, mode=mode, spoiler=spoiler)
             )
@@ -947,6 +988,8 @@ class FxT2TGBot:
             401: "Unauthorized",
             404: "Not Found",
             413: "Payload Too Large",
+            429: "Too Many Requests",
+            503: "Service Unavailable",
         }
         body = json.dumps(payload).encode("utf-8")
         head = (
@@ -977,6 +1020,16 @@ class FxT2TGBot:
             try:
                 await bot.send_message(
                     owner_id, "暂不支持 Pixiv 动图（ugoira）。", disable_notification=True
+                )
+            except TelegramError:
+                pass
+            return
+        except MediaLimitError:
+            try:
+                await bot.send_message(
+                    owner_id,
+                    f"这条内容的媒体数量超过上限（最多 {MAX_MEDIA_ITEMS} 项）。",
+                    disable_notification=True,
                 )
             except TelegramError:
                 pass

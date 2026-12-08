@@ -5,8 +5,10 @@ from pathlib import Path
 import httpx
 
 from fxt2tg.extractor import (
+    MAX_MEDIA_ITEMS,
     ExtractError,
     FxTwitterClient,
+    MediaLimitError,
     PostReference,
     extract_post_reference,
     extract_status_id,
@@ -279,6 +281,67 @@ class ExtractorTests(unittest.TestCase):
                 {"error": False, "body": {"illustType": 2}},
                 {"error": False, "body": []},
             )
+
+    def test_parse_post_enforces_max_media_items(self) -> None:
+        def make_payload(count: int) -> dict[str, object]:
+            return {
+                "code": 200,
+                "status": {
+                    "id": "1000000000000000099",
+                    "url": "https://x.com/user/status/1000000000000000099",
+                    "text": "",
+                    "author": {"name": "User", "screen_name": "user"},
+                    "media": {
+                        "all": [
+                            {
+                                "type": "photo",
+                                "url": f"https://pbs.twimg.com/media/{index}.jpg",
+                                "width": 800,
+                                "height": 800,
+                            }
+                            for index in range(count)
+                        ]
+                    },
+                },
+            }
+
+        allowed = parse_post(make_payload(MAX_MEDIA_ITEMS))
+        self.assertEqual(len(allowed.media), MAX_MEDIA_ITEMS)
+
+        with self.assertRaises(MediaLimitError) as ctx:
+            parse_post(make_payload(MAX_MEDIA_ITEMS + 1))
+        self.assertIsInstance(ctx.exception, ExtractError)
+
+    def test_parse_pixiv_post_enforces_max_media_items(self) -> None:
+        detail = {
+            "error": False,
+            "body": {
+                "illustType": 1,
+                "title": "Manga",
+                "description": "",
+                "userName": "Artist",
+            },
+        }
+
+        def make_pages(count: int) -> dict[str, object]:
+            return {
+                "error": False,
+                "body": [
+                    {
+                        "urls": {"original": f"https://i.pximg.net/p{index}.jpg"},
+                        "width": 1000,
+                        "height": 1400,
+                    }
+                    for index in range(count)
+                ],
+            }
+
+        allowed = parse_pixiv_post("20000001", detail, make_pages(MAX_MEDIA_ITEMS))
+        self.assertEqual(len(allowed.media), MAX_MEDIA_ITEMS)
+
+        with self.assertRaises(MediaLimitError) as ctx:
+            parse_pixiv_post("20000001", detail, make_pages(150))
+        self.assertIsInstance(ctx.exception, ExtractError)
 
     def test_parse_post_formats_article_with_optional_extra_text(self) -> None:
         payload = {

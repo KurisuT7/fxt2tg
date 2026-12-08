@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import unittest
@@ -11,7 +12,15 @@ from telegram import InputFile, LinkPreviewOptions
 from telegram.request._requestparameter import RequestParameter
 
 from fxt2tg.models import Draft, MediaAsset, Post
-from fxt2tg.sender import SendError, _download, _send_media, send_draft
+from fxt2tg.sender import (
+    ALBUM_LIMIT,
+    MAX_CONCURRENT_DOWNLOAD_JOBS,
+    RICH_MEDIA_LIMIT,
+    SendError,
+    _download,
+    _send_media,
+    send_draft,
+)
 
 
 class FakeBot:
@@ -792,6 +801,180 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             LinkPreviewOptions(url="https://telegra.ph/Example-Article-Title-01-01"),
         )
         self.assertIn("Author commentary", kwargs["text"])
+
+    async def test_rich_send_stages_and_cleans_temp_files_per_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as sandbox_tmp:
+            peak_staged = 0
+            staged_per_upload: list[int] = []
+
+            def count_staged_files() -> int:
+                return sum(
+                    1
+                    for batch_dir in Path(sandbox_tmp).glob("fxt2tg-*")
+                    if batch_dir.is_dir()
+                    for item in batch_dir.iterdir()
+                    if item.is_file()
+                )
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                nonlocal peak_staged
+                peak_staged = max(peak_staged, count_staged_files())
+                return httpx.Response(200, content=b"img-bytes")
+
+            class InspectingBot(FakeBot):
+                async def do_api_request(self, endpoint, *, api_kwargs, return_type):
+                    nonlocal peak_staged
+                    current = count_staged_files()
+                    peak_staged = max(peak_staged, current)
+                    staged_per_upload.append(current)
+                    return await super().do_api_request(
+                        endpoint, api_kwargs=api_kwargs, return_type=return_type
+                    )
+
+            assets = tuple(
+                MediaAsset("photo", f"https://pbs.twimg.com/media/{index}.jpg", 900, 1200)
+                for index in range(120)
+            )
+            base = draft()
+            bulk_draft = replace(base, post=replace(base.post, media=assets))
+            bot = InspectingBot()
+            transport = httpx.MockTransport(handler)
+            original_client = httpx.AsyncClient
+            original_tempdir = tempfile.TemporaryDirectory
+
+            def client(**kwargs):
+                return original_client(transport=transport, **kwargs)
+
+            def tempdir(**kwargs):
+                return original_tempdir(dir=sandbox_tmp, **kwargs)
+
+            with (
+                patch("fxt2tg.sender.httpx.AsyncClient", client),
+                patch("fxt2tg.sender.tempfile.TemporaryDirectory", tempdir),
+            ):
+                messages, cached = await send_draft(bot, 42, bulk_draft)
+
+            self.assertEqual(len(messages), 3)
+            self.assertEqual(len(cached), 120)
+            self.assertEqual(staged_per_upload, [RICH_MEDIA_LIMIT, RICH_MEDIA_LIMIT, 20])
+            self.assertLessEqual(peak_staged, RICH_MEDIA_LIMIT)
+            self.assertEqual(count_staged_files(), 0)
+            self.assertEqual(list(Path(sandbox_tmp).glob("fxt2tg-*")), [])
+
+    async def test_native_album_stages_and_cleans_temp_files_per_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as sandbox_tmp:
+            staged_per_upload: list[int] = []
+
+            def count_staged_files() -> int:
+                return sum(
+                    1
+                    for batch_dir in Path(sandbox_tmp).glob("fxt2tg-*")
+                    if batch_dir.is_dir()
+                    for item in batch_dir.iterdir()
+                    if item.is_file()
+                )
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(200, content=b"img-bytes")
+
+            class InspectingBot(FakeBot):
+                async def send_media_group(self, **kwargs):
+                    staged_per_upload.append(count_staged_files())
+                    return await super().send_media_group(**kwargs)
+
+            assets = tuple(
+                MediaAsset("photo", f"https://pbs.twimg.com/media/{index}.jpg", 900, 1200)
+                for index in range(ALBUM_LIMIT + 2)
+            )
+            base = draft()
+            album_draft = replace(base, post=replace(base.post, media=assets))
+            bot = InspectingBot()
+            transport = httpx.MockTransport(handler)
+            original_client = httpx.AsyncClient
+            original_tempdir = tempfile.TemporaryDirectory
+
+            def client(**kwargs):
+                return original_client(transport=transport, **kwargs)
+
+            def tempdir(**kwargs):
+                return original_tempdir(dir=sandbox_tmp, **kwargs)
+
+            with (
+                patch("fxt2tg.sender.should_use_slideshow", return_value=False),
+                patch("fxt2tg.sender.httpx.AsyncClient", client),
+                patch("fxt2tg.sender.tempfile.TemporaryDirectory", tempdir),
+            ):
+                messages, cached = await send_draft(bot, 42, album_draft)
+
+            self.assertEqual(len(messages), ALBUM_LIMIT + 2)
+            self.assertEqual(len(cached), ALBUM_LIMIT + 2)
+            self.assertEqual(staged_per_upload, [ALBUM_LIMIT, 2])
+            self.assertEqual(count_staged_files(), 0)
+
+    async def test_aggregate_byte_budget_rejects_and_cleans_partial_messages(self) -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"x" * 1000)
+
+        assets = tuple(
+            MediaAsset("photo", f"https://pbs.twimg.com/media/{index}.jpg", 900, 1200)
+            for index in range(RICH_MEDIA_LIMIT + 2)
+        )
+        base = draft()
+        bulk_draft = replace(base, post=replace(base.post, media=assets))
+        bot = FakeBot()
+        transport = httpx.MockTransport(handler)
+        original_client = httpx.AsyncClient
+
+        def client(**kwargs):
+            return original_client(transport=transport, **kwargs)
+
+        with (
+            patch("fxt2tg.sender.httpx.AsyncClient", client),
+            self.assertRaisesRegex(SendError, "Total media size"),
+        ):
+            await send_draft(
+                bot,
+                42,
+                bulk_draft,
+                max_total_bytes=RICH_MEDIA_LIMIT * 1000 + 500,
+            )
+
+        self.assertEqual([name for name, _ in bot.calls], ["rich", "delete"])
+        self.assertEqual(bot.calls[1][1], {"chat_id": 42, "message_id": 20})
+
+    async def test_send_draft_limits_concurrent_download_jobs(self) -> None:
+        active = 0
+        peak = 0
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(0.03)
+                return httpx.Response(200, content=b"data")
+            finally:
+                active -= 1
+
+        base = draft()
+        uncached = replace(
+            base,
+            post=replace(
+                base.post,
+                media=(MediaAsset("photo", "https://pbs.twimg.com/media/slow.jpg"),),
+            ),
+        )
+        transport = httpx.MockTransport(handler)
+        original_client = httpx.AsyncClient
+
+        def client(**kwargs):
+            return original_client(transport=transport, **kwargs)
+
+        with patch("fxt2tg.sender.httpx.AsyncClient", client):
+            await asyncio.gather(*(send_draft(FakeBot(), 42, uncached) for _ in range(10)))
+
+        self.assertGreater(peak, 0)
+        self.assertLessEqual(peak, MAX_CONCURRENT_DOWNLOAD_JOBS)
 
 
 if __name__ == "__main__":
