@@ -7,6 +7,7 @@ import httpx
 from fxt2tg.extractor import (
     ExtractError,
     FxTwitterClient,
+    PixivClient,
     PostReference,
     extract_post_reference,
     extract_status_id,
@@ -280,6 +281,39 @@ class ExtractorTests(unittest.TestCase):
                 {"error": False, "body": []},
             )
 
+    def test_parse_post_classifies_api_error_codes_and_messages(self) -> None:
+        cases = [
+            ({"code": 404, "message": "NOT_FOUND"}, "not_found"),
+            ({"code": 401, "message": "PRIVATE_TWEET"}, "forbidden"),
+            ({"code": 403, "message": "FORBIDDEN"}, "forbidden"),
+            ({"code": 429, "message": "RATE_LIMITED"}, "rate_limited"),
+            ({"code": 500, "message": "INTERNAL_ERROR"}, "upstream_error"),
+            ({"code": 500, "message": "Tweet is private"}, "forbidden"),
+        ]
+        for payload, expected_reason in cases:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ExtractError) as ctx:
+                    parse_post(payload)
+                self.assertEqual(ctx.exception.reason, expected_reason)
+
+    def test_parse_pixiv_post_classifies_error_messages(self) -> None:
+        cases = [
+            ("該当作品は削除されたか、存在しない作品IDです。", "not_found"),
+            ("この作品は非公開です。", "forbidden"),
+            ("ログインして閲覧してください。", "forbidden"),
+            ("Too many requests", "rate_limited"),
+            ("Unexpected backend error", "upstream_error"),
+        ]
+        for message, expected_reason in cases:
+            with self.subTest(message=message):
+                with self.assertRaises(ExtractError) as ctx:
+                    parse_pixiv_post(
+                        "123",
+                        {"error": True, "message": message, "body": []},
+                        {"error": False, "body": []},
+                    )
+                self.assertEqual(ctx.exception.reason, expected_reason)
+
     def test_parse_post_formats_article_with_optional_extra_text(self) -> None:
         payload = {
             "code": 200,
@@ -359,6 +393,78 @@ class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
                 await fx.close()
                 await telegraph.close()
                 storage.close()
+
+    async def test_fxtwitter_client_classifies_http_statuses_and_timeouts(self) -> None:
+        cases = [
+            (404, "not_found"),
+            (403, "forbidden"),
+            (429, "rate_limited"),
+            (502, "upstream_error"),
+        ]
+        for status_code, expected_reason in cases:
+            with self.subTest(status_code=status_code):
+                async def handler(
+                    request: httpx.Request, code: int = status_code
+                ) -> httpx.Response:
+                    return httpx.Response(code, json={"code": code})
+
+                fx = FxTwitterClient(
+                    "https://api.fxtwitter.com",
+                    transport=httpx.MockTransport(handler),
+                )
+                try:
+                    with self.assertRaises(ExtractError) as ctx:
+                        await fx.get_post("1234567890")
+                    self.assertEqual(ctx.exception.reason, expected_reason)
+                finally:
+                    await fx.close()
+
+        async def timeout_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        fx = FxTwitterClient(
+            "https://api.fxtwitter.com",
+            transport=httpx.MockTransport(timeout_handler),
+        )
+        try:
+            with self.assertRaises(ExtractError) as ctx:
+                await fx.get_post("1234567890")
+            self.assertEqual(ctx.exception.reason, "timeout")
+        finally:
+            await fx.close()
+
+    async def test_pixiv_client_classifies_http_statuses_and_timeouts(self) -> None:
+        cases = [
+            (404, "not_found"),
+            (403, "forbidden"),
+            (429, "rate_limited"),
+            (500, "upstream_error"),
+        ]
+        for status_code, expected_reason in cases:
+            with self.subTest(status_code=status_code):
+                async def handler(
+                    request: httpx.Request, code: int = status_code
+                ) -> httpx.Response:
+                    return httpx.Response(code, json={"error": True, "message": "err"})
+
+                pixiv = PixivClient(transport=httpx.MockTransport(handler))
+                try:
+                    with self.assertRaises(ExtractError) as ctx:
+                        await pixiv.get_post("10000001")
+                    self.assertEqual(ctx.exception.reason, expected_reason)
+                finally:
+                    await pixiv.close()
+
+        async def timeout_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectTimeout("timed out", request=request)
+
+        pixiv = PixivClient(transport=httpx.MockTransport(timeout_handler))
+        try:
+            with self.assertRaises(ExtractError) as ctx:
+                await pixiv.get_post("10000001")
+            self.assertEqual(ctx.exception.reason, "timeout")
+        finally:
+            await pixiv.close()
 
 
 if __name__ == "__main__":

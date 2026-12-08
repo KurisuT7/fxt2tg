@@ -38,12 +38,70 @@ class PostReference:
     post_id: str
 
 
+ExtractErrorReason = Literal[
+    "not_found",
+    "forbidden",
+    "rate_limited",
+    "timeout",
+    "upstream_error",
+]
+
+
 class ExtractError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, reason: ExtractErrorReason = "upstream_error") -> None:
+        super().__init__(message)
+        self.reason: ExtractErrorReason = reason
 
 
 class UnsupportedContentError(ExtractError):
     pass
+
+
+def _classify_http_status(status_code: int) -> ExtractErrorReason:
+    if status_code in (404, 410):
+        return "not_found"
+    if status_code in (401, 403):
+        return "forbidden"
+    if status_code == 429:
+        return "rate_limited"
+    return "upstream_error"
+
+
+def _classify_api_message(*messages: object) -> ExtractErrorReason:
+    combined = " ".join(
+        value.strip().lower() for value in messages if isinstance(value, str) and value.strip()
+    )
+    if not combined:
+        return "upstream_error"
+    if any(
+        token in combined
+        for token in ("not_found", "not found", "deleted", "does not exist", "削除", "存在しない", "404")
+    ):
+        return "not_found"
+    if any(
+        token in combined
+        for token in (
+            "private",
+            "forbidden",
+            "restricted",
+            "login",
+            "not allowed",
+            "unauthorized",
+            "非公開",
+            "公開されていません",
+            "アクセスできません",
+            "ログイン",
+            "閲覧",
+            "r-18",
+            "r18",
+            "403",
+            "401",
+        )
+    ):
+        return "forbidden"
+    if any(token in combined for token in ("rate_limit", "rate limit", "too many", "429")):
+        return "rate_limited"
+    return "upstream_error"
 
 
 def extract_status_id(text: str) -> str | None:
@@ -139,12 +197,17 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
     code = payload.get("code")
     status = payload.get("status")
     if code != 200 or not isinstance(status, dict):
-        raise ExtractError("FxTwitter could not read this post")
+        reason: ExtractErrorReason = "upstream_error"
+        if isinstance(code, int) and not isinstance(code, bool):
+            reason = _classify_http_status(code)
+        if reason == "upstream_error":
+            reason = _classify_api_message(payload.get("message"))
+        raise ExtractError("FxTwitter could not read this post", reason=reason)
 
     status_id = str(status.get("id") or "")
     source_url = str(status.get("url") or "")
     if not status_id or not source_url:
-        raise ExtractError("FxTwitter returned an incomplete post")
+        raise ExtractError("FxTwitter returned an incomplete post", reason="upstream_error")
 
     author = status.get("author") if isinstance(status.get("author"), dict) else {}
     article = parse_article(status)
@@ -226,7 +289,8 @@ def parse_pixiv_post(
         or not isinstance(detail, dict)
         or not isinstance(pages, list)
     ):
-        raise ExtractError("Pixiv could not read this artwork")
+        reason = _classify_api_message(detail_payload.get("message"), pages_payload.get("message"))
+        raise ExtractError("Pixiv could not read this artwork", reason=reason)
 
     if detail.get("illustType") == 2:
         raise UnsupportedContentError("Pixiv ugoira is not supported")
@@ -296,10 +360,17 @@ class FxTwitterClient:
             response = await self._client.get(f"/2/status/{status_id}")
             response.raise_for_status()
             payload = response.json()
+        except httpx.TimeoutException as exc:
+            raise ExtractError("FxTwitter request timed out", reason="timeout") from exc
+        except httpx.HTTPStatusError as exc:
+            reason = _classify_http_status(exc.response.status_code)
+            raise ExtractError(
+                f"FxTwitter returned HTTP {exc.response.status_code}", reason=reason
+            ) from exc
         except (httpx.HTTPError, ValueError) as exc:
-            raise ExtractError("Could not reach FxTwitter") from exc
+            raise ExtractError("Could not reach FxTwitter", reason="upstream_error") from exc
         if not isinstance(payload, dict):
-            raise ExtractError("FxTwitter returned an invalid response")
+            raise ExtractError("FxTwitter returned an invalid response", reason="upstream_error")
 
         article_url: str | None = None
         status = payload.get("status")
@@ -309,16 +380,24 @@ class FxTwitterClient:
                 try:
                     article_url = await self._telegraph.publish_article(article)
                 except TelegraphError as exc:
-                    raise ExtractError("Could not publish article to Telegraph") from exc
+                    raise ExtractError(
+                        "Could not publish article to Telegraph", reason="upstream_error"
+                    ) from exc
         return parse_post(payload, article_url=article_url)
 
 
 class PixivClient:
-    def __init__(self, *, timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        *,
+        timeout: float = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self._client = httpx.AsyncClient(
             base_url="https://www.pixiv.net",
             timeout=httpx.Timeout(timeout),
             follow_redirects=True,
+            transport=transport,
             headers={
                 "User-Agent": f"FxT2TG/{__version__} (+Telegram bot)",
                 "Referer": "https://www.pixiv.net/",
@@ -331,15 +410,22 @@ class PixivClient:
     async def get_post(self, artwork_id: str) -> Post:
         try:
             detail_response = await self._client.get(f"/ajax/illust/{artwork_id}")
-            pages_response = await self._client.get(f"/ajax/illust/{artwork_id}/pages")
             detail_response.raise_for_status()
+            pages_response = await self._client.get(f"/ajax/illust/{artwork_id}/pages")
             pages_response.raise_for_status()
             detail_payload = detail_response.json()
             pages_payload = pages_response.json()
+        except httpx.TimeoutException as exc:
+            raise ExtractError("Pixiv request timed out", reason="timeout") from exc
+        except httpx.HTTPStatusError as exc:
+            reason = _classify_http_status(exc.response.status_code)
+            raise ExtractError(
+                f"Pixiv returned HTTP {exc.response.status_code}", reason=reason
+            ) from exc
         except (httpx.HTTPError, ValueError) as exc:
-            raise ExtractError("Could not reach Pixiv") from exc
+            raise ExtractError("Could not reach Pixiv", reason="upstream_error") from exc
         if not isinstance(detail_payload, dict) or not isinstance(pages_payload, dict):
-            raise ExtractError("Pixiv returned an invalid response")
+            raise ExtractError("Pixiv returned an invalid response", reason="upstream_error")
         return parse_pixiv_post(artwork_id, detail_payload, pages_payload)
 
 

@@ -7,14 +7,14 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from telegram import Update
-from telegram.error import BadRequest
+from telegram.error import BadRequest, Forbidden
 
 from fxt2tg import __version__
 from fxt2tg.app import FxT2TGBot, build_application, main
 from fxt2tg.config import Config
-from fxt2tg.extractor import UnsupportedContentError
+from fxt2tg.extractor import ExtractError, PostReference, UnsupportedContentError
 from fxt2tg.models import MediaAsset, Post
-from fxt2tg.sender import SendError
+from fxt2tg.sender import MAX_DOWNLOAD_BYTES, MediaTooLargeError, SendError
 
 
 class AppTests(unittest.IsolatedAsyncioTestCase):
@@ -1008,6 +1008,228 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             )
         get_post.assert_not_awaited()
         inline_query.answer.assert_awaited_once_with([], cache_time=0, is_personal=True)
+
+    async def test_inline_query_partial_input_returns_empty(self) -> None:
+        inline_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query="https://x.com/a/stat",
+            answer=AsyncMock(),
+        )
+        await self.service.inline_preview(
+            SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=AsyncMock())
+        )
+        inline_query.answer.assert_awaited_once_with([], cache_time=0, is_personal=True)
+
+    async def test_inline_query_returns_notice_card_on_extraction_errors(self) -> None:
+        cases = [
+            (
+                UnsupportedContentError("Pixiv ugoira is not supported"),
+                "https://www.pixiv.net/artworks/123",
+                "pixiv",
+                "动图（ugoira）",
+            ),
+            (
+                ExtractError("secret-url-token", reason="not_found"),
+                self.post.source_url,
+                "x",
+                "找不到这条内容",
+            ),
+            (
+                ExtractError("secret-url-token", reason="timeout"),
+                self.post.source_url,
+                "x",
+                "超时",
+            ),
+        ]
+        for exc, query_text, provider, expected in cases:
+            with self.subTest(expected=expected):
+                inline_query = SimpleNamespace(
+                    from_user=SimpleNamespace(id=42),
+                    query=query_text,
+                    answer=AsyncMock(),
+                )
+                client = self.service.fx if provider == "x" else self.service.pixiv
+                with patch.object(client, "get_post", AsyncMock(side_effect=exc)):
+                    await self.service.inline_preview(
+                        SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=AsyncMock())
+                    )
+                results = inline_query.answer.await_args.args[0]
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0].type, "article")
+                self.assertIn(expected, results[0].description)
+                self.assertNotIn("secret-url-token", results[0].description)
+                self.assertEqual(
+                    results[0].input_message_content.message_text, results[0].description
+                )
+
+    async def test_inline_query_includes_media_failure_card_alongside_clean_link(self) -> None:
+        cases = [
+            (
+                Forbidden("Forbidden: bot can't initiate conversation with a user"),
+                "/start",
+            ),
+            (
+                MediaTooLargeError(
+                    "Media is larger than the 50 MB cloud Bot API limit",
+                    limit_label="50 MB cloud Bot API",
+                    limit_bytes=MAX_DOWNLOAD_BYTES,
+                ),
+                "50 MB",
+            ),
+            (
+                httpx.ReadTimeout("timed out"),
+                "超时",
+            ),
+        ]
+        for exc, expected in cases:
+            with self.subTest(expected=expected):
+                inline_query = SimpleNamespace(
+                    from_user=SimpleNamespace(id=42),
+                    query=self.post.source_url,
+                    answer=AsyncMock(),
+                )
+                with (
+                    patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+                    patch("fxt2tg.app.send_draft", AsyncMock(side_effect=exc)),
+                ):
+                    await self.service.inline_preview(
+                        SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=AsyncMock())
+                    )
+                results = inline_query.answer.await_args.args[0]
+                self.assertEqual(len(results), 2)
+                self.assertEqual(results[0].type, "article")
+                self.assertIn(expected, results[0].description)
+                self.assertEqual(results[1].id, f"link:{self.post.status_id}")
+
+    async def test_private_preview_maps_extraction_and_media_errors(self) -> None:
+        extract_cases = [
+            (ExtractError("raw-secret", reason="not_found"), "找不到这条内容"),
+            (ExtractError("raw-secret", reason="forbidden"), "私密"),
+            (ExtractError("raw-secret", reason="rate_limited"), "过于频繁"),
+            (ExtractError("raw-secret", reason="timeout"), "超时"),
+        ]
+        for exc, expected in extract_cases:
+            with self.subTest(reason=exc.reason):
+                update, message = self.update_for(42, self.post.source_url)
+                with patch.object(self.service.fx, "get_post", AsyncMock(side_effect=exc)):
+                    await self.service.preview_link(update, SimpleNamespace(bot=object()))
+                reply = message.reply_text.await_args.args[0]
+                self.assertIn(expected, reply)
+                self.assertNotIn("raw-secret", reply)
+
+        media_cases = [
+            (
+                MediaTooLargeError(
+                    "Media is larger than the 50 MB cloud Bot API limit",
+                    limit_label="50 MB cloud Bot API",
+                    limit_bytes=MAX_DOWNLOAD_BYTES,
+                ),
+                "50 MB",
+            ),
+            (httpx.ReadTimeout("timed out"), "超时"),
+        ]
+        for exc, expected in media_cases:
+            with self.subTest(expected=expected):
+                update, message = self.update_for(42, self.post.source_url)
+                with (
+                    patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+                    patch("fxt2tg.app.send_draft", AsyncMock(side_effect=exc)),
+                ):
+                    await self.service.preview_link(update, SimpleNamespace(bot=object()))
+                reply = message.reply_text.await_args.args[0]
+                self.assertIn(expected, reply)
+
+    async def test_guest_mode_maps_unstarted_chat_and_size_limit(self) -> None:
+        cases = [
+            (
+                Forbidden("Forbidden: bot can't initiate conversation with a user"),
+                "/start",
+            ),
+            (
+                MediaTooLargeError(
+                    "Media is larger than the 50 MB cloud Bot API limit",
+                    limit_label="50 MB cloud Bot API",
+                    limit_bytes=MAX_DOWNLOAD_BYTES,
+                ),
+                "50 MB",
+            ),
+        ]
+        for exc, expected in cases:
+            with self.subTest(expected=expected):
+                message = SimpleNamespace(
+                    guest_query_id="guest-err",
+                    from_user=SimpleNamespace(id=42),
+                    sender_chat=None,
+                    text=f"@testbot {self.post.source_url}",
+                    caption=None,
+                    reply_to_message=None,
+                )
+                bot = AsyncMock(username="testbot")
+                with (
+                    patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+                    patch("fxt2tg.app.send_draft", AsyncMock(side_effect=exc)),
+                ):
+                    await self.service.guest_preview(
+                        SimpleNamespace(guest_message=message), SimpleNamespace(bot=bot)
+                    )
+                result = bot.answer_guest_query.await_args.args[1]
+                self.assertIn(expected, result.input_message_content.message_text)
+
+    async def test_spoiler_publish_and_ingest_report_classified_errors(self) -> None:
+        spoiler_update, spoiler_msg = self.update_for(
+            42, "/spoiler", SimpleNamespace(message_id=100)
+        )
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(
+                side_effect=MediaTooLargeError(
+                    "Media is larger than the 50 MB cloud Bot API limit",
+                    limit_label="50 MB cloud Bot API",
+                    limit_bytes=MAX_DOWNLOAD_BYTES,
+                )
+            ),
+        ):
+            await self.service.spoiler(spoiler_update, SimpleNamespace(bot=object()))
+        self.assertIn("50 MB", spoiler_msg.reply_text.await_args.args[0])
+
+        publish_update, publish_msg = self.update_for(
+            42, "/publish", SimpleNamespace(message_id=100)
+        )
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(side_effect=Forbidden("Forbidden: bot is not a member of the channel chat")),
+        ):
+            await self.service.publish(publish_update, SimpleNamespace(bot=object()))
+        self.assertIn("频道", publish_msg.reply_text.await_args.args[0])
+        self.assertIsNone(self.service.storage.published_for_status(self.post.status_id))
+
+        bot = AsyncMock()
+        with patch.object(
+            self.service.fx,
+            "get_post",
+            AsyncMock(side_effect=ExtractError("gone", reason="not_found")),
+        ):
+            await self.service.ingest_to_owner(bot, PostReference("x", "1234567890"))
+        sent_text = bot.send_message.await_args.args[1]
+        self.assertIn("找不到这条内容", sent_text)
+        self.assertIn("x:1234567890", sent_text)
+
+        bot.send_message.reset_mock()
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(
+                    side_effect=MediaTooLargeError(
+                        "Media is larger than the 50 MB cloud Bot API limit",
+                        limit_label="50 MB cloud Bot API",
+                        limit_bytes=MAX_DOWNLOAD_BYTES,
+                    )
+                ),
+            ),
+        ):
+            await self.service.ingest_to_owner(bot, PostReference("x", self.post.status_id))
+        self.assertIn("50 MB", bot.send_message.await_args.args[1])
 
     async def test_http_ingest_authenticates_and_creates_silent_owner_draft(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

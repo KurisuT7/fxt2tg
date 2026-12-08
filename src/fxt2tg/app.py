@@ -9,6 +9,7 @@ import re
 import time
 from collections.abc import Sequence
 from dataclasses import replace
+from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -27,7 +28,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import Forbidden, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -59,11 +60,96 @@ from .render import (
     text_body,
     text_messages,
 )
-from .sender import SendError, send_draft
+from .sender import LOCAL_MAX_VIDEO_BYTES, MediaTooLargeError, SendError, send_draft
 from .storage import Storage
 from .telegraph import TelegraphClient
 
 LOGGER = logging.getLogger("fxt2tg")
+
+SendErrorContext = Literal["preview", "spoiler", "publish", "republish", "guest", "inline"]
+
+
+def _extract_error_notice(
+    exc: ExtractError, *, reference: PostReference | None = None
+) -> str:
+    if isinstance(exc, UnsupportedContentError):
+        return "暂不支持 Pixiv 动图（ugoira）。"
+    if exc.reason == "not_found":
+        base = "找不到这条内容，可能已被删除或链接无效。"
+    elif exc.reason == "forbidden":
+        base = "无法访问这条内容，可能为私密、受限或需要登录查看。"
+    elif exc.reason == "rate_limited":
+        base = "上游接口请求过于频繁，请稍后重试。"
+    elif exc.reason == "timeout":
+        base = "获取内容超时，请稍后重试。"
+    else:
+        base = "无法读取这条内容，上游服务暂时不可用，请稍后重试。"
+    if reference is not None:
+        return f"{base.removesuffix('。')}（{reference.provider}:{reference.post_id}）。"
+    return base
+
+
+def _size_limit_text(exc: MediaTooLargeError) -> str:
+    if exc.limit_bytes >= LOCAL_MAX_VIDEO_BYTES or "2000 MB" in exc.limit_label:
+        return "2000 MB"
+    return "50 MB"
+
+
+def _send_error_notice(exc: Exception, *, context: SendErrorContext) -> str:
+    if isinstance(exc, MediaTooLargeError):
+        size_text = _size_limit_text(exc)
+        if context == "publish":
+            return f"发布失败，媒体文件超过 {size_text} 限制；没有记录为已发布。"
+        if context == "republish":
+            return f"重发失败，媒体文件超过 {size_text} 限制，原发布记录保留。"
+        return f"媒体文件超过 {size_text} 限制，无法发送。"
+
+    if isinstance(exc, Forbidden):
+        if context in ("guest", "inline"):
+            return "无法在私聊中发送媒体，请先私聊本 bot 发送 /start 后重试。"
+        if context == "publish":
+            return "发布失败，bot 没有该频道的发言权限；没有记录为已发布，请检查频道管理员权限后重试。"
+        if context == "republish":
+            return "重发失败，bot 没有该频道的发言权限，原发布记录保留；请检查频道管理员权限后重试。"
+        return "无法发送消息，请先私聊本 bot 发送 /start 或取消屏蔽后重试。"
+
+    if isinstance(exc, (httpx.TimeoutException, TimedOut)):
+        if context == "publish":
+            return "发布超时，媒体下载或上传未完成；没有记录为已发布，请稍后重试。"
+        if context == "republish":
+            return "重发超时，原发布记录保留；请稍后重试 /republish。"
+        if context == "spoiler":
+            return "遮罩预览生成超时，请稍后重试。"
+        return "媒体下载或上传超时，请稍后重试。"
+
+    if isinstance(exc, httpx.HTTPStatusError):
+        status_code = exc.response.status_code
+        if status_code in (404, 410):
+            detail = "媒体资源不存在或已失效"
+        elif status_code in (401, 403):
+            detail = "媒体资源受限，无法下载"
+        elif status_code == 429:
+            detail = "媒体下载请求过于频繁，请稍后重试"
+        else:
+            detail = None
+        if detail is not None:
+            if context == "publish":
+                return f"发布失败，{detail}；没有记录为已发布。"
+            if context == "republish":
+                return f"重发失败，{detail}，原发布记录保留。"
+            return f"{detail}。"
+
+    if context == "publish":
+        return "发布失败，频道权限或媒体上传可能有问题；没有记录为已发布，可以重试。"
+    if context == "republish":
+        return "重发失败，原发布记录保留；可以重试 /republish。"
+    if context == "spoiler":
+        return "遮罩预览生成失败，媒体下载或 Telegram 上传没有成功。"
+    if context == "guest":
+        return "媒体处理失败，请在 bot 私聊中重试。"
+    if context == "inline":
+        return "媒体处理失败，可先发送下方干净链接或在 bot 私聊中重试。"
+    return "预览生成失败，媒体下载或 Telegram 上传没有成功。"
 
 
 class RedactingFormatter(logging.Formatter):
@@ -212,11 +298,15 @@ class FxT2TGBot:
                 try:
                     client = self.fx if reference.provider == "x" else self.pixiv
                     post = await client.get_post(reference.post_id)
-                except UnsupportedContentError:
-                    result = self._guest_notice("暂不支持 Pixiv 动图（ugoira）。")
                 except ExtractError as exc:
-                    LOGGER.info("Guest extraction failed for %s:%s: %s", reference.provider, reference.post_id, exc)
-                    result = self._guest_notice("无法读取这条内容。")
+                    LOGGER.info(
+                        "Guest extraction failed for %s:%s (%s): %s",
+                        reference.provider,
+                        reference.post_id,
+                        exc.reason,
+                        exc,
+                    )
+                    result = self._guest_notice(_extract_error_notice(exc))
                 else:
                     if post.media:
                         staged: list[Message] = []
@@ -241,7 +331,9 @@ class FxT2TGBot:
                                 detail,
                             )
                             await self._answer_guest_notice(
-                                context, message.guest_query_id, "媒体处理失败，请在 bot 私聊中重试。"
+                                context,
+                                message.guest_query_id,
+                                _send_error_notice(exc, context="guest"),
                             )
                         finally:
                             for staged_message in reversed(staged):
@@ -285,14 +377,25 @@ class FxT2TGBot:
         try:
             client = self.fx if reference.provider == "x" else self.pixiv
             post = await client.get_post(reference.post_id)
-        except (UnsupportedContentError, ExtractError) as exc:
+        except ExtractError as exc:
             LOGGER.info(
-                "Inline extraction failed for %s:%s: %s",
+                "Inline extraction failed for %s:%s (%s): %s",
                 reference.provider,
                 reference.post_id,
+                exc.reason,
                 exc,
             )
-            await self._answer_inline(inline_query, [])
+            notice = _extract_error_notice(exc)
+            await self._answer_inline(
+                inline_query,
+                [
+                    self._inline_notice(
+                        "无法预览内容",
+                        notice,
+                        result_id=f"error:{reference.provider}:{reference.post_id}",
+                    )
+                ],
+            )
             return
 
         clean_link = self._clean_link_result(post)
@@ -318,7 +421,12 @@ class FxT2TGBot:
                     time.monotonic() - started,
                     detail,
                 )
-                await self._answer_inline(inline_query, [clean_link])
+                failure_notice = self._inline_notice(
+                    "媒体预览失败",
+                    _send_error_notice(exc, context="inline"),
+                    result_id=f"media-error:{post.status_id}",
+                )
+                await self._answer_inline(inline_query, [failure_notice, clean_link])
             finally:
                 for staged_message in reversed(staged):
                     try:
@@ -368,6 +476,23 @@ class FxT2TGBot:
             title=text,
             input_message_content=InputTextMessageContent(
                 text,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            ),
+        )
+
+    @staticmethod
+    def _inline_notice(
+        title: str,
+        description: str,
+        *,
+        result_id: str = "notice",
+    ) -> InlineQueryResultArticle:
+        return InlineQueryResultArticle(
+            id=result_id,
+            title=title,
+            description=description,
+            input_message_content=InputTextMessageContent(
+                description,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             ),
         )
@@ -664,7 +789,7 @@ class FxT2TGBot:
             LOGGER.warning(
                 "Spoiler preview failed for draft %s: %s", draft.id, type(exc).__name__
             )
-            await message.reply_text("遮罩预览生成失败，媒体下载或 Telegram 上传没有成功。")
+            await message.reply_text(_send_error_notice(exc, context="spoiler"))
             return
 
         draft = self.storage.update_media(draft.id, cached_media)
@@ -723,9 +848,7 @@ class FxT2TGBot:
                 self.storage.publish_failed(draft.id)
             LOGGER.warning("Publish failed for draft %s: %s", draft.id, type(exc).__name__)
             await message.reply_text(
-                "重发失败，原发布记录保留；可以重试 /republish。"
-                if repeat
-                else "发布失败，频道权限或媒体上传可能有问题；没有记录为已发布，可以重试。"
+                _send_error_notice(exc, context="republish" if repeat else "publish")
             )
             return
 
@@ -749,23 +872,15 @@ class FxT2TGBot:
         try:
             client = self.fx if reference.provider == "x" else self.pixiv
             post = await client.get_post(reference.post_id)
-        except UnsupportedContentError as exc:
-            LOGGER.info(
-                "Unsupported content for %s:%s: %s",
-                reference.provider,
-                reference.post_id,
-                str(exc),
-            )
-            await update.effective_message.reply_text("暂不支持 Pixiv 动图（ugoira）。")
-            return
         except ExtractError as exc:
             LOGGER.info(
-                "Post extraction failed for %s:%s: %s",
+                "Post extraction failed for %s:%s (%s): %s",
                 reference.provider,
                 reference.post_id,
+                exc.reason,
                 str(exc),
             )
-            await update.effective_message.reply_text("无法读取这条内容。")
+            await update.effective_message.reply_text(_extract_error_notice(exc))
             return
         await self._create_and_send(update, context, post, mode)
 
@@ -798,7 +913,7 @@ class FxT2TGBot:
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
             LOGGER.warning("Preview failed for draft %s: %s", draft.id, type(exc).__name__)
-            await update.effective_message.reply_text("预览生成失败，媒体下载或 Telegram 上传没有成功。")
+            await update.effective_message.reply_text(_send_error_notice(exc, context="preview"))
             return False
         draft = self.storage.update_media(draft.id, cached_media)
         self.storage.map_messages(
@@ -973,25 +1088,18 @@ class FxT2TGBot:
         try:
             client = self.fx if reference.provider == "x" else self.pixiv
             post = await client.get_post(reference.post_id)
-        except UnsupportedContentError:
-            try:
-                await bot.send_message(
-                    owner_id, "暂不支持 Pixiv 动图（ugoira）。", disable_notification=True
-                )
-            except TelegramError:
-                pass
-            return
         except ExtractError as exc:
             LOGGER.info(
-                "Ingest extraction failed for %s:%s: %s",
+                "Ingest extraction failed for %s:%s (%s): %s",
                 reference.provider,
                 reference.post_id,
+                exc.reason,
                 exc,
             )
             try:
                 await bot.send_message(
                     owner_id,
-                    f"无法读取这条内容（{reference.provider}:{reference.post_id}）。",
+                    _extract_error_notice(exc, reference=reference),
                     disable_notification=True,
                 )
             except TelegramError:
@@ -1014,7 +1122,7 @@ class FxT2TGBot:
             try:
                 await bot.send_message(
                     owner_id,
-                    "预览生成失败，媒体下载或 Telegram 上传没有成功。",
+                    _send_error_notice(exc, context="preview"),
                     disable_notification=True,
                 )
             except TelegramError:

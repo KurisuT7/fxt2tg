@@ -39,6 +39,13 @@ class SendError(RuntimeError):
     pass
 
 
+class MediaTooLargeError(SendError):
+    def __init__(self, message: str, *, limit_label: str, limit_bytes: int) -> None:
+        super().__init__(message)
+        self.limit_label = limit_label
+        self.limit_bytes = limit_bytes
+
+
 def _temporary_suffix(asset: MediaAsset) -> str:
     if asset.kind != "photo":
         return ".mp4"
@@ -75,13 +82,21 @@ async def _download(
     async with client.stream("GET", asset.url, headers=headers) as response:
         response.raise_for_status()
         declared = response.headers.get("content-length")
-        if declared and int(declared) > limit:
-            raise SendError(f"Media is larger than the {limit_label} limit")
+        if declared and declared.isdigit() and int(declared) > limit:
+            raise MediaTooLargeError(
+                f"Media is larger than the {limit_label} limit",
+                limit_label=limit_label,
+                limit_bytes=limit,
+            )
         with destination.open("wb") as output:
             async for chunk in response.aiter_bytes():
                 total += len(chunk)
                 if total > limit:
-                    raise SendError(f"Media is larger than the {limit_label} limit")
+                    raise MediaTooLargeError(
+                        f"Media is larger than the {limit_label} limit",
+                        limit_label=limit_label,
+                        limit_bytes=limit,
+                    )
                 output.write(chunk)
 
 

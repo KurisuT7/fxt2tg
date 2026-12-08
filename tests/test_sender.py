@@ -11,7 +11,15 @@ from telegram import InputFile, LinkPreviewOptions
 from telegram.request._requestparameter import RequestParameter
 
 from fxt2tg.models import Draft, MediaAsset, Post
-from fxt2tg.sender import SendError, _download, _send_media, send_draft
+from fxt2tg.sender import (
+    LOCAL_MAX_VIDEO_BYTES,
+    MAX_DOWNLOAD_BYTES,
+    MediaTooLargeError,
+    SendError,
+    _download,
+    _send_media,
+    send_draft,
+)
 
 
 class FakeBot:
@@ -211,13 +219,39 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-                with self.assertRaisesRegex(SendError, "2000 MB"):
+                with self.assertRaisesRegex(SendError, "2000 MB") as ctx:
                     await _download(
                         client,
                         MediaAsset("video", "https://video.twimg.com/video.mp4"),
                         Path(temp_dir) / "video.mp4",
                         local_bot_api=True,
                     )
+                self.assertIsInstance(ctx.exception, MediaTooLargeError)
+                self.assertEqual(ctx.exception.limit_label, "2000 MB local Bot API")
+                self.assertEqual(ctx.exception.limit_bytes, LOCAL_MAX_VIDEO_BYTES)
+
+    async def test_streamed_overflow_without_content_length_raises_media_too_large_error(self) -> None:
+        chunk = b"x" * (1024 * 1024)
+
+        class OversizedStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for _ in range(51):
+                    yield chunk
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=OversizedStream())
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                with self.assertRaises(MediaTooLargeError) as ctx:
+                    await _download(
+                        client,
+                        MediaAsset("video", "https://video.twimg.com/video.mp4"),
+                        Path(temp_dir) / "video.mp4",
+                    )
+                self.assertIsInstance(ctx.exception, SendError)
+                self.assertEqual(ctx.exception.limit_label, "50 MB cloud Bot API")
+                self.assertEqual(ctx.exception.limit_bytes, MAX_DOWNLOAD_BYTES)
 
     async def test_download_sends_asset_referer(self) -> None:
         seen_referer = None
