@@ -10,7 +10,7 @@
 
 - 在 [@BotFather](https://t.me/BotFather) 创建 Bot 后取得的 `BOT_TOKEN`；
 - 目标 Telegram 频道，且已将该 Bot 设为频道管理员并开启**发布消息**权限；
-- 管理员本人的数字 Telegram 用户 ID（`OWNER_ID`）。Bot 启动后，任何人都可以在私聊发送 `/id` 查看自己的数字 ID。
+- 管理员本人的数字 Telegram 用户 ID（`OWNER_ID`）。如果尚未得知，可在正式配置 `.env` 前先运行 `BOT_TOKEN=<token> fxt2tg --bootstrap-id`，并向 Bot 私聊发送 `/start`、`/help` 或 `/id` 获取自己的数字 ID。Bot 正常运行后，任何人都可以在私聊发送 `/id` 查看自己的数字 ID。
 
 按需在 BotFather 中开启以下附加模式：
 
@@ -90,13 +90,15 @@ sudo systemctl status fxt2tg.service
 
 ### 私聊命令
 
+默认 `/` 命令菜单包含 `/text`、`/spoiler`、`/combine`、`/id` 与 `/help`。未在白名单中的用户在私聊发送 `/start` 或 `/help` 时，会收到提示其先发送 `/id` 获取数字用户 ID 并联系管理员授权的引导消息；调用其他受限命令仍回复 `"无权限。"`。
+
 管理员（`OWNER_ID`）与白名单用户可用：
 
 - 直接发送链接或短标识：生成仅含媒体与 `❙ Source` 的干净预览。
 - `/text <链接>` 或回复已有预览发送 `/text`：生成带作者链接与原帖正文（或 Pixiv 标题及说明）的预览。
 - 回复已有预览发送 `/spoiler`：生成带媒体遮罩的新预览。
 - 依次回复至少两份预览发送 `/combine`，选完后单独发送 `/combine`：按选取顺序合成一份仅含媒体与来源链接的合并预览，保留各媒体原有的遮罩状态。再次回复已选预览发送 `/combine` 可移出选择；选中不足两份时单独发送 `/combine` 取消选择；回复合并预览发送 `/text` 可附上各条原文。
-- `/help`：查看命令说明。
+- `/start`、`/help`：查看命令说明（未授权用户会收到发送 `/id` 申请权限的引导）。
 - `/id`：查看自己的 Telegram 数字用户 ID（未授权用户也可调用）。
 
 仅管理员（`OWNER_ID`）可用：

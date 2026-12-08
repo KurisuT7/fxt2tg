@@ -10,8 +10,14 @@ from telegram import Update
 from telegram.error import BadRequest
 
 from fxt2tg import __version__
-from fxt2tg.app import FxT2TGBot, build_application, main
-from fxt2tg.config import Config
+from fxt2tg.app import (
+    BootstrapIDBot,
+    FxT2TGBot,
+    build_application,
+    build_bootstrap_application,
+    main,
+)
+from fxt2tg.config import BootstrapConfig, Config
 from fxt2tg.extractor import UnsupportedContentError
 from fxt2tg.models import MediaAsset, Post
 from fxt2tg.sender import SendError
@@ -909,12 +915,118 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.set_my_commands.await_count, 2)
         guest_commands = bot.set_my_commands.await_args_list[0].args[0]
         owner_commands = bot.set_my_commands.await_args_list[1].args[0]
-        self.assertEqual([command.command for command in guest_commands], ["text", "spoiler", "combine"])
+        self.assertEqual(
+            [command.command for command in guest_commands],
+            ["text", "spoiler", "combine", "id", "help"],
+        )
         self.assertEqual(guest_commands[1].description, "回复预览并添加遮罩")
         self.assertIn("publish", [command.command for command in owner_commands])
         self.assertIn("republish", [command.command for command in owner_commands])
         self.assertEqual(len({command.command for command in owner_commands}), len(owner_commands))
         self.assertEqual(bot.set_my_commands.await_args_list[1].kwargs["scope"].chat_id, 42)
+        self.assertTrue(self.service._owner_menu_synced)
+
+    async def test_post_init_recovers_when_owner_chat_menu_fails_and_retries_lazily(self) -> None:
+        bot = AsyncMock(username="testbot")
+        bot.get_me.return_value = SimpleNamespace(id=123, username="testbot")
+        bot.set_my_commands.side_effect = [None, BadRequest("Chat not found"), None]
+
+        with self.assertLogs("fxt2tg", level="WARNING") as logs:
+            await self.service.post_init(SimpleNamespace(bot=bot))
+
+        self.assertFalse(self.service._owner_menu_synced)
+        self.assertTrue(any("owner command menu" in entry for entry in logs.output))
+        bot.get_me.assert_awaited_once()
+
+        # Non-owner /id must not trigger owner menu sync.
+        unlisted_update, _ = self.update_for(99, "/id")
+        await self.service.show_id(unlisted_update, SimpleNamespace(bot=bot))
+        self.assertEqual(bot.set_my_commands.await_count, 2)
+        self.assertFalse(self.service._owner_menu_synced)
+
+        # Owner's first /start retries owner menu sync once and marks synced.
+        owner_update, owner_message = self.update_for(42, "/start")
+        await self.service.start(owner_update, SimpleNamespace(bot=bot))
+        self.assertEqual(bot.set_my_commands.await_count, 3)
+        self.assertTrue(self.service._owner_menu_synced)
+        self.assertEqual(bot.set_my_commands.await_args_list[2].kwargs["scope"].chat_id, 42)
+        owner_message.reply_text.assert_awaited_once()
+
+        # Subsequent owner /id does not re-sync once synced.
+        owner_id_update, owner_id_message = self.update_for(42, "/id")
+        await self.service.show_id(owner_id_update, SimpleNamespace(bot=bot))
+        self.assertEqual(bot.set_my_commands.await_count, 3)
+        owner_id_message.reply_text.assert_awaited_once_with("你的 Telegram 用户 ID：42")
+
+    async def test_owner_first_id_retries_failed_owner_menu_sync(self) -> None:
+        bot = AsyncMock(username="testbot")
+        bot.get_me.return_value = SimpleNamespace(id=123, username="testbot")
+        bot.set_my_commands.side_effect = [None, BadRequest("Chat not found"), None]
+
+        with self.assertLogs("fxt2tg", level="WARNING"):
+            await self.service.post_init(SimpleNamespace(bot=bot))
+        self.assertFalse(self.service._owner_menu_synced)
+
+        owner_id_update, owner_id_message = self.update_for(42, "/id")
+        await self.service.show_id(owner_id_update, SimpleNamespace(bot=bot))
+        self.assertTrue(self.service._owner_menu_synced)
+        self.assertEqual(bot.set_my_commands.await_count, 3)
+        owner_id_message.reply_text.assert_awaited_once_with("你的 Telegram 用户 ID：42")
+
+    async def test_unlisted_user_start_guides_to_id_while_restricted_commands_stay_concise(self) -> None:
+        start_update, start_message = self.update_for(99, "/start")
+        await self.service.start(start_update, SimpleNamespace())
+        reply = start_message.reply_text.await_args.args[0]
+        self.assertIn("/id", reply)
+        self.assertIn("管理员", reply)
+        self.assertNotEqual(reply, "无权限。")
+
+        group_start, group_message = self.update_for(99, "/start", chat_type="supergroup")
+        await self.service.start(group_start, SimpleNamespace())
+        group_message.reply_text.assert_not_awaited()
+
+        text_update, text_message = self.update_for(99, "/text https://x.com/a/status/1")
+        await self.service.text_preview(text_update, SimpleNamespace(bot=AsyncMock()))
+        text_message.reply_text.assert_awaited_once_with("无权限。")
+
+    async def test_bootstrap_id_bot_registers_minimal_menu_and_replies_with_id(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        bootstrap = BootstrapIDBot(BootstrapConfig("123:token"))
+        bot = AsyncMock(username="testbot")
+        bot.get_me.return_value = SimpleNamespace(id=123, username="testbot")
+        await bootstrap.post_init(SimpleNamespace(bot=bot))
+
+        bot.set_my_commands.assert_awaited_once()
+        commands = bot.set_my_commands.await_args.args[0]
+        self.assertEqual([command.command for command in commands], ["id", "help"])
+
+        private_update, private_message = self.update_for(777, "/start")
+        stdout_buf = io.StringIO()
+        with redirect_stdout(stdout_buf), self.assertLogs("fxt2tg", level="INFO") as logs:
+            await bootstrap.reply_id(private_update, SimpleNamespace())
+
+        reply = private_message.reply_text.await_args.args[0]
+        self.assertIn("777", reply)
+        self.assertIn("OWNER_ID=777", reply)
+        self.assertIn("OWNER_ID=777", stdout_buf.getvalue())
+        self.assertTrue(any("777" in entry for entry in logs.output))
+
+        group_update, group_message = self.update_for(777, "/id", chat_type="group")
+        await bootstrap.reply_id(group_update, SimpleNamespace())
+        group_message.reply_text.assert_not_awaited()
+
+    async def test_bootstrap_application_handles_only_id_commands_without_storage(self) -> None:
+        with patch("fxt2tg.app.Storage") as storage_cls:
+            application = build_bootstrap_application(
+                BootstrapConfig("123:token", "http://127.0.0.1:8081/bot")
+            )
+        storage_cls.assert_not_called()
+        self.assertEqual(application.bot.base_url, "http://127.0.0.1:8081/bot123:token")
+        self.assertEqual(len(application.handlers[0]), 1)
+        handler = application.handlers[0][0]
+        self.assertEqual(handler.commands, frozenset({"start", "help", "id"}))
 
     async def test_article_private_preview_publish_and_guest_reply(self) -> None:
         article_post = Post(
@@ -1084,6 +1196,22 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(buf.getvalue().strip(), __version__)
+
+    def test_cli_bootstrap_id_runs_without_owner_id_or_channel(self) -> None:
+        fake_app = SimpleNamespace(run_polling=unittest.mock.MagicMock())
+        with (
+            patch.dict("os.environ", {"BOT_TOKEN": "123:token"}, clear=True),
+            patch("fxt2tg.app.configure_logging") as configure_logging_mock,
+            patch("fxt2tg.app.build_bootstrap_application", return_value=fake_app) as build_mock,
+        ):
+            main(["--bootstrap-id"])
+
+        configure_logging_mock.assert_called_once_with("123:token")
+        build_mock.assert_called_once_with(BootstrapConfig("123:token", None))
+        fake_app.run_polling.assert_called_once_with(
+            allowed_updates=["message"],
+            drop_pending_updates=False,
+        )
 
 
 if __name__ == "__main__":

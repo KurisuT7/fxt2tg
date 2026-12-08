@@ -39,7 +39,7 @@ from telegram.ext import (
 )
 
 from . import __version__
-from .config import Config
+from .config import BootstrapConfig, Config
 from .extractor import (
     ExtractError,
     FxTwitterClient,
@@ -65,6 +65,29 @@ from .telegraph import TelegraphClient
 
 LOGGER = logging.getLogger("fxt2tg")
 
+BOOTSTRAP_COMMANDS = (
+    BotCommand("id", "查看自己的 Telegram 用户 ID"),
+    BotCommand("help", "查看引导模式说明"),
+)
+
+DEFAULT_COMMANDS = (
+    BotCommand("text", "生成带原帖文字的预览"),
+    BotCommand("spoiler", "回复预览并添加遮罩"),
+    BotCommand("combine", "选取至少两个预览并组合"),
+    BotCommand("id", "查看自己的 Telegram 用户 ID"),
+    BotCommand("help", "查看使用方法"),
+)
+
+OWNER_EXTRA_COMMANDS = (
+    BotCommand("pick", "回复多媒体预览并选取一项"),
+    BotCommand("publish", "回复预览并静默发布到频道"),
+    BotCommand("publish_spoiler", "回复预览并加遮罩发布"),
+    BotCommand("republish", "回复预览并重发已发布内容"),
+    BotCommand("allow", "授权 Telegram 用户 ID"),
+    BotCommand("revoke", "撤销 Telegram 用户权限"),
+    BotCommand("allowlist", "查看白名单"),
+)
+
 
 class RedactingFormatter(logging.Formatter):
     def __init__(self, *secrets: str | None) -> None:
@@ -89,6 +112,35 @@ def configure_logging(*secrets: str | None) -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
+class BootstrapIDBot:
+    def __init__(self, config: BootstrapConfig) -> None:
+        self.config = config
+
+    async def reply_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if (
+            update.effective_chat
+            and update.effective_chat.type == "private"
+            and update.effective_user
+            and update.effective_message
+        ):
+            user_id = update.effective_user.id
+            print(f"OWNER_ID={user_id}", flush=True)
+            LOGGER.info("Bootstrap ID lookup requested by Telegram user ID: %s", user_id)
+            await update.effective_message.reply_text(
+                f"你的 Telegram 用户 ID：{user_id}\n\n"
+                "当前处于 OWNER_ID 引导模式。请将以下配置写入 .env（同时配置 CHANNEL_USERNAME），"
+                f"然后停止当前进程并重新运行 fxt2tg：\nOWNER_ID={user_id}"
+            )
+
+    async def post_init(self, application: Application) -> None:
+        await application.bot.set_my_commands(list(BOOTSTRAP_COMMANDS))
+        identity = await application.bot.get_me()
+        expected_id = int(self.config.bot_token.split(":", 1)[0])
+        if identity.id != expected_id:
+            raise RuntimeError("BOT_TOKEN does not belong to the expected bot")
+        LOGGER.info("Bot started in bootstrap-id mode as @%s", identity.username)
+
+
 class FxT2TGBot:
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -98,6 +150,7 @@ class FxT2TGBot:
         self.pixiv = PixivClient()
         self._ingest_server: asyncio.AbstractServer | None = None
         self._ingest_tasks: set[asyncio.Task[None]] = set()
+        self._owner_menu_synced: bool = False
 
     def authorized(self, update: Update) -> bool:
         user = update.effective_user
@@ -157,8 +210,17 @@ class FxT2TGBot:
         return True
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if await self.reject_if_needed(update):
+        if not self.authorized(update):
+            if (
+                update.effective_message
+                and update.effective_chat
+                and update.effective_chat.type == "private"
+            ):
+                await update.effective_message.reply_text(
+                    "你暂未获得使用权限。请先发送 /id 获取你的 Telegram 用户 ID，并联系管理员为你授权。"
+                )
             return
+        await self._ensure_owner_menu_synced(update, context)
         await update.effective_message.reply_text(
             "发送 X 或 Pixiv 作品链接生成干净预览。\n\n"
             "/text <链接>：生成带原帖文字的预览\n"
@@ -178,7 +240,13 @@ class FxT2TGBot:
         )
 
     async def show_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if update.effective_chat and update.effective_chat.type == "private" and update.effective_user:
+        if (
+            update.effective_chat
+            and update.effective_chat.type == "private"
+            and update.effective_user
+            and update.effective_message
+        ):
+            await self._ensure_owner_menu_synced(update, context)
             await update.effective_message.reply_text(f"你的 Telegram 用户 ID：{update.effective_user.id}")
 
     async def guest_preview(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -809,27 +877,38 @@ class FxT2TGBot:
         )
         return True
 
+    @staticmethod
+    def _owner_commands() -> list[BotCommand]:
+        return [*DEFAULT_COMMANDS[:3], *OWNER_EXTRA_COMMANDS, *DEFAULT_COMMANDS[3:]]
+
+    async def _sync_owner_commands(self, bot: Bot) -> bool:
+        try:
+            await bot.set_my_commands(
+                self._owner_commands(),
+                scope=BotCommandScopeChat(chat_id=self.config.owner_id),
+            )
+        except TelegramError as exc:
+            self._owner_menu_synced = False
+            LOGGER.warning(
+                "Failed to register owner command menu for chat %s: %s",
+                self.config.owner_id,
+                exc,
+            )
+            return False
+        self._owner_menu_synced = True
+        return True
+
+    async def _ensure_owner_menu_synced(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        if not self._owner_menu_synced and self.owner_only(update):
+            bot = getattr(context, "bot", None)
+            if bot is not None:
+                await self._sync_owner_commands(bot)
+
     async def post_init(self, application: Application) -> None:
-        commands = [
-            BotCommand("text", "生成带原帖文字的预览"),
-            BotCommand("spoiler", "回复预览并添加遮罩"),
-            BotCommand("combine", "选取至少两个预览并组合"),
-        ]
-        await application.bot.set_my_commands(commands)
-        await application.bot.set_my_commands(
-            commands + [
-                BotCommand("pick", "回复多媒体预览并选取一项"),
-                BotCommand("publish", "回复预览并静默发布到频道"),
-                BotCommand("publish_spoiler", "回复预览并加遮罩发布"),
-                BotCommand("republish", "回复预览并重发已发布内容"),
-                BotCommand("allow", "授权 Telegram 用户 ID"),
-                BotCommand("revoke", "撤销 Telegram 用户权限"),
-                BotCommand("allowlist", "查看白名单"),
-                BotCommand("id", "查看自己的 Telegram 用户 ID"),
-                BotCommand("help", "查看使用方法"),
-            ],
-            scope=BotCommandScopeChat(chat_id=self.config.owner_id),
-        )
+        await application.bot.set_my_commands(list(DEFAULT_COMMANDS))
+        await self._sync_owner_commands(application.bot)
         identity = await application.bot.get_me()
         expected_id = int(self.config.bot_token.split(":", 1)[0])
         if identity.id != expected_id:
@@ -1041,6 +1120,16 @@ class FxT2TGBot:
         self.storage.close()
 
 
+def build_bootstrap_application(config: BootstrapConfig) -> Application:
+    service = BootstrapIDBot(config)
+    builder = ApplicationBuilder().token(config.bot_token)
+    if config.bot_api_base:
+        builder = builder.base_url(config.bot_api_base)
+    application = builder.post_init(service.post_init).build()
+    application.add_handler(CommandHandler(["start", "help", "id"], service.reply_id))
+    return application
+
+
 def build_application(config: Config) -> Application:
     service = FxT2TGBot(config)
     builder = ApplicationBuilder().token(config.bot_token)
@@ -1078,7 +1167,22 @@ def main(argv: Sequence[str] | None = None) -> None:
         description="Telegram bot for X and Pixiv media previews, guest replies, and channel publishing.",
     )
     parser.add_argument("-V", "--version", action="version", version=__version__)
-    parser.parse_args(argv)
+    parser.add_argument(
+        "--bootstrap-id",
+        action="store_true",
+        help="Start in OWNER_ID lookup mode using only BOT_TOKEN.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.bootstrap_id:
+        bootstrap_config = BootstrapConfig.from_env()
+        configure_logging(bootstrap_config.bot_token)
+        application = build_bootstrap_application(bootstrap_config)
+        application.run_polling(
+            allowed_updates=["message"],
+            drop_pending_updates=False,
+        )
+        return
 
     config = Config.from_env()
     configure_logging(config.bot_token, config.ingest_token)

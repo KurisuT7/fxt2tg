@@ -18,8 +18,10 @@ Prepare a host running Python 3.11 or newer that can reach `api.telegram.org`, `
 
 - A bot token created with [@BotFather](https://t.me/BotFather).
 - A target Telegram channel where the bot is an administrator with **Post Messages** permission.
-- Your numeric Telegram user ID (`OWNER_ID`). Once the bot is running, any user can send `/id` to
-  it in a private chat to inspect their user ID.
+- Your numeric Telegram user ID (`OWNER_ID`). If you do not know it yet, run
+  `BOT_TOKEN=<token> fxt2tg --bootstrap-id` and send `/start`, `/help`, or `/id` to your bot in a
+  private chat to print and reply with your ID before starting in normal mode. Once the bot is
+  running normally, any user can send `/id` in a private chat to inspect their user ID.
 
 Optional BotFather settings depending on how you share in chats:
 
@@ -113,6 +115,11 @@ sudo systemctl status fxt2tg.service
 
 ### Private chat commands
 
+The default `/` command menu exposes `/text`, `/spoiler`, `/combine`, `/id`, and `/help`.
+Unlisted users who send `/start` or `/help` in a private chat receive access-request instructions
+directing them to send `/id` and share their numeric user ID with the administrator; restricted
+commands reply `"无权限。"`.
+
 Available to `OWNER_ID` and allowlisted users:
 
 - Send a link or shorthand directly: generate a clean preview (`media + ❙ Source`).
@@ -123,7 +130,7 @@ Available to `OWNER_ID` and allowlisted users:
   media and source links into one draft while keeping per-item spoiler masks. Reply `/combine` to a
   selected preview again to remove it, or send `/combine` with fewer than two items selected to
   cancel. Reply `/text` to a combined preview to include each post's text.
-- `/help`: show command summary.
+- `/start`, `/help`: show command summary (or access-request guidance for unlisted users).
 - `/id`: show the caller's numeric Telegram user ID (also available to unlisted users).
 
 Available to `OWNER_ID` only:

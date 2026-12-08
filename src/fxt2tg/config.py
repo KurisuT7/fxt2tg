@@ -5,6 +5,30 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def _require_bot_token() -> str:
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    if not token:
+        raise ValueError("BOT_TOKEN is required")
+    return token
+
+
+def _parse_bot_api_base() -> str | None:
+    bot_api_base = os.environ.get("BOT_API_BASE_URL", "").strip().rstrip("/") or None
+    if bot_api_base and bot_api_base != "http://127.0.0.1:8081/bot":
+        raise ValueError("BOT_API_BASE_URL must be http://127.0.0.1:8081/bot")
+    return bot_api_base
+
+
+@dataclass(frozen=True, slots=True)
+class BootstrapConfig:
+    bot_token: str
+    bot_api_base: str | None = None
+
+    @classmethod
+    def from_env(cls) -> BootstrapConfig:
+        return cls(_require_bot_token(), _parse_bot_api_base())
+
+
 @dataclass(frozen=True, slots=True)
 class Config:
     bot_token: str
@@ -18,9 +42,7 @@ class Config:
 
     @classmethod
     def from_env(cls) -> Config:
-        token = os.environ.get("BOT_TOKEN", "").strip()
-        if not token:
-            raise ValueError("BOT_TOKEN is required")
+        token = _require_bot_token()
 
         owner_raw = os.environ.get("OWNER_ID", "").strip()
         if not owner_raw.isdigit():
@@ -34,9 +56,7 @@ class Config:
 
         data_dir = Path(os.environ.get("DATA_DIR", "./data")).expanduser().resolve()
         api_base = os.environ.get("FX_API_BASE", "https://api.fxtwitter.com").rstrip("/")
-        bot_api_base = os.environ.get("BOT_API_BASE_URL", "").strip().rstrip("/") or None
-        if bot_api_base and bot_api_base != "http://127.0.0.1:8081/bot":
-            raise ValueError("BOT_API_BASE_URL must be http://127.0.0.1:8081/bot")
+        bot_api_base = _parse_bot_api_base()
 
         ingest_raw = os.environ.get("INGEST_LISTEN", "").strip()
         ingest_token = os.environ.get("INGEST_TOKEN", "").strip() or None
