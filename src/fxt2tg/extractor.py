@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -314,11 +315,17 @@ class FxTwitterClient:
 
 
 class PixivClient:
-    def __init__(self, *, timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        *,
+        timeout: float = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self._client = httpx.AsyncClient(
             base_url="https://www.pixiv.net",
             timeout=httpx.Timeout(timeout),
             follow_redirects=True,
+            transport=transport,
             headers={
                 "User-Agent": f"FxT2TG/{__version__} (+Telegram bot)",
                 "Referer": "https://www.pixiv.net/",
@@ -330,8 +337,10 @@ class PixivClient:
 
     async def get_post(self, artwork_id: str) -> Post:
         try:
-            detail_response = await self._client.get(f"/ajax/illust/{artwork_id}")
-            pages_response = await self._client.get(f"/ajax/illust/{artwork_id}/pages")
+            detail_response, pages_response = await asyncio.gather(
+                self._client.get(f"/ajax/illust/{artwork_id}"),
+                self._client.get(f"/ajax/illust/{artwork_id}/pages"),
+            )
             detail_response.raise_for_status()
             pages_response.raise_for_status()
             detail_payload = detail_response.json()

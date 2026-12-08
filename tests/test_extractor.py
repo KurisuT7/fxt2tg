@@ -1,4 +1,6 @@
+import asyncio
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -7,7 +9,9 @@ import httpx
 from fxt2tg.extractor import (
     ExtractError,
     FxTwitterClient,
+    PixivClient,
     PostReference,
+    UnsupportedContentError,
     extract_post_reference,
     extract_status_id,
     original_photo_url,
@@ -359,6 +363,149 @@ class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
                 await fx.close()
                 await telegraph.close()
                 storage.close()
+
+
+class PixivClientTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _detail_payload(*, illust_type: int = 0) -> dict[str, object]:
+        return {
+            "error": False,
+            "body": {
+                "illustType": illust_type,
+                "title": "Artwork Title",
+                "description": "first<br>second",
+                "userName": "Example Artist",
+            },
+        }
+
+    @staticmethod
+    def _pages_payload() -> dict[str, object]:
+        return {
+            "error": False,
+            "body": [
+                {
+                    "urls": {"original": "https://i.pximg.net/original-1.png"},
+                    "width": 2048,
+                    "height": 2720,
+                },
+                {
+                    "urls": {"original": "https://i.pximg.net/original-2.jpg"},
+                    "width": 1200,
+                    "height": 900,
+                },
+            ],
+        }
+
+    async def test_pixiv_client_fetches_detail_and_pages_concurrently(self) -> None:
+        in_flight = 0
+        max_in_flight = 0
+        both_started = asyncio.Event()
+        seen_paths: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, max_in_flight
+            seen_paths.append(request.url.path)
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            if in_flight == 2:
+                both_started.set()
+            try:
+                await asyncio.wait_for(both_started.wait(), timeout=1.0)
+            finally:
+                in_flight -= 1
+
+            if request.url.path == "/ajax/illust/10000001":
+                return httpx.Response(200, json=self._detail_payload())
+            if request.url.path == "/ajax/illust/10000001/pages":
+                return httpx.Response(200, json=self._pages_payload())
+            return httpx.Response(404)
+
+        client = PixivClient(transport=httpx.MockTransport(handler))
+        try:
+            post = await client.get_post("10000001")
+        finally:
+            await client.close()
+
+        self.assertEqual(max_in_flight, 2)
+        self.assertCountEqual(seen_paths, ["/ajax/illust/10000001", "/ajax/illust/10000001/pages"])
+        self.assertEqual(post.status_id, "pixiv:10000001")
+        self.assertEqual(post.source_url, "https://www.pixiv.net/artworks/10000001")
+        self.assertEqual(post.author_name, "Example Artist")
+        self.assertEqual(post.text, "Artwork Title\n\nfirst\nsecond")
+        self.assertEqual(len(post.media), 2)
+
+    async def test_pixiv_client_reduces_latency_with_simulated_rtt(self) -> None:
+        rtt_seconds = 0.1
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(rtt_seconds)
+            if request.url.path == "/ajax/illust/10000001":
+                return httpx.Response(200, json=self._detail_payload())
+            if request.url.path == "/ajax/illust/10000001/pages":
+                return httpx.Response(200, json=self._pages_payload())
+            return httpx.Response(404)
+
+        client = PixivClient(transport=httpx.MockTransport(handler))
+        try:
+            started = time.perf_counter()
+            post = await client.get_post("10000001")
+            elapsed = time.perf_counter() - started
+        finally:
+            await client.close()
+
+        self.assertEqual(post.status_id, "pixiv:10000001")
+        self.assertLess(elapsed, rtt_seconds * 1.7)
+
+    async def test_pixiv_client_raises_extract_error_on_http_and_json_failures(self) -> None:
+        async def status_error_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/pages"):
+                return httpx.Response(503)
+            return httpx.Response(200, json=self._detail_payload())
+
+        async def network_error_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/pages"):
+                raise httpx.ConnectError("connection failed", request=request)
+            return httpx.Response(200, json=self._detail_payload())
+
+        async def invalid_json_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/pages"):
+                return httpx.Response(200, content=b"{not-json")
+            return httpx.Response(200, json=self._detail_payload())
+
+        async def non_dict_json_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/pages"):
+                return httpx.Response(200, json=["unexpected"])
+            return httpx.Response(200, json=self._detail_payload())
+
+        cases = [
+            ("http_status", status_error_handler, "Could not reach Pixiv"),
+            ("network_error", network_error_handler, "Could not reach Pixiv"),
+            ("invalid_json", invalid_json_handler, "Could not reach Pixiv"),
+            ("non_dict_json", non_dict_json_handler, "Pixiv returned an invalid response"),
+        ]
+        for label, handler, expected_message in cases:
+            with self.subTest(case=label):
+                client = PixivClient(transport=httpx.MockTransport(handler))
+                try:
+                    with self.assertRaisesRegex(ExtractError, expected_message):
+                        await client.get_post("10000001")
+                finally:
+                    await client.close()
+
+    async def test_pixiv_client_raises_unsupported_content_error_on_ugoira(self) -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/ajax/illust/10000001":
+                return httpx.Response(200, json=self._detail_payload(illust_type=2))
+            if request.url.path == "/ajax/illust/10000001/pages":
+                return httpx.Response(200, json={"error": False, "body": []})
+            return httpx.Response(404)
+
+        client = PixivClient(transport=httpx.MockTransport(handler))
+        try:
+            with self.assertRaisesRegex(UnsupportedContentError, "ugoira"):
+                await client.get_post("10000001")
+        finally:
+            await client.close()
 
 
 if __name__ == "__main__":
