@@ -9,6 +9,7 @@ import re
 import time
 from collections.abc import Sequence
 from dataclasses import replace
+from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -21,13 +22,14 @@ from telegram import (
     InlineQueryResultCachedMpeg4Gif,
     InlineQueryResultCachedPhoto,
     InlineQueryResultCachedVideo,
+    InlineQueryResultsButton,
     InputTextMessageContent,
     LinkPreviewOptions,
     Message,
     Update,
 )
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -64,6 +66,20 @@ from .storage import Storage
 from .telegraph import TelegraphClient
 
 LOGGER = logging.getLogger("fxt2tg")
+
+StagingErrorKind = Literal["private_chat", "media_too_large", "media_failed"]
+
+
+def classify_staging_error(exc: Exception) -> StagingErrorKind:
+    if isinstance(exc, Forbidden):
+        return "private_chat"
+    if isinstance(exc, BadRequest) and "chat not found" in str(exc).lower():
+        return "private_chat"
+    if isinstance(exc, SendError):
+        message = str(exc).lower()
+        if any(token in message for token in ("larger than", "too large", "limit")):
+            return "media_too_large"
+    return "media_failed"
 
 
 class RedactingFormatter(logging.Formatter):
@@ -166,7 +182,10 @@ class FxT2TGBot:
             "/spoiler：回复预览后添加遮罩\n"
             "/combine：依次回复至少两个预览，再单独发送一次生成合并预览\n"
             "/id：查看自己的 Telegram 用户 ID\n\n"
-            "在其他聊天中提及本 bot 并附上 X 或 Pixiv 链接，可获取访客预览；加 s 可添加媒体遮罩，加 t 可附带原帖文字。"
+            "在其他聊天中提及本 bot 并附上 X 或 Pixiv 链接，可获取访客预览；"
+            "在输入框输入 @bot <链接> 也可使用内联模式发送预览或干净链接。"
+            "加 s 可添加媒体遮罩，加 t 可附带原帖文字。"
+            "两者在生成媒体预览时都会借用本私聊暂存媒体，请先保持与本 bot 的私聊开启。"
             + (
                 "\n\n管理员：/pick <序号>（选取媒体）；"
                 "/publish、/publish_spoiler（回复预览发布到频道）；"
@@ -241,7 +260,9 @@ class FxT2TGBot:
                                 detail,
                             )
                             await self._answer_guest_notice(
-                                context, message.guest_query_id, "媒体处理失败，请在 bot 私聊中重试。"
+                                context,
+                                message.guest_query_id,
+                                self._guest_staging_error_notice(exc),
                             )
                         finally:
                             for staged_message in reversed(staged):
@@ -270,7 +291,14 @@ class FxT2TGBot:
         if user is None or (
             user.id != self.config.owner_id and not self.storage.is_allowed(user.id)
         ):
-            await self._answer_inline(inline_query, [])
+            await self._answer_inline(
+                inline_query,
+                [],
+                button=InlineQueryResultsButton(
+                    text="无权限，点此私聊 Bot",
+                    start_parameter="inline_auth",
+                ),
+            )
             return
 
         query = inline_query.query or ""
@@ -278,21 +306,51 @@ class FxT2TGBot:
         mode: DraftMode = "text" if re.search(r"(?<!\S)t(?!\S)", query, re.I) else "clean"
         reference = extract_post_reference(query)
         if reference is None:
-            await self._answer_inline(inline_query, [])
+            await self._answer_inline(
+                inline_query,
+                [],
+                button=InlineQueryResultsButton(
+                    text="请输入 X 或 Pixiv 链接",
+                    start_parameter="inline_help",
+                ),
+            )
             return
 
         started = time.monotonic()
         try:
             client = self.fx if reference.provider == "x" else self.pixiv
             post = await client.get_post(reference.post_id)
-        except (UnsupportedContentError, ExtractError) as exc:
+        except UnsupportedContentError as exc:
             LOGGER.info(
                 "Inline extraction failed for %s:%s: %s",
                 reference.provider,
                 reference.post_id,
                 exc,
             )
-            await self._answer_inline(inline_query, [])
+            await self._answer_inline(
+                inline_query,
+                [],
+                button=InlineQueryResultsButton(
+                    text="暂不支持 Pixiv 动图",
+                    start_parameter="inline_ugoira",
+                ),
+            )
+            return
+        except ExtractError as exc:
+            LOGGER.info(
+                "Inline extraction failed for %s:%s: %s",
+                reference.provider,
+                reference.post_id,
+                exc,
+            )
+            await self._answer_inline(
+                inline_query,
+                [],
+                button=InlineQueryResultsButton(
+                    text="无法读取链接，点此查看说明",
+                    start_parameter="inline_extract",
+                ),
+            )
             return
 
         clean_link = self._clean_link_result(post)
@@ -318,7 +376,11 @@ class FxT2TGBot:
                     time.monotonic() - started,
                     detail,
                 )
-                await self._answer_inline(inline_query, [clean_link])
+                await self._answer_inline(
+                    inline_query,
+                    [clean_link],
+                    button=self._inline_staging_error_button(exc),
+                )
             finally:
                 for staged_message in reversed(staged):
                     try:
@@ -335,9 +397,44 @@ class FxT2TGBot:
         await self._answer_inline(inline_query, [self._guest_result(post, mode=mode), clean_link])
 
     @staticmethod
-    async def _answer_inline(inline_query, results: list[InlineQueryResult]) -> None:
+    def _guest_staging_error_notice(exc: Exception) -> str:
+        kind = classify_staging_error(exc)
+        if kind == "private_chat":
+            return "请先在 bot 私聊中发送 /start，再重试获取媒体预览。"
+        if kind == "media_too_large":
+            return "媒体超过大小限制，无法生成预览，请在 bot 私聊中重试。"
+        return "媒体处理失败，下载或上传未成功，请在 bot 私聊中重试。"
+
+    @staticmethod
+    def _inline_staging_error_button(exc: Exception) -> InlineQueryResultsButton:
+        kind = classify_staging_error(exc)
+        if kind == "private_chat":
+            return InlineQueryResultsButton(
+                text="请先点此私聊 /start 启用媒体预览",
+                start_parameter="inline_start",
+            )
+        if kind == "media_too_large":
+            return InlineQueryResultsButton(
+                text="媒体超过大小限制，仅提供干净链接",
+                start_parameter="inline_size",
+            )
+        return InlineQueryResultsButton(
+            text="媒体下载或上传失败，点此私聊重试",
+            start_parameter="inline_retry",
+        )
+
+    @staticmethod
+    async def _answer_inline(
+        inline_query,
+        results: list[InlineQueryResult],
+        *,
+        button: InlineQueryResultsButton | None = None,
+    ) -> None:
+        kwargs: dict[str, object] = {"cache_time": 0, "is_personal": True}
+        if button is not None:
+            kwargs["button"] = button
         try:
-            await inline_query.answer(results, cache_time=0, is_personal=True)
+            await inline_query.answer(results, **kwargs)
         except TelegramError as exc:
             LOGGER.warning("Inline reply failed: %s", type(exc).__name__)
 

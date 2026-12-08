@@ -6,13 +6,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
-from telegram import Update
-from telegram.error import BadRequest
+from telegram import InlineQueryResultsButton, Update
+from telegram.error import BadRequest, Forbidden
 
 from fxt2tg import __version__
 from fxt2tg.app import FxT2TGBot, build_application, main
 from fxt2tg.config import Config
-from fxt2tg.extractor import UnsupportedContentError
+from fxt2tg.extractor import ExtractError, UnsupportedContentError
 from fxt2tg.models import MediaAsset, Post
 from fxt2tg.sender import SendError
 
@@ -902,6 +902,8 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("/republish", help_text)
         self.assertNotIn("/pick", help_text)
         self.assertIn("/combine", help_text)
+        self.assertIn("内联模式", help_text)
+        self.assertIn("私聊", help_text)
 
         bot = AsyncMock(username="testbot")
         bot.get_me.return_value = SimpleNamespace(id=123, username="testbot")
@@ -996,18 +998,192 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(inline_query.answer.await_args.kwargs["cache_time"], 0)
         bot.delete_message.assert_awaited_once_with(42, 301)
 
+    async def test_guest_media_staging_errors_are_classified(self) -> None:
+        cases = (
+            (Forbidden("Forbidden: bot can't initiate conversation with a user"), "/start"),
+            (BadRequest("Chat not found"), "/start"),
+            (SendError("Media is larger than the 50 MB cloud Bot API limit"), "大小限制"),
+            (httpx.ReadTimeout("timeout"), "下载或上传"),
+        )
+        for exc, expected_fragment in cases:
+            with self.subTest(exc=type(exc).__name__, msg=str(exc)):
+                message = SimpleNamespace(
+                    guest_query_id="classified-guest-error",
+                    from_user=SimpleNamespace(id=42),
+                    sender_chat=None,
+                    text=f"@testbot {self.post.source_url}",
+                    caption=None,
+                    reply_to_message=None,
+                )
+                bot = AsyncMock(username="testbot")
+                with (
+                    patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+                    patch("fxt2tg.app.send_draft", AsyncMock(side_effect=exc)),
+                ):
+                    await self.service.guest_preview(
+                        SimpleNamespace(guest_message=message), SimpleNamespace(bot=bot)
+                    )
+                result = bot.answer_guest_query.await_args.args[1]
+                self.assertIn(expected_fragment, result.input_message_content.message_text)
+                bot.delete_message.assert_not_awaited()
+
     async def test_inline_query_rejects_unlisted_user(self) -> None:
         inline_query = SimpleNamespace(
             from_user=SimpleNamespace(id=99),
             query=self.post.source_url,
             answer=AsyncMock(),
         )
-        with patch.object(self.service.fx, "get_post", AsyncMock()) as get_post:
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock()) as fx_get_post,
+            patch.object(self.service.pixiv, "get_post", AsyncMock()) as pixiv_get_post,
+            patch("fxt2tg.app.send_draft", AsyncMock()) as send_mock,
+        ):
             await self.service.inline_preview(
                 SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=AsyncMock())
             )
-        get_post.assert_not_awaited()
-        inline_query.answer.assert_awaited_once_with([], cache_time=0, is_personal=True)
+        fx_get_post.assert_not_awaited()
+        pixiv_get_post.assert_not_awaited()
+        send_mock.assert_not_awaited()
+        inline_query.answer.assert_awaited_once()
+        self.assertEqual(inline_query.answer.await_args.args, ([],))
+        kwargs = inline_query.answer.await_args.kwargs
+        self.assertEqual(kwargs["cache_time"], 0)
+        self.assertTrue(kwargs["is_personal"])
+        self.assertIsInstance(kwargs["button"], InlineQueryResultsButton)
+        self.assertEqual(kwargs["button"].start_parameter, "inline_auth")
+        self.assertIn("私聊", kwargs["button"].text)
+
+    async def test_inline_query_error_paths_return_distinct_buttons(self) -> None:
+        buttons: dict[str, InlineQueryResultsButton] = {}
+
+        invalid_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query="not a link",
+            answer=AsyncMock(),
+        )
+        await self.service.inline_preview(
+            SimpleNamespace(inline_query=invalid_query), SimpleNamespace(bot=AsyncMock())
+        )
+        self.assertEqual(invalid_query.answer.await_args.args, ([],))
+        self.assertEqual(invalid_query.answer.await_args.kwargs["cache_time"], 0)
+        self.assertTrue(invalid_query.answer.await_args.kwargs["is_personal"])
+        buttons["invalid"] = invalid_query.answer.await_args.kwargs["button"]
+
+        ugoira_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query="https://www.pixiv.net/artworks/10000001",
+            answer=AsyncMock(),
+        )
+        with patch.object(
+            self.service.pixiv, "get_post", AsyncMock(side_effect=UnsupportedContentError("ugoira"))
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=ugoira_query), SimpleNamespace(bot=AsyncMock())
+            )
+        self.assertEqual(ugoira_query.answer.await_args.args, ([],))
+        self.assertEqual(ugoira_query.answer.await_args.kwargs["cache_time"], 0)
+        self.assertTrue(ugoira_query.answer.await_args.kwargs["is_personal"])
+        buttons["ugoira"] = ugoira_query.answer.await_args.kwargs["button"]
+
+        extract_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query=self.post.source_url,
+            answer=AsyncMock(),
+        )
+        with patch.object(
+            self.service.fx, "get_post", AsyncMock(side_effect=ExtractError("upstream failed"))
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=extract_query), SimpleNamespace(bot=AsyncMock())
+            )
+        self.assertEqual(extract_query.answer.await_args.args, ([],))
+        self.assertEqual(extract_query.answer.await_args.kwargs["cache_time"], 0)
+        self.assertTrue(extract_query.answer.await_args.kwargs["is_personal"])
+        buttons["extract"] = extract_query.answer.await_args.kwargs["button"]
+
+        for button in buttons.values():
+            self.assertIsInstance(button, InlineQueryResultsButton)
+            self.assertTrue(button.start_parameter)
+        self.assertEqual(len({b.text for b in buttons.values()}), 3)
+        self.assertEqual(len({b.start_parameter for b in buttons.values()}), 3)
+
+    async def test_inline_query_staging_failures_keep_clean_link_with_classified_button(
+        self,
+    ) -> None:
+        cases = (
+            (
+                Forbidden("Forbidden: bot can't initiate conversation with a user"),
+                "inline_start",
+                "/start",
+            ),
+            (BadRequest("Chat not found"), "inline_start", "/start"),
+            (
+                SendError("Media is larger than the 50 MB cloud Bot API limit"),
+                "inline_size",
+                "大小限制",
+            ),
+            (SendError("upload failed"), "inline_retry", "失败"),
+            (httpx.ConnectError("network error"), "inline_retry", "失败"),
+        )
+        for exc, expected_param, expected_text in cases:
+            with self.subTest(exc=type(exc).__name__, msg=str(exc)):
+                inline_query = SimpleNamespace(
+                    from_user=SimpleNamespace(id=42),
+                    query=self.post.source_url,
+                    answer=AsyncMock(),
+                )
+                bot = AsyncMock()
+                with (
+                    patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+                    patch("fxt2tg.app.send_draft", AsyncMock(side_effect=exc)),
+                ):
+                    await self.service.inline_preview(
+                        SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=bot)
+                    )
+                results = inline_query.answer.await_args.args[0]
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0].id, f"link:{self.post.status_id}")
+                kwargs = inline_query.answer.await_args.kwargs
+                self.assertEqual(kwargs["cache_time"], 0)
+                self.assertTrue(kwargs["is_personal"])
+                button = kwargs["button"]
+                self.assertIsInstance(button, InlineQueryResultsButton)
+                self.assertEqual(button.start_parameter, expected_param)
+                self.assertIn(expected_text, button.text)
+                bot.delete_message.assert_not_awaited()
+
+    async def test_inline_query_staging_failure_cleans_up_partial_staged_messages(self) -> None:
+        inline_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query=self.post.source_url,
+            answer=AsyncMock(),
+        )
+        bot = AsyncMock()
+        media_without_id = (MediaAsset("photo", "https://pbs.twimg.com/a.jpg", file_id=None),)
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(
+                    return_value=(
+                        [SimpleNamespace(message_id=401), SimpleNamespace(message_id=402)],
+                        media_without_id,
+                    )
+                ),
+            ),
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=bot)
+            )
+        results = inline_query.answer.await_args.args[0]
+        self.assertEqual([r.id for r in results], [f"link:{self.post.status_id}"])
+        self.assertEqual(
+            inline_query.answer.await_args.kwargs["button"].start_parameter, "inline_retry"
+        )
+        self.assertEqual(
+            [call.args for call in bot.delete_message.await_args_list],
+            [(42, 402), (42, 401)],
+        )
 
     async def test_http_ingest_authenticates_and_creates_silent_owner_draft(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -145,7 +145,11 @@ Available to `OWNER_ID` only:
   to obtain reusable Telegram file IDs and deletes the staging messages immediately after answering;
   the caller must already have an open private chat with the bot.
 - **Inline Mode**: type `@bot [s] [t] <link>` in the chat input box to choose between sending the
-  rendered media preview or sending the clean canonical URL with web preview disabled.
+  rendered media preview or sending the clean canonical URL with web preview disabled. Like Guest
+  Mode, Inline Mode stages media silently in the caller's private chat and deletes the temporary
+  messages immediately afterward, so the caller must first open a private chat with the bot
+  (`/start`) for media previews; if staging fails, Inline Mode still offers the clean-link result
+  with a recovery button.
 
 ### Formatting and deduplication rules
 
