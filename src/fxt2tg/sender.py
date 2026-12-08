@@ -18,6 +18,7 @@ from telegram import (
 from telegram.constants import ParseMode
 
 from . import __version__
+from .errors import FailureReason
 from .models import Draft, DraftMode, MediaAsset, Post
 from .render import (
     combined_media_caption,
@@ -36,7 +37,16 @@ RICH_MEDIA_LIMIT = 50
 
 
 class SendError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: FailureReason = FailureReason.SEND_FAILED,
+        limit_mb: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.limit_mb = limit_mb
 
 
 def _temporary_suffix(asset: MediaAsset) -> str:
@@ -53,7 +63,10 @@ def _message_file_id(message: Message) -> str:
         return message.video.file_id
     if message.animation:
         return message.animation.file_id
-    raise SendError("Telegram did not return a reusable media file ID")
+    raise SendError(
+        "Telegram did not return a reusable media file ID",
+        reason=FailureReason.MEDIA_FILE_ID_MISSING,
+    )
 
 
 async def _download(
@@ -67,21 +80,35 @@ async def _download(
     limit = LOCAL_MAX_VIDEO_BYTES if local_bot_api and asset.kind != "photo" else MAX_DOWNLOAD_BYTES
     if limit == LOCAL_MAX_VIDEO_BYTES:
         limit_label = "2000 MB local Bot API"
+        limit_reason = FailureReason.MEDIA_TOO_LARGE_LOCAL
+        limit_mb = 2000
     elif local_bot_api:
         limit_label = "50 MB photo download"
+        limit_reason = FailureReason.MEDIA_TOO_LARGE_PHOTO
+        limit_mb = 50
     else:
         limit_label = "50 MB cloud Bot API"
+        limit_reason = FailureReason.MEDIA_TOO_LARGE_CLOUD
+        limit_mb = 50
     headers = {"Referer": asset.referer} if asset.referer else None
     async with client.stream("GET", asset.url, headers=headers) as response:
         response.raise_for_status()
         declared = response.headers.get("content-length")
-        if declared and int(declared) > limit:
-            raise SendError(f"Media is larger than the {limit_label} limit")
+        if declared and declared.isdigit() and int(declared) > limit:
+            raise SendError(
+                f"Media is larger than the {limit_label} limit",
+                reason=limit_reason,
+                limit_mb=limit_mb,
+            )
         with destination.open("wb") as output:
             async for chunk in response.aiter_bytes():
                 total += len(chunk)
                 if total > limit:
-                    raise SendError(f"Media is larger than the {limit_label} limit")
+                    raise SendError(
+                        f"Media is larger than the {limit_label} limit",
+                        reason=limit_reason,
+                        limit_mb=limit_mb,
+                    )
                 output.write(chunk)
 
 
@@ -203,7 +230,10 @@ async def send_draft(
                 file_ids = [_message_file_id(message) for message in media_messages]
 
         if len(file_ids) != len(media):
-            raise SendError("Telegram did not return a file ID for every media item")
+            raise SendError(
+                "Telegram did not return a file ID for every media item",
+                reason=FailureReason.MEDIA_FILE_ID_MISSING,
+            )
         cached = tuple(
             MediaAsset(
                 item.kind,

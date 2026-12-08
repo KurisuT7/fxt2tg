@@ -110,7 +110,7 @@ sudo systemctl status fxt2tg.service
 ### 访客模式与内联模式
 
 - **访客模式**：在其他私聊或群聊发送 `@bot <链接>`，或在回复含链接消息时提及 `@bot`。可附加独立参数 `s`（添加遮罩）和 `t`（附带正文），例如 `@bot s t <链接>`。访客模式会先在调用者与 Bot 的私聊中静默上传媒体换取 Telegram 文件 ID，发出回复后立即清理临时消息，因此调用者须先与 Bot 建立过私聊。
-- **内联模式**：在输入框输入 `@bot [s] [t] <链接>`，可点选发送解析后的媒体预览，或发送已关闭网页预览的干净原帖链接。
+- **内联模式**：在输入框输入 `@bot [s] [t] <链接>`，可点选发送解析后的媒体预览，或发送已关闭网页预览的干净原帖链接。若解析或媒体暂存失败，会返回说明具体原因的提示项（媒体暂存失败时仍保留干净链接选项）。
 
 ### 排版与去重规则
 
@@ -145,7 +145,7 @@ curl -X POST http://127.0.0.1:8082/fxt2tg/ingest \
   -d '{"url": "https://x.com/example/status/1000000000000000001?s=12"}'
 ```
 
-路径支持 `/ingest` 与 `/fxt2tg/ingest`。鉴权通过后立即返回 `202 Accepted`，并在后台静默将预览草稿发给 `OWNER_ID`。可通过 JSON 字段 `"mode": "text"`、`"spoiler": true`（或查询参数 `?mode=text&spoiler=1`）指定附加模式。
+路径支持 `/ingest` 与 `/fxt2tg/ingest`。鉴权通过后立即返回 `202 Accepted`，并在后台静默将预览草稿发给 `OWNER_ID`（若后台解析或上传失败，会静默发送附带可点击规范原链与具体原因的失败提醒）。可通过 JSON 字段 `"mode": "text"`、`"spoiler": true`（或查询参数 `?mode=text&spoiler=1`）指定附加模式。
 
 ### 上传大于 50 MB 的视频
 
@@ -168,7 +168,7 @@ Telegram 云端 Bot API 的新视频上传上限为 50 MB。在同一台机器�
 
 - X 帖子元数据请求 `FX_API_BASE`（默认由 [FxEmbed](https://github.com/FxEmbed/FxEmbed) 提供）；Pixiv 作品信息与原图请求 `www.pixiv.net` 和 `i.pximg.net`；X 长文在 `telegra.ph` 生成不公开列表页；预览与频道消息上传至 Telegram。
 - 下载的媒体文件存放在系统临时目录，每次发送尝试结束后自动删除。`DATA_DIR/fxt2tg.sqlite3` 持久化白名单、预览草稿、消息映射、发布去重记录与 Telegraph 令牌缓存；`BOT_TOKEN` 与 `INGEST_TOKEN` 仅从环境变量读取，不写入数据库。
-- 单独的 `https://x.com/i/article/<id>` 链接无法直接由上游帖子接口反查，请使用原推文的 `/status/<id>` 链接。
+- 单独的 `https://x.com/i/article/<id>` 链接无法直接由上游帖子接口反查；发送此类链接时，Bot 会提示改用原推文的 `/status/<id>` 链接。
 - 请勿让多个运行实例共用同一个 `BOT_TOKEN` 同时轮询。
 
 ## 参与开发与安全报告

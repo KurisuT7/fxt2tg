@@ -10,6 +10,7 @@ import httpx
 from telegram import InputFile, LinkPreviewOptions
 from telegram.request._requestparameter import RequestParameter
 
+from fxt2tg.errors import FailureReason
 from fxt2tg.models import Draft, MediaAsset, Post
 from fxt2tg.sender import SendError, _download, _send_media, send_draft
 
@@ -198,12 +199,30 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-                with self.assertRaisesRegex(SendError, "50 MB"):
+                with self.assertRaisesRegex(SendError, "50 MB") as ctx:
                     await _download(
                         client,
                         MediaAsset("video", "https://video.twimg.com/video.mp4"),
                         Path(temp_dir) / "video.mp4",
                     )
+                self.assertEqual(ctx.exception.reason, FailureReason.MEDIA_TOO_LARGE_CLOUD)
+                self.assertEqual(ctx.exception.limit_mb, 50)
+
+    async def test_local_api_rejects_photo_over_50_mb(self) -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, headers={"content-length": str(51 * 1024 * 1024)})
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                with self.assertRaisesRegex(SendError, "50 MB") as ctx:
+                    await _download(
+                        client,
+                        MediaAsset("photo", "https://pbs.twimg.com/photo.jpg"),
+                        Path(temp_dir) / "photo.jpg",
+                        local_bot_api=True,
+                    )
+                self.assertEqual(ctx.exception.reason, FailureReason.MEDIA_TOO_LARGE_PHOTO)
+                self.assertEqual(ctx.exception.limit_mb, 50)
 
     async def test_local_api_rejects_video_over_2000_mb(self) -> None:
         async def handler(request: httpx.Request) -> httpx.Response:
@@ -211,13 +230,15 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-                with self.assertRaisesRegex(SendError, "2000 MB"):
+                with self.assertRaisesRegex(SendError, "2000 MB") as ctx:
                     await _download(
                         client,
                         MediaAsset("video", "https://video.twimg.com/video.mp4"),
                         Path(temp_dir) / "video.mp4",
                         local_bot_api=True,
                     )
+                self.assertEqual(ctx.exception.reason, FailureReason.MEDIA_TOO_LARGE_LOCAL)
+                self.assertEqual(ctx.exception.limit_mb, 2000)
 
     async def test_download_sends_asset_referer(self) -> None:
         seen_referer = None

@@ -40,6 +40,7 @@ from telegram.ext import (
 
 from . import __version__
 from .config import Config
+from .errors import FailureReason, classify_error, format_reason
 from .extractor import (
     ExtractError,
     FxTwitterClient,
@@ -47,6 +48,7 @@ from .extractor import (
     PostReference,
     UnsupportedContentError,
     extract_post_reference,
+    extract_standalone_article_url,
 )
 from .models import Draft, DraftMode, MediaAsset, Post
 from .render import (
@@ -202,21 +204,36 @@ class FxT2TGBot:
             result = self._guest_notice("无权限。")
         else:
             reference = extract_post_reference(query)
+            reply_text = ""
             if reference is None and message.reply_to_message:
                 reply = message.reply_to_message
-                reference = extract_post_reference(reply.text or reply.caption or "")
+                reply_text = reply.text or reply.caption or ""
+                reference = extract_post_reference(reply_text)
 
             if reference is None:
-                result = self._guest_notice("请提及本 bot 并附上 X 或 Pixiv 作品链接，或回复含链接的消息。")
+                if extract_standalone_article_url(query) or extract_standalone_article_url(
+                    reply_text
+                ):
+                    result = self._guest_notice(
+                        format_reason(FailureReason.STANDALONE_ARTICLE_URL, workflow="guest")
+                    )
+                else:
+                    result = self._guest_notice(
+                        "请提及本 bot 并附上 X 或 Pixiv 作品链接，或回复含链接的消息。"
+                    )
             else:
                 try:
                     client = self.fx if reference.provider == "x" else self.pixiv
                     post = await client.get_post(reference.post_id)
-                except UnsupportedContentError:
-                    result = self._guest_notice("暂不支持 Pixiv 动图（ugoira）。")
-                except ExtractError as exc:
-                    LOGGER.info("Guest extraction failed for %s:%s: %s", reference.provider, reference.post_id, exc)
-                    result = self._guest_notice("无法读取这条内容。")
+                except (UnsupportedContentError, ExtractError) as exc:
+                    reason = classify_error(exc)
+                    LOGGER.info(
+                        "Guest extraction failed for %s:%s (reason=%s)",
+                        reference.provider,
+                        reference.post_id,
+                        reason.value,
+                    )
+                    result = self._guest_notice(format_reason(reason, workflow="guest"))
                 else:
                     if post.media:
                         staged: list[Message] = []
@@ -234,14 +251,17 @@ class FxT2TGBot:
                             )
                             await context.bot.answer_guest_query(message.guest_query_id, result)
                         except (TelegramError, SendError, httpx.HTTPError) as exc:
-                            detail = str(exc) if isinstance(exc, TelegramError) else type(exc).__name__
+                            reason = classify_error(exc)
                             LOGGER.warning(
-                                "Guest media reply failed after %.1fs: %s",
+                                "Guest media reply failed after %.1fs (reason=%s, error=%s)",
                                 time.monotonic() - started,
-                                detail,
+                                reason.value,
+                                type(exc).__name__,
                             )
                             await self._answer_guest_notice(
-                                context, message.guest_query_id, "媒体处理失败，请在 bot 私聊中重试。"
+                                context,
+                                message.guest_query_id,
+                                format_reason(reason, workflow="guest"),
                             )
                         finally:
                             for staged_message in reversed(staged):
@@ -278,7 +298,11 @@ class FxT2TGBot:
         mode: DraftMode = "text" if re.search(r"(?<!\S)t(?!\S)", query, re.I) else "clean"
         reference = extract_post_reference(query)
         if reference is None:
-            await self._answer_inline(inline_query, [])
+            if extract_standalone_article_url(query):
+                notice = format_reason(FailureReason.STANDALONE_ARTICLE_URL, workflow="inline")
+                await self._answer_inline(inline_query, [self._inline_notice(notice)])
+            else:
+                await self._answer_inline(inline_query, [])
             return
 
         started = time.monotonic()
@@ -286,13 +310,18 @@ class FxT2TGBot:
             client = self.fx if reference.provider == "x" else self.pixiv
             post = await client.get_post(reference.post_id)
         except (UnsupportedContentError, ExtractError) as exc:
+            reason = classify_error(exc)
             LOGGER.info(
-                "Inline extraction failed for %s:%s: %s",
+                "Inline extraction failed for %s:%s (reason=%s)",
                 reference.provider,
                 reference.post_id,
-                exc,
+                reason.value,
             )
-            await self._answer_inline(inline_query, [])
+            notice = format_reason(reason, workflow="inline")
+            await self._answer_inline(
+                inline_query,
+                [self._inline_notice(notice, description=reference.canonical_url)],
+            )
             return
 
         clean_link = self._clean_link_result(post)
@@ -312,13 +341,23 @@ class FxT2TGBot:
                 )
                 await self._answer_inline(inline_query, [media_result, clean_link])
             except (TelegramError, SendError, httpx.HTTPError) as exc:
-                detail = str(exc) if isinstance(exc, TelegramError) else type(exc).__name__
+                reason = classify_error(exc)
                 LOGGER.warning(
-                    "Inline media reply failed after %.1fs: %s",
+                    "Inline media reply failed after %.1fs (reason=%s, error=%s)",
                     time.monotonic() - started,
-                    detail,
+                    reason.value,
+                    type(exc).__name__,
                 )
-                await self._answer_inline(inline_query, [clean_link])
+                notice = format_reason(reason, workflow="inline")
+                await self._answer_inline(
+                    inline_query,
+                    [
+                        self._inline_notice(
+                            notice, description="可改选下方「仅发干净链接」发送"
+                        ),
+                        clean_link,
+                    ],
+                )
             finally:
                 for staged_message in reversed(staged):
                     try:
@@ -373,6 +412,18 @@ class FxT2TGBot:
         )
 
     @staticmethod
+    def _inline_notice(text: str, *, description: str | None = None) -> InlineQueryResultArticle:
+        return InlineQueryResultArticle(
+            id="notice",
+            title=text,
+            description=description,
+            input_message_content=InputTextMessageContent(
+                text,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            ),
+        )
+
+    @staticmethod
     def _guest_result(post: Post, *, mode: DraftMode = "clean") -> InlineQueryResultArticle:
         if post.article_url:
             title, note = article_title_and_note(post)
@@ -418,7 +469,10 @@ class FxT2TGBot:
         spoiler: bool = False,
     ) -> InlineQueryResult:
         if len(media) != len(post.media) or any(not item.file_id for item in media):
-            raise SendError("Guest media has no reusable Telegram file IDs")
+            raise SendError(
+                "Guest media has no reusable Telegram file IDs",
+                reason=FailureReason.MEDIA_FILE_ID_MISSING,
+            )
 
         text_before, caption = media_caption(post, mode)
         if len(media) == 1 and not spoiler and text_before is None:
@@ -482,7 +536,7 @@ class FxT2TGBot:
             await message.reply_text("请输入有效的 Telegram 用户 ID。")
             return
         if user_id == self.config.owner_id:
-            await message.reply_text("管理员权限由 OWNER_ID 配置，不能在白名单中修改。")
+            await message.reply_text("管理员账号由系统配置固定，无法在白名单中修改。")
             return
 
         if command == "/allow":
@@ -524,6 +578,11 @@ class FxT2TGBot:
 
         command_text = " ".join(context.args)
         if not extract_post_reference(command_text):
+            if extract_standalone_article_url(command_text):
+                await message.reply_text(
+                    format_reason(FailureReason.STANDALONE_ARTICLE_URL, workflow="preview")
+                )
+                return
             await message.reply_text("请在命令后附 X 或 Pixiv 作品链接，或回复一个预览发送 /text。")
             return
         await self._preview_status(update, context, command_text, "text")
@@ -661,10 +720,14 @@ class FxT2TGBot:
                 local_bot_api=bool(self.config.bot_api_base),
             )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
+            reason = classify_error(exc)
             LOGGER.warning(
-                "Spoiler preview failed for draft %s: %s", draft.id, type(exc).__name__
+                "Spoiler preview failed for draft %s (reason=%s, error=%s)",
+                draft.id,
+                reason.value,
+                type(exc).__name__,
             )
-            await message.reply_text("遮罩预览生成失败，媒体下载或 Telegram 上传没有成功。")
+            await message.reply_text(format_reason(reason, workflow="spoiler"))
             return
 
         draft = self.storage.update_media(draft.id, cached_media)
@@ -721,11 +784,15 @@ class FxT2TGBot:
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             if not repeat:
                 self.storage.publish_failed(draft.id)
-            LOGGER.warning("Publish failed for draft %s: %s", draft.id, type(exc).__name__)
+            reason = classify_error(exc)
+            LOGGER.warning(
+                "Publish failed for draft %s (reason=%s, error=%s)",
+                draft.id,
+                reason.value,
+                type(exc).__name__,
+            )
             await message.reply_text(
-                "重发失败，原发布记录保留；可以重试 /republish。"
-                if repeat
-                else "发布失败，频道权限或媒体上传可能有问题；没有记录为已发布，可以重试。"
+                format_reason(reason, workflow="republish" if repeat else "publish")
             )
             return
 
@@ -744,28 +811,25 @@ class FxT2TGBot:
     ) -> None:
         reference = extract_post_reference(text)
         if not reference:
+            if extract_standalone_article_url(text):
+                await update.effective_message.reply_text(
+                    format_reason(FailureReason.STANDALONE_ARTICLE_URL, workflow="preview")
+                )
+                return
             await update.effective_message.reply_text("没有找到有效的 X 或 Pixiv 作品链接。")
             return
         try:
             client = self.fx if reference.provider == "x" else self.pixiv
             post = await client.get_post(reference.post_id)
-        except UnsupportedContentError as exc:
+        except (UnsupportedContentError, ExtractError) as exc:
+            reason = classify_error(exc)
             LOGGER.info(
-                "Unsupported content for %s:%s: %s",
+                "Post extraction failed for %s:%s (reason=%s)",
                 reference.provider,
                 reference.post_id,
-                str(exc),
+                reason.value,
             )
-            await update.effective_message.reply_text("暂不支持 Pixiv 动图（ugoira）。")
-            return
-        except ExtractError as exc:
-            LOGGER.info(
-                "Post extraction failed for %s:%s: %s",
-                reference.provider,
-                reference.post_id,
-                str(exc),
-            )
-            await update.effective_message.reply_text("无法读取这条内容。")
+            await update.effective_message.reply_text(format_reason(reason, workflow="preview"))
             return
         await self._create_and_send(update, context, post, mode)
 
@@ -797,8 +861,14 @@ class FxT2TGBot:
             )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
-            LOGGER.warning("Preview failed for draft %s: %s", draft.id, type(exc).__name__)
-            await update.effective_message.reply_text("预览生成失败，媒体下载或 Telegram 上传没有成功。")
+            reason = classify_error(exc)
+            LOGGER.warning(
+                "Preview failed for draft %s (reason=%s, error=%s)",
+                draft.id,
+                reason.value,
+                type(exc).__name__,
+            )
+            await update.effective_message.reply_text(format_reason(reason, workflow="preview"))
             return False
         draft = self.storage.update_media(draft.id, cached_media)
         self.storage.map_messages(
@@ -892,6 +962,19 @@ class FxT2TGBot:
             )
             reference = extract_post_reference(text)
             if reference is None:
+                if extract_standalone_article_url(text):
+                    await self._write_http(
+                        writer,
+                        400,
+                        {
+                            "ok": False,
+                            "error": FailureReason.STANDALONE_ARTICLE_URL.value,
+                            "message": format_reason(
+                                FailureReason.STANDALONE_ARTICLE_URL, workflow="ingest"
+                            ),
+                        },
+                    )
+                    return
                 await self._write_http(writer, 400, {"ok": False, "error": "invalid_link"})
                 return
 
@@ -970,29 +1053,24 @@ class FxT2TGBot:
         spoiler: bool = False,
     ) -> None:
         owner_id = self.config.owner_id
+        source_url = reference.canonical_url
         try:
             client = self.fx if reference.provider == "x" else self.pixiv
             post = await client.get_post(reference.post_id)
-        except UnsupportedContentError:
-            try:
-                await bot.send_message(
-                    owner_id, "暂不支持 Pixiv 动图（ugoira）。", disable_notification=True
-                )
-            except TelegramError:
-                pass
-            return
-        except ExtractError as exc:
+        except (UnsupportedContentError, ExtractError) as exc:
+            reason = classify_error(exc)
             LOGGER.info(
-                "Ingest extraction failed for %s:%s: %s",
+                "Ingest extraction failed for %s:%s (reason=%s)",
                 reference.provider,
                 reference.post_id,
-                exc,
+                reason.value,
             )
             try:
                 await bot.send_message(
                     owner_id,
-                    f"无法读取这条内容（{reference.provider}:{reference.post_id}）。",
+                    format_reason(reason, workflow="ingest", source_url=source_url),
                     disable_notification=True,
+                    disable_web_page_preview=True,
                 )
             except TelegramError:
                 pass
@@ -1010,12 +1088,19 @@ class FxT2TGBot:
             )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
-            LOGGER.warning("Ingest preview failed for draft %s: %s", draft.id, type(exc).__name__)
+            reason = classify_error(exc)
+            LOGGER.warning(
+                "Ingest preview failed for draft %s (reason=%s, error=%s)",
+                draft.id,
+                reason.value,
+                type(exc).__name__,
+            )
             try:
                 await bot.send_message(
                     owner_id,
-                    "预览生成失败，媒体下载或 Telegram 上传没有成功。",
+                    format_reason(reason, workflow="ingest", source_url=source_url),
                     disable_notification=True,
+                    disable_web_page_preview=True,
                 )
             except TelegramError:
                 pass

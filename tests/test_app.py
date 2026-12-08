@@ -1,3 +1,4 @@
+import logging
 import tempfile
 import unittest
 from dataclasses import replace
@@ -7,12 +8,13 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from telegram import Update
-from telegram.error import BadRequest
+from telegram.error import BadRequest, Forbidden, RetryAfter
 
 from fxt2tg import __version__
-from fxt2tg.app import FxT2TGBot, build_application, main
+from fxt2tg.app import FxT2TGBot, RedactingFormatter, build_application, main
 from fxt2tg.config import Config
-from fxt2tg.extractor import UnsupportedContentError
+from fxt2tg.errors import FailureReason
+from fxt2tg.extractor import ExtractError, PostReference, UnsupportedContentError
 from fxt2tg.models import MediaAsset, Post
 from fxt2tg.sender import SendError
 
@@ -1084,6 +1086,277 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(buf.getvalue().strip(), __version__)
+
+    async def test_manage_access_self_target_hides_owner_id_env_name(self) -> None:
+        for command in ("/allow", "/revoke"):
+            owner, message = self.update_for(42, f"{command} 42")
+            await self.service.manage_access(owner, SimpleNamespace(args=["42"]))
+            reply = message.reply_text.await_args.args[0]
+            self.assertNotIn("OWNER_ID", reply)
+            self.assertIn("管理员", reply)
+            self.assertIn("白名单", reply)
+
+    async def test_standalone_article_url_returns_parent_status_guidance_across_workflows(
+        self,
+    ) -> None:
+        article_url = "https://x.com/i/article/1234567890"
+
+        # Private chat direct message
+        update, message = self.update_for(42, article_url)
+        await self.service.preview_link(update, SimpleNamespace(bot=AsyncMock()))
+        reply = message.reply_text.await_args.args[0]
+        self.assertIn("/status/<id>", reply)
+
+        # Private chat /text command
+        text_update, text_message = self.update_for(42, f"/text {article_url}")
+        await self.service.text_preview(text_update, SimpleNamespace(bot=AsyncMock(), args=[article_url]))
+        self.assertIn("/status/<id>", text_message.reply_text.await_args.args[0])
+
+        # Guest mode
+        guest_msg = SimpleNamespace(
+            guest_query_id="guest-article-url",
+            from_user=SimpleNamespace(id=42),
+            sender_chat=None,
+            text=f"@testbot {article_url}",
+            caption=None,
+            reply_to_message=None,
+        )
+        guest_bot = AsyncMock(username="testbot")
+        await self.service.guest_preview(
+            SimpleNamespace(guest_message=guest_msg), SimpleNamespace(bot=guest_bot)
+        )
+        guest_result = guest_bot.answer_guest_query.await_args.args[1]
+        self.assertIn("/status/<id>", guest_result.input_message_content.message_text)
+
+        # Inline mode
+        inline_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query=article_url,
+            answer=AsyncMock(),
+        )
+        await self.service.inline_preview(
+            SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=AsyncMock())
+        )
+        inline_results = inline_query.answer.await_args.args[0]
+        self.assertEqual(len(inline_results), 1)
+        self.assertIn("/status/<id>", inline_results[0].title)
+
+        # HTTP ingest
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = FxT2TGBot(
+                Config(
+                    bot_token="123:token",
+                    owner_id=42,
+                    channel_username="@channel",
+                    data_dir=Path(temp_dir),
+                    fx_api_base="https://api.fxtwitter.com",
+                    ingest_listen=("127.0.0.1", 0),
+                    ingest_token="secret-ingest-token-1234",
+                )
+            )
+            try:
+                await service.start_ingest_server(AsyncMock())
+                assert service._ingest_server is not None
+                port = service._ingest_server.sockets[0].getsockname()[1]
+                async with httpx.AsyncClient(
+                    base_url=f"http://127.0.0.1:{port}", trust_env=False
+                ) as client:
+                    response = await client.post(
+                        "/fxt2tg/ingest",
+                        headers={"Authorization": "Bearer secret-ingest-token-1234"},
+                        json={"url": article_url},
+                    )
+                self.assertEqual(response.status_code, 400)
+                payload = response.json()
+                self.assertEqual(payload["error"], FailureReason.STANDALONE_ARTICLE_URL.value)
+                self.assertIn("/status/<id>", payload["message"])
+            finally:
+                await service.post_shutdown(SimpleNamespace())
+
+    async def test_private_preview_distinguishes_classified_extraction_and_size_errors(
+        self,
+    ) -> None:
+        extraction_cases = [
+            (
+                ExtractError("not found", reason=FailureReason.POST_NOT_FOUND),
+                "找不到这条内容",
+            ),
+            (
+                ExtractError("rate limited", reason=FailureReason.RATE_LIMITED),
+                "限流",
+            ),
+            (
+                ExtractError("timeout", reason=FailureReason.UPSTREAM_TIMEOUT),
+                "超时",
+            ),
+            (
+                ExtractError("telegraph", reason=FailureReason.TELEGRAPH_FAILED),
+                "Telegraph",
+            ),
+        ]
+        for exc, expected in extraction_cases:
+            update, message = self.update_for(42, self.post.source_url)
+            with patch.object(self.service.fx, "get_post", AsyncMock(side_effect=exc)):
+                await self.service.preview_link(update, SimpleNamespace(bot=AsyncMock()))
+            self.assertIn(expected, message.reply_text.await_args.args[0])
+
+        size_cases = [
+            (
+                SendError("over 50", reason=FailureReason.MEDIA_TOO_LARGE_CLOUD, limit_mb=50),
+                "50 MB",
+            ),
+            (
+                SendError("over 2000", reason=FailureReason.MEDIA_TOO_LARGE_LOCAL, limit_mb=2000),
+                "2000 MB",
+            ),
+        ]
+        for exc, expected in size_cases:
+            update, message = self.update_for(42, self.post.source_url)
+            with (
+                patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+                patch("fxt2tg.app.send_draft", AsyncMock(side_effect=exc)),
+            ):
+                await self.service.preview_link(update, SimpleNamespace(bot=AsyncMock()))
+            self.assertIn(expected, message.reply_text.await_args.args[0])
+
+    async def test_publish_and_spoiler_report_specific_permission_and_size_errors(self) -> None:
+        publish_update, publish_msg = self.update_for(42, "/publish", SimpleNamespace(message_id=100))
+        with patch("fxt2tg.app.send_draft", AsyncMock(side_effect=Forbidden("bot is not a member"))):
+            await self.service.publish(publish_update, SimpleNamespace(bot=AsyncMock()))
+        reply = publish_msg.reply_text.await_args.args[0]
+        self.assertIn("频道权限不足", reply)
+        self.assertIn("没有记录为已发布", reply)
+        self.assertIsNone(self.service.storage.published_for_status(self.post.status_id))
+
+        spoiler_update, spoiler_msg = self.update_for(42, "/spoiler", SimpleNamespace(message_id=100))
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(side_effect=SendError("too big", reason=FailureReason.MEDIA_TOO_LARGE_CLOUD)),
+        ):
+            await self.service.spoiler(spoiler_update, SimpleNamespace(bot=AsyncMock()))
+        self.assertIn("50 MB", spoiler_msg.reply_text.await_args.args[0])
+
+    async def test_inline_preview_returns_notice_on_extraction_and_staging_failures(self) -> None:
+        inline_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query=self.post.source_url,
+            answer=AsyncMock(),
+        )
+        with patch.object(
+            self.service.fx,
+            "get_post",
+            AsyncMock(side_effect=ExtractError("not found", reason=FailureReason.POST_NOT_FOUND)),
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=inline_query), SimpleNamespace(bot=AsyncMock())
+            )
+        results = inline_query.answer.await_args.args[0]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].id, "notice")
+        self.assertIn("找不到这条内容", results[0].title)
+        self.assertEqual(results[0].description, f"https://x.com/i/status/{self.post.status_id}")
+
+        staging_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            query=self.post.source_url,
+            answer=AsyncMock(),
+        )
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(side_effect=Forbidden("bot can't initiate conversation")),
+            ),
+        ):
+            await self.service.inline_preview(
+                SimpleNamespace(inline_query=staging_query), SimpleNamespace(bot=AsyncMock())
+            )
+        staging_results = staging_query.answer.await_args.args[0]
+        self.assertEqual(len(staging_results), 2)
+        self.assertEqual(staging_results[0].id, "notice")
+        self.assertIn("/start", staging_results[0].title)
+        self.assertEqual(staging_results[1].id, f"link:{self.post.status_id}")
+
+    async def test_ingest_to_owner_alerts_include_canonical_url_and_specific_reason(self) -> None:
+        x_ref = PostReference("x", "1234567890123456789")
+        pixiv_ref = PostReference("pixiv", "10000001")
+
+        # Extraction 404 on X
+        bot = AsyncMock()
+        with patch.object(
+            self.service.fx,
+            "get_post",
+            AsyncMock(side_effect=ExtractError("404", reason=FailureReason.POST_NOT_FOUND)),
+        ):
+            await self.service.ingest_to_owner(bot, x_ref)
+        text = bot.send_message.await_args.args[1]
+        self.assertIn("https://x.com/i/status/1234567890123456789", text)
+        self.assertIn("找不到这条内容", text)
+        self.assertNotIn("x:1234567890123456789", text)
+        self.assertTrue(bot.send_message.await_args.kwargs["disable_notification"])
+        self.assertTrue(bot.send_message.await_args.kwargs["disable_web_page_preview"])
+
+        # Pixiv ugoira
+        bot = AsyncMock()
+        with patch.object(
+            self.service.pixiv,
+            "get_post",
+            AsyncMock(
+                side_effect=UnsupportedContentError(
+                    "Pixiv ugoira is not supported", reason=FailureReason.UNSUPPORTED_UGOIRA
+                )
+            ),
+        ):
+            await self.service.ingest_to_owner(bot, pixiv_ref)
+        text = bot.send_message.await_args.args[1]
+        self.assertIn("https://www.pixiv.net/artworks/10000001", text)
+        self.assertIn("ugoira", text)
+        self.assertNotIn("pixiv:10000001", text)
+
+        # 50 MB cloud limit during upload
+        bot = AsyncMock()
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(
+                    side_effect=SendError(
+                        "too big", reason=FailureReason.MEDIA_TOO_LARGE_CLOUD, limit_mb=50
+                    )
+                ),
+            ),
+        ):
+            await self.service.ingest_to_owner(bot, x_ref)
+        text = bot.send_message.await_args.args[1]
+        self.assertIn("https://x.com/i/status/1234567890123456789", text)
+        self.assertIn("50 MB", text)
+
+        # Telegram rate limit during upload
+        bot = AsyncMock()
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)),
+            patch("fxt2tg.app.send_draft", AsyncMock(side_effect=RetryAfter(5))),
+        ):
+            await self.service.ingest_to_owner(bot, x_ref)
+        text = bot.send_message.await_args.args[1]
+        self.assertIn("https://x.com/i/status/1234567890123456789", text)
+        self.assertIn("限流", text)
+
+    def test_redacting_formatter_masks_secrets_in_structured_error_logs(self) -> None:
+        formatter = RedactingFormatter("123:secret-bot-token", "secret-ingest-token")
+        record = logging.LogRecord(
+            name="fxt2tg",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=1,
+            msg="Ingest preview failed (reason=%s, token=%s)",
+            args=(FailureReason.MEDIA_TOO_LARGE_CLOUD.value, "123:secret-bot-token"),
+            exc_info=None,
+        )
+        rendered = formatter.format(record)
+        self.assertIn("reason=media_too_large_cloud", rendered)
+        self.assertNotIn("123:secret-bot-token", rendered)
+        self.assertIn("[REDACTED]", rendered)
 
 
 if __name__ == "__main__":

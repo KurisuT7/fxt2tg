@@ -145,7 +145,9 @@ Available to `OWNER_ID` only:
   to obtain reusable Telegram file IDs and deletes the staging messages immediately after answering;
   the caller must already have an open private chat with the bot.
 - **Inline Mode**: type `@bot [s] [t] <link>` in the chat input box to choose between sending the
-  rendered media preview or sending the clean canonical URL with web preview disabled.
+  rendered media preview or sending the clean canonical URL with web preview disabled. If extraction
+  or media staging fails, the bot returns a readable notice explaining the reason (and keeps the
+  clean-link option when staging fails).
 
 ### Formatting and deduplication rules
 
@@ -190,8 +192,9 @@ curl -X POST http://127.0.0.1:8082/fxt2tg/ingest \
 ```
 
 Both `/ingest` and `/fxt2tg/ingest` are accepted. Valid requests return `202 Accepted` immediately
-and deliver a silent preview draft to `OWNER_ID`. Pass `"mode": "text"` or `"spoiler": true` in the
-JSON body (or `?mode=text&spoiler=1`) when needed.
+and deliver a silent preview draft to `OWNER_ID` (or a silent failure alert containing the clickable
+canonical URL and specific reason if extraction or upload fails). Pass `"mode": "text"` or
+`"spoiler": true` in the JSON body (or `?mode=text&spoiler=1`) when needed.
 
 ### Videos larger than 50 MB
 
@@ -224,7 +227,7 @@ step and a 10-minute cloud re-login cooldown.
   message mappings, publication records, and Telegraph tokens/URLs; bot and ingest tokens are read
   only from environment variables.
 - Standalone `https://x.com/i/article/<id>` URLs are not resolved by the upstream status endpoint;
-  share the parent `/status/<id>` post URL instead.
+  when sent, the bot detects them and asks you to share the parent `/status/<id>` post URL instead.
 - Do not run multiple polling instances with the same `BOT_TOKEN`.
 
 ## Contributing and security

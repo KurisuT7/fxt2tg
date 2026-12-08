@@ -4,11 +4,15 @@ from pathlib import Path
 
 import httpx
 
+from fxt2tg.errors import FailureReason
 from fxt2tg.extractor import (
     ExtractError,
     FxTwitterClient,
+    PixivClient,
     PostReference,
+    UnsupportedContentError,
     extract_post_reference,
+    extract_standalone_article_url,
     extract_status_id,
     original_photo_url,
     parse_pixiv_post,
@@ -35,6 +39,33 @@ class ExtractorTests(unittest.TestCase):
 
     def test_rejects_non_status_urls(self) -> None:
         self.assertIsNone(extract_status_id("https://x.com/example"))
+
+    def test_post_reference_canonical_url(self) -> None:
+        self.assertEqual(
+            PostReference("x", "1000000000000000001").canonical_url,
+            "https://x.com/i/status/1000000000000000001",
+        )
+        self.assertEqual(
+            PostReference("pixiv", "10000001").canonical_url,
+            "https://www.pixiv.net/artworks/10000001",
+        )
+
+    def test_detects_standalone_article_urls(self) -> None:
+        self.assertEqual(
+            extract_standalone_article_url("read https://x.com/i/article/1234567890?s=20"),
+            "https://x.com/i/article/1234567890?s=20",
+        )
+        self.assertEqual(
+            extract_standalone_article_url("https://mobile.twitter.com/i/article/1234567890"),
+            "https://mobile.twitter.com/i/article/1234567890",
+        )
+        self.assertEqual(
+            extract_standalone_article_url("@bot i/article/1234567890"),
+            "i/article/1234567890",
+        )
+        self.assertIsNone(
+            extract_standalone_article_url("https://x.com/user/status/1234567890")
+        )
 
     def test_extracts_pixiv_artwork_urls(self) -> None:
         self.assertEqual(
@@ -273,12 +304,39 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(post.media[0].referer, "https://www.pixiv.net/")
 
     def test_parse_pixiv_post_rejects_ugoira(self) -> None:
-        with self.assertRaisesRegex(ExtractError, "ugoira"):
+        with self.assertRaisesRegex(ExtractError, "ugoira") as ctx:
             parse_pixiv_post(
                 "123",
                 {"error": False, "body": {"illustType": 2}},
                 {"error": False, "body": []},
             )
+        self.assertIsInstance(ctx.exception, UnsupportedContentError)
+        self.assertEqual(ctx.exception.reason, FailureReason.UNSUPPORTED_UGOIRA)
+
+    def test_parse_errors_preserve_typed_reasons(self) -> None:
+        with self.assertRaises(ExtractError) as not_found:
+            parse_post({"code": 404})
+        self.assertEqual(not_found.exception.reason, FailureReason.POST_NOT_FOUND)
+
+        with self.assertRaises(ExtractError) as rate_limited:
+            parse_post({"code": 429})
+        self.assertEqual(rate_limited.exception.reason, FailureReason.RATE_LIMITED)
+
+        with self.assertRaises(ExtractError) as incomplete:
+            parse_post({"code": 200, "status": {"id": "", "url": ""}})
+        self.assertEqual(incomplete.exception.reason, FailureReason.UPSTREAM_INVALID_RESPONSE)
+
+        with self.assertRaises(ExtractError) as pixiv_missing:
+            parse_pixiv_post("123", {"error": True, "body": []}, {"error": False, "body": []})
+        self.assertEqual(pixiv_missing.exception.reason, FailureReason.POST_NOT_FOUND)
+
+        with self.assertRaises(UnsupportedContentError) as pixiv_other:
+            parse_pixiv_post(
+                "123",
+                {"error": False, "body": {"illustType": 99}},
+                {"error": False, "body": []},
+            )
+        self.assertEqual(pixiv_other.exception.reason, FailureReason.UNSUPPORTED_CONTENT)
 
     def test_parse_post_formats_article_with_optional_extra_text(self) -> None:
         payload = {
@@ -359,6 +417,110 @@ class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
                 await fx.close()
                 await telegraph.close()
                 storage.close()
+
+    async def test_fxtwitter_client_classifies_http_network_json_and_telegraph_errors(
+        self,
+    ) -> None:
+        cases: list[tuple[object, FailureReason]] = [
+            (lambda req: httpx.Response(404, json={"code": 404}), FailureReason.POST_NOT_FOUND),
+            (lambda req: httpx.Response(429, json={"code": 429}), FailureReason.RATE_LIMITED),
+            (lambda req: httpx.Response(502, text="bad gateway"), FailureReason.UPSTREAM_INVALID_RESPONSE),
+            (lambda req: httpx.Response(200, text="not-json"), FailureReason.UPSTREAM_INVALID_RESPONSE),
+            (lambda req: httpx.Response(200, json=["not-a-dict"]), FailureReason.UPSTREAM_INVALID_RESPONSE),
+        ]
+        for handler, expected_reason in cases:
+            fx = FxTwitterClient(
+                "https://api.fxtwitter.com",
+                transport=httpx.MockTransport(handler),
+            )
+            try:
+                with self.assertRaises(ExtractError) as ctx:
+                    await fx.get_post("1000000000000000030")
+                self.assertEqual(ctx.exception.reason, expected_reason)
+            finally:
+                await fx.close()
+
+        def timeout_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        def network_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("connection refused", request=request)
+
+        for handler, expected_reason in (
+            (timeout_handler, FailureReason.UPSTREAM_TIMEOUT),
+            (network_handler, FailureReason.UPSTREAM_NETWORK),
+        ):
+            fx = FxTwitterClient(
+                "https://api.fxtwitter.com",
+                transport=httpx.MockTransport(handler),
+            )
+            try:
+                with self.assertRaises(ExtractError) as ctx:
+                    await fx.get_post("1000000000000000030")
+                self.assertEqual(ctx.exception.reason, expected_reason)
+            finally:
+                await fx.close()
+
+        fx_payload = {
+            "code": 200,
+            "status": {
+                "id": "1000000000000000030",
+                "url": "https://x.com/author/status/1000000000000000030",
+                "text": "https://x.com/i/article/99",
+                "author": {"name": "Author", "screen_name": "author"},
+                "media": {},
+                "article": {
+                    "id": "99",
+                    "title": "Example Article Title",
+                    "created_at": "2026-01-01T00:00:00.000Z",
+                    "cover_media": {},
+                    "media_entities": [],
+                    "content": {
+                        "entityMap": [],
+                        "blocks": [{"type": "unstyled", "text": "Body", "inlineStyleRanges": [], "entityRanges": [], "data": {}}],
+                    },
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage = Storage(Path(temp_dir) / "db.sqlite3")
+            telegraph = TelegraphClient(
+                storage,
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(200, json={"ok": False, "error": "FLOOD_WAIT"})
+                ),
+            )
+            fx = FxTwitterClient(
+                "https://api.fxtwitter.com",
+                telegraph=telegraph,
+                transport=httpx.MockTransport(lambda req: httpx.Response(200, json=fx_payload)),
+            )
+            try:
+                with self.assertRaises(ExtractError) as ctx:
+                    await fx.get_post("1000000000000000030")
+                self.assertEqual(ctx.exception.reason, FailureReason.TELEGRAPH_FAILED)
+            finally:
+                await fx.close()
+                await telegraph.close()
+                storage.close()
+
+    async def test_pixiv_client_classifies_http_and_network_errors(self) -> None:
+        def timeout_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        for handler, expected_reason in (
+            (lambda req: httpx.Response(404), FailureReason.POST_NOT_FOUND),
+            (lambda req: httpx.Response(429), FailureReason.RATE_LIMITED),
+            (lambda req: httpx.Response(200, text="bad-json"), FailureReason.UPSTREAM_INVALID_RESPONSE),
+            (timeout_handler, FailureReason.UPSTREAM_TIMEOUT),
+        ):
+            pixiv = PixivClient(transport=httpx.MockTransport(handler))
+            try:
+                with self.assertRaises(ExtractError) as ctx:
+                    await pixiv.get_post("10000001")
+                self.assertEqual(ctx.exception.reason, expected_reason)
+            finally:
+                await pixiv.close()
 
 
 if __name__ == "__main__":
