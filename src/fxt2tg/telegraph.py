@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 from urllib.parse import quote, urlparse
 
@@ -364,7 +365,7 @@ def _render_inline(
         current_href = None
         link_children = []
 
-    for start, end in zip(points, points[1:], strict=False):
+    for start, end in pairwise(points):
         if start >= end:
             continue
         slice_text = text[start:end]

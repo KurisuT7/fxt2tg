@@ -8,6 +8,7 @@ import logging
 import re
 import time
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import replace
 from urllib.parse import parse_qs, urlsplit
 
@@ -190,8 +191,8 @@ class FxT2TGBot:
         if f"@{context.bot.username}".lower() not in query.lower():
             return
         started = time.monotonic()
-        spoiler = bool(re.search(r"(?<!\S)s(?!\S)", query, re.I))
-        mode: DraftMode = "text" if re.search(r"(?<!\S)t(?!\S)", query, re.I) else "clean"
+        spoiler = bool(re.search(r"(?<!\S)s(?!\S)", query, re.IGNORECASE))
+        mode: DraftMode = "text" if re.search(r"(?<!\S)t(?!\S)", query, re.IGNORECASE) else "clean"
 
         user = message.from_user
         if (
@@ -274,8 +275,8 @@ class FxT2TGBot:
             return
 
         query = inline_query.query or ""
-        spoiler = bool(re.search(r"(?<!\S)s(?!\S)", query, re.I))
-        mode: DraftMode = "text" if re.search(r"(?<!\S)t(?!\S)", query, re.I) else "clean"
+        spoiler = bool(re.search(r"(?<!\S)s(?!\S)", query, re.IGNORECASE))
+        mode: DraftMode = "text" if re.search(r"(?<!\S)t(?!\S)", query, re.IGNORECASE) else "clean"
         reference = extract_post_reference(query)
         if reference is None:
             await self._answer_inline(inline_query, [])
@@ -909,10 +910,8 @@ class FxT2TGBot:
             await self._write_http(writer, 400, {"ok": False, "error": "bad_request"})
         finally:
             writer.close()
-            try:
+            with suppress(OSError):
                 await writer.wait_closed()
-            except OSError:
-                pass
 
     @staticmethod
     def _parse_ingest_request(
@@ -931,9 +930,9 @@ class FxT2TGBot:
                 mode = "text"
             if payload.get("spoiler") is True:
                 spoiler = True
-        if re.search(r"(?<!\S)t(?!\S)", text, re.I):
+        if re.search(r"(?<!\S)t(?!\S)", text, re.IGNORECASE):
             mode = "text"
-        if re.search(r"(?<!\S)s(?!\S)", text, re.I):
+        if re.search(r"(?<!\S)s(?!\S)", text, re.IGNORECASE):
             spoiler = True
         return text, mode, spoiler
 
@@ -956,10 +955,8 @@ class FxT2TGBot:
             "Connection: close\r\n\r\n"
         ).encode("ascii")
         writer.write(head + body)
-        try:
+        with suppress(OSError):
             await writer.drain()
-        except OSError:
-            pass
 
     async def ingest_to_owner(
         self,
@@ -974,12 +971,10 @@ class FxT2TGBot:
             client = self.fx if reference.provider == "x" else self.pixiv
             post = await client.get_post(reference.post_id)
         except UnsupportedContentError:
-            try:
+            with suppress(TelegramError):
                 await bot.send_message(
                     owner_id, "暂不支持 Pixiv 动图（ugoira）。", disable_notification=True
                 )
-            except TelegramError:
-                pass
             return
         except ExtractError as exc:
             LOGGER.info(
@@ -988,14 +983,12 @@ class FxT2TGBot:
                 reference.post_id,
                 exc,
             )
-            try:
+            with suppress(TelegramError):
                 await bot.send_message(
                     owner_id,
                     f"无法读取这条内容（{reference.provider}:{reference.post_id}）。",
                     disable_notification=True,
                 )
-            except TelegramError:
-                pass
             return
 
         draft = self.storage.create_draft(owner_id, post, mode)
@@ -1011,14 +1004,12 @@ class FxT2TGBot:
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
             LOGGER.warning("Ingest preview failed for draft %s: %s", draft.id, type(exc).__name__)
-            try:
+            with suppress(TelegramError):
                 await bot.send_message(
                     owner_id,
                     "预览生成失败，媒体下载或 Telegram 上传没有成功。",
                     disable_notification=True,
                 )
-            except TelegramError:
-                pass
             return
         draft = self.storage.update_media(draft.id, cached_media)
         self.storage.map_messages(
