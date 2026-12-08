@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from html import escape
 from unicodedata import east_asian_width
 
@@ -63,30 +63,17 @@ def text_messages(
 ) -> list[str]:
     if post.article_url:
         _, note = article_title_and_note(post)
-        body_note = note if mode == "text" else ""
-        if not body_note:
-            parts = [author_line(post), article_link(post)]
-            if include_source:
-                parts.append(source_link(post))
-            return ["\n\n".join(parts)]
-        chunks = split_message(body_note, 3500)
-        fold = is_long_text(body_note)
-        rendered: list[str] = []
-        for index, chunk in enumerate(chunks):
-            parts = [author_line(post), article_link(post)] if index == 0 else []
-            parts.append(text_body(chunk, fold=fold))
-            if include_source and index == len(chunks) - 1:
-                parts.append(source_link(post))
-            rendered.append("\n\n".join(parts))
-        return rendered
+        header = [author_line(post), article_link(post)]
+        body = note if mode == "text" else ""
+    else:
+        header = [author_line(post)]
+        body = post.text
 
-    chunks = split_message(post.text, 3500) if post.text else [""]
-    fold = is_long_text(post.text)
-    rendered = []
+    chunks = split_message(body, 3500) if body else [""]
+    fold = is_long_text(body)
+    rendered: list[str] = []
     for index, chunk in enumerate(chunks):
-        parts = []
-        if index == 0:
-            parts.append(author_line(post))
+        parts = list(header) if index == 0 else []
         if chunk:
             parts.append(text_body(chunk, fold=fold))
         if include_source and index == len(chunks) - 1:
@@ -107,40 +94,46 @@ def media_caption(post: Post, mode: DraftMode) -> tuple[str | None, str]:
     return body, source
 
 
-def combined_text_messages(posts: tuple[Post, ...]) -> list[str]:
+def _pack_blocks(
+    blocks: Iterable[str],
+    separator: str,
+    *,
+    limit: int = MESSAGE_LIMIT,
+) -> list[str]:
     messages: list[str] = []
     current = ""
-    for index, post in enumerate(posts, 1):
-        for chunk in text_messages(post, include_source=True, mode="text"):
-            block = f"{index}. {chunk}"
-            if current and len(current) + 2 + len(block) > MESSAGE_LIMIT:
-                messages.append(current)
-                current = ""
-            current = f"{current}\n\n{block}" if current else block
+    sep_len = len(separator)
+    for block in blocks:
+        if current and len(current) + sep_len + len(block) > limit:
+            messages.append(current)
+            current = ""
+        current = f"{current}{separator}{block}" if current else block
     if current:
         messages.append(current)
     return messages
 
 
+def combined_text_messages(posts: tuple[Post, ...]) -> list[str]:
+    blocks = [
+        f"{index}. {chunk}"
+        for index, post in enumerate(posts, 1)
+        for chunk in text_messages(post, include_source=True, mode="text")
+    ]
+    return _pack_blocks(blocks, "\n\n")
+
+
 def combined_source_messages(posts: tuple[Post, ...]) -> list[str]:
-    messages: list[str] = []
-    current = ""
+    blocks: list[str] = []
     for post in posts:
         if post.article_url:
             title, _ = article_title_and_note(post)
-            block = (
+            blocks.append(
                 f'❙ <a href="{escape(post.article_url, quote=True)}">{escape(title)}</a>'
                 f' · <a href="{escape(post.source_url, quote=True)}">Source</a>'
             )
         else:
-            block = source_link(post)
-        if current and len(current) + 1 + len(block) > MESSAGE_LIMIT:
-            messages.append(current)
-            current = ""
-        current = f"{current}\n{block}" if current else block
-    if current:
-        messages.append(current)
-    return messages
+            blocks.append(source_link(post))
+    return _pack_blocks(blocks, "\n")
 
 
 def combined_media_caption(posts: tuple[Post, ...], mode: DraftMode) -> tuple[list[str], str]:

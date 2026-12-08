@@ -3,6 +3,7 @@ import unittest
 from fxt2tg.models import MediaAsset, Post
 from fxt2tg.render import (
     CAPTION_LIMIT,
+    MESSAGE_LIMIT,
     album_row_count,
     combined_source_messages,
     combined_text_messages,
@@ -217,6 +218,145 @@ class RenderTests(unittest.TestCase):
         seven_blocks = rich_message_blocks((seven,), "clean", seven_payloads)
         self.assertEqual(seven_blocks[0]["type"], "slideshow")
         self.assertEqual(len(seven_blocks[0]["blocks"]), 7)
+
+    def test_combined_messages_return_empty_for_empty_input(self) -> None:
+        self.assertEqual(combined_text_messages(()), [])
+        self.assertEqual(combined_source_messages(()), [])
+
+    def test_combined_text_messages_packs_at_exact_limit_and_splits_over_limit(self) -> None:
+        first = post("a" * 2000)
+        first_block = f"1. {text_messages(first, include_source=True, mode='text')[0]}"
+        probe = post("b" * 1000)
+        probe_block = f"2. {text_messages(probe, include_source=True, mode='text')[0]}"
+        overhead = len(probe_block) - 1000
+        exact_len = MESSAGE_LIMIT - len(first_block) - 2 - overhead
+        self.assertGreater(exact_len, 300)
+
+        second_exact = post("b" * exact_len)
+        exact_messages = combined_text_messages((first, second_exact))
+        self.assertEqual(len(exact_messages), 1)
+        self.assertEqual(len(exact_messages[0]), MESSAGE_LIMIT)
+
+        second_overflow = post("b" * (exact_len + 1))
+        overflow_messages = combined_text_messages((first, second_overflow))
+        self.assertEqual(len(overflow_messages), 2)
+        self.assertEqual(overflow_messages[0], first_block)
+        self.assertEqual(
+            overflow_messages[1],
+            f"2. {text_messages(second_overflow, include_source=True, mode='text')[0]}",
+        )
+
+    def test_combined_source_messages_packs_at_exact_limit_and_splits_over_limit(self) -> None:
+        def article_with_title(title: str) -> Post:
+            return Post(
+                "1000000000000000030",
+                "https://x.com/author/status/1000000000000000030",
+                title,
+                "Author",
+                "author",
+                (),
+                article_url="https://telegra.ph/Article-01-01",
+            )
+
+        first = article_with_title("A" * 2000)
+        first_line = combined_source_messages((first,))[0]
+        probe_line = combined_source_messages((article_with_title(""),))[0]
+        overhead = len(probe_line) - len("Author")
+        exact_title_len = MESSAGE_LIMIT - len(first_line) - 1 - overhead
+        self.assertGreater(exact_title_len, 0)
+
+        second_exact = article_with_title("B" * exact_title_len)
+        exact_messages = combined_source_messages((first, second_exact))
+        self.assertEqual(len(exact_messages), 1)
+        self.assertEqual(len(exact_messages[0]), MESSAGE_LIMIT)
+
+        second_overflow = article_with_title("B" * (exact_title_len + 1))
+        overflow_messages = combined_source_messages((first, second_overflow))
+        self.assertEqual(len(overflow_messages), 2)
+        self.assertEqual(overflow_messages[0], first_line)
+        self.assertEqual(overflow_messages[1], combined_source_messages((second_overflow,))[0])
+
+    def test_combined_messages_keep_oversized_single_block_intact(self) -> None:
+        oversized_text = post("<" * 1500)
+        oversized_block = f"1. {text_messages(oversized_text, include_source=True, mode='text')[0]}"
+        self.assertGreater(len(oversized_block), MESSAGE_LIMIT)
+        self.assertEqual(combined_text_messages((oversized_text,)), [oversized_block])
+
+        follow_up = post("short")
+        packed_text = combined_text_messages((oversized_text, follow_up))
+        self.assertEqual(len(packed_text), 2)
+        self.assertEqual(packed_text[0], oversized_block)
+
+        oversized_article = Post(
+            "1000000000000000031",
+            "https://x.com/author/status/1000000000000000031",
+            "T" * (MESSAGE_LIMIT + 50),
+            "Author",
+            "author",
+            (),
+            article_url="https://telegra.ph/Long-Title-01-01",
+        )
+        source_messages = combined_source_messages((oversized_article,))
+        self.assertEqual(len(source_messages), 1)
+        self.assertGreater(len(source_messages[0]), MESSAGE_LIMIT)
+
+    def test_multi_chunk_article_note_and_regular_post_mode(self) -> None:
+        long_note = "字" * 5000
+        article = Post(
+            "1000000000000000032",
+            "https://x.com/author/status/1000000000000000032",
+            f"Article Title\n\n{long_note}",
+            "Example Author",
+            "author",
+            (),
+            article_url="https://telegra.ph/Article-Title-01-01",
+        )
+        chunks = text_messages(article, include_source=True, mode="text")
+        self.assertEqual(len(chunks), 2)
+        self.assertTrue(
+            chunks[0].startswith(
+                '<a href="https://x.com/author">Example Author</a>:\n\n'
+                '<a href="https://telegra.ph/Article-Title-01-01">Article Title</a>\n\n'
+                "<blockquote expandable>"
+            )
+        )
+        self.assertNotIn("Source", chunks[0])
+        self.assertTrue(chunks[1].startswith("<blockquote expandable>"))
+        self.assertNotIn("Article Title", chunks[1])
+        self.assertTrue(
+            chunks[1].endswith(
+                '</blockquote>\n\n❙ <a href="https://x.com/author/status/1000000000000000032">Source</a>'
+            )
+        )
+
+        without_source = text_messages(article, include_source=False, mode="text")
+        self.assertEqual(len(without_source), 2)
+        for chunk in without_source:
+            self.assertNotIn("Source", chunk)
+
+        clean_article = text_messages(article, include_source=True, mode="clean")
+        self.assertEqual(len(clean_article), 1)
+        self.assertNotIn("blockquote", clean_article[0])
+
+        no_note_article = Post(
+            article.status_id,
+            article.source_url,
+            "Article Title",
+            article.author_name,
+            article.author_handle,
+            (),
+            article_url=article.article_url,
+        )
+        self.assertEqual(
+            text_messages(no_note_article, include_source=True, mode="text"),
+            clean_article,
+        )
+
+        regular_clean = text_messages(post("kept body"), include_source=True, mode="clean")
+        self.assertEqual(
+            regular_clean,
+            text_messages(post("kept body"), include_source=True, mode="text"),
+        )
 
 
 if __name__ == "__main__":
