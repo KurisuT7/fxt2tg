@@ -7,7 +7,12 @@ from urllib.parse import parse_qs
 import httpx
 
 from fxt2tg.storage import Storage
-from fxt2tg.telegraph import TelegraphClient, parse_article
+from fxt2tg.telegraph import (
+    _SAFE_CONTENT_BYTES,
+    TelegraphClient,
+    _encoded_size,
+    parse_article,
+)
 
 _ALLOWED_TAGS = {
     "a",
@@ -352,7 +357,65 @@ class ParseArticleTests(unittest.TestCase):
             {
                 "tag": "p",
                 "children": [
-                    {"tag": "a", "attrs": {"href": "https://x.com/i/status/123456"}, "children": ["https://x.com/i/status/123456"]}
+                    {
+                        "tag": "a",
+                        "attrs": {"href": "https://x.com/i/status/123456"},
+                        "children": ["Embedded X post #123456"],
+                    }
+                ],
+            },
+        )
+
+    def test_embedded_tweet_uses_available_author_metadata(self) -> None:
+        status = {
+            "id": "2",
+            "url": "https://x.com/a/status/2",
+            "text": "https://x.com/i/article/2",
+            "author": {"name": "A", "screen_name": "a"},
+            "article": {
+                "id": "2",
+                "title": "Embedded Tweet Metadata",
+                "created_at": "2026-11-17T00:00:00Z",
+                "cover_media": {},
+                "media_entities": [],
+                "content": {
+                    "entityMap": [
+                        {
+                            "key": "0",
+                            "value": {
+                                "type": "TWEET",
+                                "data": {
+                                    "tweetId": "987654",
+                                    "author": {"name": "Ada Lovelace", "screen_name": "ada"},
+                                },
+                            },
+                        }
+                    ],
+                    "blocks": [
+                        {
+                            "type": "atomic",
+                            "text": " ",
+                            "inlineStyleRanges": [],
+                            "entityRanges": [{"offset": 0, "length": 1, "key": 0}],
+                            "data": {},
+                        }
+                    ],
+                },
+            },
+        }
+        parsed = parse_article(status)
+        assert parsed is not None
+        _assert_valid_telegraph_nodes(self, parsed.nodes)
+        self.assertEqual(
+            parsed.nodes[0],
+            {
+                "tag": "p",
+                "children": [
+                    {
+                        "tag": "a",
+                        "attrs": {"href": "https://x.com/i/status/987654"},
+                        "children": ["Embedded X post by Ada Lovelace (#987654)"],
+                    }
                 ],
             },
         )
@@ -488,14 +551,24 @@ class TelegraphClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(first_url, "https://telegra.ph/Part-3")
             self.assertEqual(len(created), 3)
             # Part-3 (block 0) -> Part-2 (block 1) -> Part-1 (blocks 2..4)
+            for page in created:
+                _assert_valid_telegraph_nodes(self, page["nodes"])
             self.assertEqual(created[2]["nodes"][-2], {"tag": "hr"})
             self.assertEqual(
                 created[2]["nodes"][-1]["children"][0]["attrs"]["href"],
                 "https://telegra.ph/Part-2",
             )
             self.assertEqual(
+                created[2]["nodes"][-1]["children"][0]["children"],
+                ["继续阅读：《Long Article》（续）→"],
+            )
+            self.assertEqual(
                 created[1]["nodes"][-1]["children"][0]["attrs"]["href"],
                 "https://telegra.ph/Part-1",
+            )
+            self.assertEqual(
+                created[1]["nodes"][-1]["children"][0]["children"],
+                ["继续阅读：《Long Article》（续）→"],
             )
         finally:
             await client.close()
@@ -550,12 +623,76 @@ class TelegraphClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(created[1]["title"], "Huge Essay")
             self.assertEqual(
                 created[1]["nodes"][-1]["children"][0]["children"],
-                ["继续阅读（2/2）→"],
+                ["继续阅读：《Huge Essay》（2/2）→"],
             )
             self.assertEqual(
                 created[1]["nodes"][-1]["children"][0]["attrs"]["href"],
                 "https://telegra.ph/Chunk-1",
             )
+            for page in created:
+                _assert_valid_telegraph_nodes(self, page["nodes"])
+                self.assertLessEqual(_encoded_size(page["nodes"]), _SAFE_CONTENT_BYTES)
+        finally:
+            await client.close()
+
+    async def test_long_cjk_title_continuation_footer_fits_safe_byte_limit(self) -> None:
+        created: list[dict[str, object]] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
+            if request.url.path == "/createAccount":
+                return httpx.Response(200, json={"ok": True, "result": {"access_token": "tok"}})
+            created.append({"title": form["title"], "nodes": json.loads(form["content"])})
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "result": {
+                        "url": f"https://telegra.ph/Long-CJK-Article-Slug-{'x' * 60}-{len(created)}"
+                    },
+                },
+            )
+
+        long_title = "非常长的中文标题测试用于验证分页链接截断" * 6
+        big_article = parse_article(
+            {
+                "id": "889",
+                "url": "https://x.com/author/status/889",
+                "text": "https://x.com/i/article/889",
+                "author": {"name": "Author", "screen_name": "author"},
+                "article": {
+                    "id": "889",
+                    "title": long_title,
+                    "created_at": "2026-11-17T00:00:00Z",
+                    "cover_media": {},
+                    "media_entities": [],
+                    "content": {
+                        "entityMap": [],
+                        "blocks": [
+                            {
+                                "type": "unstyled",
+                                "text": f"Block {i} " + ("a" * 3950),
+                                "inlineStyleRanges": [],
+                                "entityRanges": [],
+                                "data": {},
+                            }
+                            for i in range(11)
+                        ],
+                    },
+                },
+            }
+        )
+        assert big_article is not None
+        client = TelegraphClient(self.storage, transport=httpx.MockTransport(handler))
+        try:
+            await client.publish_article(big_article)
+            self.assertEqual(len(created), 2)
+            for page in created:
+                _assert_valid_telegraph_nodes(self, page["nodes"])
+                self.assertLessEqual(_encoded_size(page["nodes"]), _SAFE_CONTENT_BYTES)
+            footer_label = created[1]["nodes"][-1]["children"][0]["children"][0]
+            self.assertTrue(footer_label.startswith("继续阅读：《"))
+            self.assertTrue(footer_label.endswith("…》（2/2）→"))
         finally:
             await client.close()
 

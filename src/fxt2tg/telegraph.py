@@ -9,6 +9,8 @@ from urllib.parse import quote, urlparse
 import httpx
 
 from . import __version__
+from .links import clamp_text as _clamp_text
+from .links import continuation_link_label, embedded_tweet_link_label
 from .storage import Storage
 
 _ARTICLE_URL_RE = re.compile(
@@ -59,15 +61,6 @@ class _StyleSpan:
     start: int
     end: int
     style: str
-
-
-def _clamp_text(value: str, limit: int, *, suffix: str = "") -> str:
-    text = value.strip()
-    if len(text) + len(suffix) <= limit:
-        return f"{text}{suffix}"
-    keep = max(0, limit - len(suffix) - 1)
-    truncated = text[:keep].rstrip()
-    return f"{truncated}…{suffix}" if keep > 0 else suffix[:limit]
 
 
 def _normalize_href(raw: object, *, allow_bare_domain: bool = False) -> str | None:
@@ -458,11 +451,12 @@ def _entity_block_nodes(
             tweet_id = str(edata.get("tweetId") or "").strip()
             if tweet_id:
                 tweet_url = f"https://x.com/i/status/{tweet_id}"
+                label = embedded_tweet_link_label(tweet_id, edata)
                 nodes.append(
                     {
                         "tag": "p",
                         "children": [
-                            {"tag": "a", "attrs": {"href": tweet_url}, "children": [tweet_url]}
+                            {"tag": "a", "attrs": {"href": tweet_url}, "children": [label]}
                         ],
                     }
                 )
@@ -621,7 +615,7 @@ def _split_nodes(nodes: list[dict[str, Any]], max_bytes: int = _SAFE_CONTENT_BYT
     if _encoded_size(nodes) <= max_bytes:
         return [nodes]
 
-    footer_reserve = 256
+    footer_reserve = 384
     limit = max(1024, max_bytes - footer_reserve)
     chunks: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
@@ -735,7 +729,9 @@ class TelegraphClient:
         author_url: str | None,
         *,
         footer: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+        base_title: str | None = None,
     ) -> str:
+        resolved_base_title = base_title if base_title is not None else title
         payload_nodes = [*content_nodes, *footer]
         try:
             return await self._create_page(title, payload_nodes, author_name, author_url)
@@ -749,13 +745,18 @@ class TelegraphClient:
                 author_name,
                 author_url,
                 footer=footer,
+                base_title=resolved_base_title,
             )
             return await self._create_page_with_bisect(
                 title,
                 content_nodes[:mid],
                 author_name,
                 author_url,
-                footer=_continuation_nodes(second_url, "继续阅读 →"),
+                footer=_continuation_nodes(
+                    second_url,
+                    continuation_link_label(resolved_base_title),
+                ),
+                base_title=resolved_base_title,
             )
 
     async def publish_article(self, article: ParsedArticle) -> str:
@@ -768,7 +769,12 @@ class TelegraphClient:
         next_url: str | None = None
         for idx in range(total - 1, -1, -1):
             footer = (
-                _continuation_nodes(next_url, f"继续阅读（{idx + 2}/{total}）→")
+                _continuation_nodes(
+                    next_url,
+                    continuation_link_label(
+                        article.title, next_part=idx + 2, total_parts=total
+                    ),
+                )
                 if next_url is not None
                 else ()
             )
@@ -783,6 +789,7 @@ class TelegraphClient:
                 article.author_name,
                 article.author_url,
                 footer=footer,
+                base_title=article.title,
             )
 
         assert next_url is not None

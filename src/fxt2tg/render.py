@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from html import escape
 from unicodedata import east_asian_width
 
+from .links import SOURCE_LABEL_LIMIT, source_link_label
 from .models import DraftMode, MediaAsset, Post
 
 CAPTION_LIMIT = 1024
@@ -45,8 +46,11 @@ def article_link(post: Post) -> str:
     return f'<a href="{escape(post.article_url, quote=True)}">{escape(title)}</a>'
 
 
-def source_link(post: Post) -> str:
-    return f'❙ <a href="{escape(post.source_url, quote=True)}">Source</a>'
+def source_link(
+    post: Post, *, index: int | None = None, max_length: int = SOURCE_LABEL_LIMIT
+) -> str:
+    label = source_link_label(post, index=index, max_length=max_length)
+    return f'❙ <a href="{escape(post.source_url, quote=True)}">{escape(label)}</a>'
 
 
 def author_line(post: Post) -> str:
@@ -59,7 +63,11 @@ def author_line(post: Post) -> str:
 
 
 def text_messages(
-    post: Post, *, include_source: bool, mode: DraftMode = "text"
+    post: Post,
+    *,
+    include_source: bool,
+    mode: DraftMode = "text",
+    source_index: int | None = None,
 ) -> list[str]:
     if post.article_url:
         _, note = article_title_and_note(post)
@@ -67,7 +75,7 @@ def text_messages(
         if not body_note:
             parts = [author_line(post), article_link(post)]
             if include_source:
-                parts.append(source_link(post))
+                parts.append(source_link(post, index=source_index))
             return ["\n\n".join(parts)]
         chunks = split_message(body_note, 3500)
         fold = is_long_text(body_note)
@@ -76,7 +84,7 @@ def text_messages(
             parts = [author_line(post), article_link(post)] if index == 0 else []
             parts.append(text_body(chunk, fold=fold))
             if include_source and index == len(chunks) - 1:
-                parts.append(source_link(post))
+                parts.append(source_link(post, index=source_index))
             rendered.append("\n\n".join(parts))
         return rendered
 
@@ -90,7 +98,7 @@ def text_messages(
         if chunk:
             parts.append(text_body(chunk, fold=fold))
         if include_source and index == len(chunks) - 1:
-            parts.append(source_link(post))
+            parts.append(source_link(post, index=source_index))
         rendered.append("\n\n".join(parts))
     return rendered
 
@@ -110,8 +118,12 @@ def media_caption(post: Post, mode: DraftMode) -> tuple[str | None, str]:
 def combined_text_messages(posts: tuple[Post, ...]) -> list[str]:
     messages: list[str] = []
     current = ""
+    indexed = len(posts) > 1
     for index, post in enumerate(posts, 1):
-        for chunk in text_messages(post, include_source=True, mode="text"):
+        source_index = index if indexed else None
+        for chunk in text_messages(
+            post, include_source=True, mode="text", source_index=source_index
+        ):
             block = f"{index}. {chunk}"
             if current and len(current) + 2 + len(block) > MESSAGE_LIMIT:
                 messages.append(current)
@@ -125,15 +137,18 @@ def combined_text_messages(posts: tuple[Post, ...]) -> list[str]:
 def combined_source_messages(posts: tuple[Post, ...]) -> list[str]:
     messages: list[str] = []
     current = ""
-    for post in posts:
+    indexed = len(posts) > 1
+    for index, post in enumerate(posts, 1):
+        source_index = index if indexed else None
         if post.article_url:
             title, _ = article_title_and_note(post)
+            label = source_link_label(post, index=source_index)
             block = (
                 f'❙ <a href="{escape(post.article_url, quote=True)}">{escape(title)}</a>'
-                f' · <a href="{escape(post.source_url, quote=True)}">Source</a>'
+                f' · <a href="{escape(post.source_url, quote=True)}">{escape(label)}</a>'
             )
         else:
-            block = source_link(post)
+            block = source_link(post, index=source_index)
         if current and len(current) + 1 + len(block) > MESSAGE_LIMIT:
             messages.append(current)
             current = ""
@@ -322,11 +337,13 @@ def rich_message_blocks(
                     flush_collage()
         flush_collage()
 
+    indexed = len(posts) > 1
     for index, post in enumerate(posts, 1):
+        source_label = source_link_label(post, index=index if indexed else None)
         if post.article_url:
             title, note = article_title_and_note(post)
             if mode == "text":
-                blocks.append(_rich_author_block(post, index, numbered=len(posts) > 1))
+                blocks.append(_rich_author_block(post, index, numbered=indexed))
                 if note:
                     _append_rich_text_blocks(blocks, note)
             blocks.append(
@@ -335,16 +352,19 @@ def rich_message_blocks(
                     "text": [
                         {"type": "url", "text": f"❙ {title}", "url": post.article_url},
                         " · ",
-                        {"type": "url", "text": "Source", "url": post.source_url},
+                        {"type": "url", "text": source_label, "url": post.source_url},
                     ],
                 }
             )
             continue
         if mode == "text" and post.text:
-            blocks.append(_rich_author_block(post, index, numbered=len(posts) > 1))
+            blocks.append(_rich_author_block(post, index, numbered=indexed))
             _append_rich_text_blocks(blocks, post.text)
         blocks.append(
-            {"type": "paragraph", "text": {"type": "url", "text": "❙ Source", "url": post.source_url}}
+            {
+                "type": "paragraph",
+                "text": {"type": "url", "text": f"❙ {source_label}", "url": post.source_url},
+            }
         )
     return blocks
 

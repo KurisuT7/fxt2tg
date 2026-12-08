@@ -252,7 +252,7 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bot.calls[0][1]["disable_notification"])
         self.assertEqual(
             bot.calls[0][1]["caption"],
-            '❙ <a href="https://x.com/a/status/1234567890123456789">Source</a>',
+            '❙ <a href="https://x.com/a/status/1234567890123456789">Source: A post</a>',
         )
         self.assertEqual([message.message_id for message in messages], [10])
         self.assertEqual(media[0].file_id, "cached-photo")
@@ -291,8 +291,8 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item.has_spoiler for item in album], [True, False])
         self.assertEqual(
             album[0].caption,
-            '❙ <a href="https://x.com/a/status/1234567890123456789">Source</a>\n'
-            '❙ <a href="https://www.pixiv.net/artworks/123">Source</a>',
+            '❙ <a href="https://x.com/a/status/1234567890123456789">Source 1: A post</a>\n'
+            '❙ <a href="https://www.pixiv.net/artworks/123">Source 2: Artist post</a>',
         )
         self.assertEqual(len(messages), 2)
         self.assertEqual(len(cached), 2)
@@ -355,8 +355,8 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([name for name, _ in bot.calls], ["message"])
         self.assertEqual(
             bot.calls[0][1]["text"],
-            '❙ <a href="https://x.com/a/status/1234567890123456789">Source</a>\n'
-            '❙ <a href="https://www.pixiv.net/artworks/123">Source</a>',
+            '❙ <a href="https://x.com/a/status/1234567890123456789">Source 1: A post</a>\n'
+            '❙ <a href="https://www.pixiv.net/artworks/123">Source 2: Artist post</a>',
         )
 
     async def test_combined_masks_follow_media_across_rich_slideshow(self) -> None:
@@ -569,7 +569,7 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             bot.calls[0][1]["text"],
             '<a href="https://x.com/a">A</a>:\n\n正文\n\n'
-            '❙ <a href="https://x.com/a/status/1234567890123456789">Source</a>',
+            '❙ <a href="https://x.com/a/status/1234567890123456789">Source: A post</a>',
         )
         self.assertEqual([message.message_id for message in messages], [9])
         self.assertEqual(media, ())
@@ -608,7 +608,7 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(blocks[0]["type"], "slideshow")
         self.assertEqual(len(blocks[0]["blocks"]), 11)
         self.assertTrue(all(item["photo"]["has_spoiler"] for item in blocks[0]["blocks"]))
-        self.assertEqual(blocks[1]["text"]["text"], "❙ Source")
+        self.assertEqual(blocks[1]["text"]["text"], "❙ Source: Artist post")
         self.assertEqual(len(messages), 1)
         self.assertEqual(len(cached), 11)
         self.assertEqual(cached[-1].referer, "https://www.pixiv.net/")
@@ -651,7 +651,7 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
                 "type": "paragraph",
                 "text": {
                     "type": "url",
-                    "text": "❙ Source",
+                    "text": "❙ Source: Example Artist post",
                     "url": "https://x.com/artist/status/1000000000000000020",
                 },
             },
@@ -724,7 +724,7 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(first_blocks[0]["blocks"]), 50)
         self.assertEqual(second_blocks[0]["type"], "slideshow")
         self.assertEqual(len(second_blocks[0]["blocks"]), 2)
-        self.assertEqual(second_blocks[1]["text"]["text"], "❙ Source")
+        self.assertEqual(second_blocks[1]["text"]["text"], "❙ Source: A post")
         self.assertEqual([msg.message_id for msg in messages], [20, 21])
         self.assertEqual(len(cached), 52)
 
