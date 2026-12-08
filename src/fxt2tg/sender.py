@@ -128,7 +128,7 @@ async def send_draft(
                     send_kwargs["link_preview_options"] = LinkPreviewOptions(url=preview_url)
                     preview_attached = True
                 else:
-                    send_kwargs["disable_web_page_preview"] = True
+                    send_kwargs["link_preview_options"] = LinkPreviewOptions(is_disabled=True)
                 messages.append(await bot.send_message(**send_kwargs))
             return messages, ()
 
@@ -149,7 +149,7 @@ async def send_draft(
                         chat_id=chat_id,
                         text=chunk,
                         parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
+                        link_preview_options=LinkPreviewOptions(is_disabled=True),
                         disable_notification=silent,
                     )
                 )
