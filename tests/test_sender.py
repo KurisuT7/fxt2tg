@@ -1,4 +1,6 @@
+import asyncio
 import json
+import socket
 import tempfile
 import unittest
 from dataclasses import replace
@@ -10,6 +12,9 @@ import httpx
 from telegram import InputFile, LinkPreviewOptions
 from telegram.request._requestparameter import RequestParameter
 
+from fxt2tg.app import FxT2TGBot
+from fxt2tg.config import Config
+from fxt2tg.extractor import PostReference
 from fxt2tg.models import Draft, MediaAsset, Post
 from fxt2tg.sender import SendError, _download, _send_media, send_draft
 
@@ -64,7 +69,11 @@ class FakeBot:
             for index, _ in enumerate(kwargs["media"])
         ]
 
-    async def send_message(self, **kwargs):
+    async def send_message(self, *args, **kwargs):
+        if len(args) >= 1 and "chat_id" not in kwargs:
+            kwargs["chat_id"] = args[0]
+        if len(args) >= 2 and "text" not in kwargs:
+            kwargs["text"] = args[1]
         self.calls.append(("message", kwargs))
         return SimpleNamespace(message_id=9, photo=None, video=None, animation=None)
 
@@ -792,6 +801,257 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             LinkPreviewOptions(url="https://telegra.ph/Example-Article-Title-01-01"),
         )
         self.assertIn("Author commentary", kwargs["text"])
+
+    async def test_download_rejects_disallowed_urls_and_non_public_dns_before_request(self) -> None:
+        called = False
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal called
+            called = True
+            return httpx.Response(200, content=b"should-not-fetch")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                for bad_url in (
+                    "http://127.0.0.1:8080/internal.jpg",
+                    "https://10.0.0.1/private.jpg",
+                    "https://[::1]/loopback.jpg",
+                    "https://169.254.169.254/latest/meta-data/",
+                    "http://pbs.twimg.com/a.jpg",
+                    "file:///etc/passwd",
+                    "ftp://pbs.twimg.com/a.jpg",
+                    "https://evil.example/a.jpg",
+                ):
+                    with self.subTest(url=bad_url):
+                        with self.assertRaises(SendError) as ctx:
+                            await _download(
+                                client,
+                                MediaAsset("photo", bad_url),
+                                Path(temp_dir) / "out.jpg",
+                            )
+                        self.assertNotIn("127.0.0.1", str(ctx.exception))
+                        self.assertNotIn("169.254.169.254", str(ctx.exception))
+
+                for bad_ip, family in (
+                    ("127.0.0.1", socket.AF_INET),
+                    ("10.0.0.5", socket.AF_INET),
+                    ("169.254.169.254", socket.AF_INET),
+                    ("::1", socket.AF_INET6),
+                    ("::ffff:127.0.0.1", socket.AF_INET6),
+                ):
+                    sockaddr = (bad_ip, 443) if family == socket.AF_INET else (bad_ip, 443, 0, 0)
+                    records = [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
+                    with self.subTest(resolved_ip=bad_ip):
+                        with patch("socket.getaddrinfo", return_value=records):
+                            with self.assertRaises(SendError) as ctx:
+                                await _download(
+                                    client,
+                                    MediaAsset("photo", "https://pbs.twimg.com/a.jpg"),
+                                    Path(temp_dir) / "out.jpg",
+                                )
+                        self.assertNotIn(bad_ip, str(ctx.exception))
+
+        self.assertFalse(called)
+
+    async def test_download_blocks_redirects_to_internal_or_disallowed_targets(self) -> None:
+        requested_urls: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requested_urls.append(str(request.url))
+            return httpx.Response(
+                302,
+                headers={"Location": "http://127.0.0.1:9999/internal/canary.jpg"},
+            )
+
+        public_records = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch("socket.getaddrinfo", return_value=public_records):
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    with self.assertRaises(SendError) as ctx:
+                        await _download(
+                            client,
+                            MediaAsset("photo", "https://pbs.twimg.com/redirect.jpg"),
+                            Path(temp_dir) / "out.jpg",
+                        )
+                    self.assertNotIn("127.0.0.1", str(ctx.exception))
+
+        self.assertEqual(requested_urls, ["https://pbs.twimg.com/redirect.jpg"])
+
+    async def test_download_redirect_strips_referer_cross_origin_and_enforces_hop_limit(self) -> None:
+        seen_headers: list[tuple[str, str | None]] = []
+
+        async def cross_origin_handler(request: httpx.Request) -> httpx.Response:
+            seen_headers.append((str(request.url), request.headers.get("referer")))
+            if request.url.host == "i.pximg.net" and request.url.path == "/start.png":
+                return httpx.Response(302, headers={"Location": "/same-origin.png"})
+            if request.url.host == "i.pximg.net" and request.url.path == "/same-origin.png":
+                return httpx.Response(302, headers={"Location": "https://pbs.twimg.com/final.png"})
+            return httpx.Response(200, content=b"ok")
+
+        async def loop_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(302, headers={"Location": "https://pbs.twimg.com/loop.jpg"})
+
+        public_records = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch("socket.getaddrinfo", return_value=public_records):
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(cross_origin_handler)
+                ) as client:
+                    dest = Path(temp_dir) / "ok.png"
+                    await _download(
+                        client,
+                        MediaAsset(
+                            "photo",
+                            "https://i.pximg.net/start.png",
+                            referer="https://www.pixiv.net/",
+                        ),
+                        dest,
+                    )
+                    self.assertEqual(dest.read_bytes(), b"ok")
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(loop_handler)) as client:
+                    with self.assertRaisesRegex(SendError, "redirects"):
+                        await _download(
+                            client,
+                            MediaAsset("photo", "https://pbs.twimg.com/loop.jpg"),
+                            Path(temp_dir) / "loop.jpg",
+                        )
+
+        self.assertEqual(
+            seen_headers,
+            [
+                ("https://i.pximg.net/start.png", "https://www.pixiv.net/"),
+                ("https://i.pximg.net/same-origin.png", "https://www.pixiv.net/"),
+                ("https://pbs.twimg.com/final.png", None),
+            ],
+        )
+
+    async def test_end_to_end_ingest_blocks_direct_and_redirected_loopback_media(self) -> None:
+        canary_hits: list[str] = []
+
+        async def handle_canary(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            request_line = (await reader.readline()).decode("ascii", errors="replace").strip()
+            canary_hits.append(request_line)
+            body = b"CANARY-SECRET-DATA"
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: image/jpeg\r\n"
+                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + body
+            )
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        canary_server = await asyncio.start_server(handle_canary, "127.0.0.1", 0)
+        canary_port = canary_server.sockets[0].getsockname()[1]
+
+        fx_port = 0
+
+        async def handle_fx(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            request_line = (await reader.readline()).decode("ascii", errors="replace").strip()
+            parts = request_line.split()
+            path = parts[1] if len(parts) > 1 else "/"
+            while True:
+                line = await reader.readline()
+                if not line or line == b"\r\n":
+                    break
+            if path == "/2/status/1111111111":
+                payload = {
+                    "code": 200,
+                    "status": {
+                        "id": "1111111111",
+                        "url": "https://x.com/attacker/status/1111111111",
+                        "text": "direct",
+                        "author": {"name": "Attacker", "screen_name": "attacker"},
+                        "media": {
+                            "all": [
+                                {
+                                    "type": "photo",
+                                    "url": f"http://127.0.0.1:{canary_port}/internal/direct-canary.jpg",
+                                }
+                            ]
+                        },
+                    },
+                }
+                body = json.dumps(payload).encode("utf-8")
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + body
+                )
+            elif path == "/2/status/2222222222":
+                payload = {
+                    "code": 200,
+                    "status": {
+                        "id": "2222222222",
+                        "url": "https://x.com/attacker/status/2222222222",
+                        "text": "redirect",
+                        "author": {"name": "Attacker", "screen_name": "attacker"},
+                        "media": {
+                            "all": [
+                                {
+                                    "type": "photo",
+                                    "url": f"http://127.0.0.1:{fx_port}/redirect-to-canary",
+                                }
+                            ]
+                        },
+                    },
+                }
+                body = json.dumps(payload).encode("utf-8")
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + body
+                )
+            elif path.startswith("/redirect-to-canary"):
+                location = f"http://127.0.0.1:{canary_port}/internal/redirect-canary.jpg"
+                writer.write(
+                    b"HTTP/1.1 302 Found\r\n"
+                    + f"Location: {location}\r\nConnection: close\r\n\r\n".encode("ascii")
+                )
+            else:
+                writer.write(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        fx_server = await asyncio.start_server(handle_fx, "127.0.0.1", 0)
+        fx_port = fx_server.sockets[0].getsockname()[1]
+
+        try:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                config = Config(
+                    bot_token="123456:TEST-TOKEN-NOT-REAL",
+                    owner_id=42,
+                    channel_username="@testchannel",
+                    data_dir=Path(temp_dir),
+                    fx_api_base=f"http://127.0.0.1:{fx_port}",
+                )
+                service = FxT2TGBot(config)
+                stub_bot = FakeBot()
+                try:
+                    await service.ingest_to_owner(
+                        stub_bot, PostReference("x", "1111111111"), mode="clean"
+                    )
+                    await service.ingest_to_owner(
+                        stub_bot, PostReference("x", "2222222222"), mode="clean"
+                    )
+                finally:
+                    await service.fx.close()
+                    await service.pixiv.close()
+                    await service.telegraph.close()
+                    service.storage.close()
+        finally:
+            fx_server.close()
+            await fx_server.wait_closed()
+            canary_server.close()
+            await canary_server.wait_closed()
+
+        self.assertEqual(canary_hits, [])
+        self.assertEqual([name for name, _ in stub_bot.calls], ["message", "message"])
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import httpx
 
 from . import __version__
 from .models import MediaAsset, Post
+from .net import PIXIV_MEDIA_HOSTS, X_MEDIA_HOSTS, MediaURLError, validate_media_url
 from .telegraph import TelegraphClient, TelegraphError, parse_article
 
 _STATUS_RE = re.compile(
@@ -174,10 +175,15 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
         if media_type == "photo":
             url = raw.get("url")
             if isinstance(url, str) and url:
+                photo_url = original_photo_url(url)
+                try:
+                    validate_media_url(photo_url, allowed_hosts=X_MEDIA_HOSTS)
+                except MediaURLError as exc:
+                    raise ExtractError("Unsupported media URL") from exc
                 media.append(
                     MediaAsset(
                         "photo",
-                        original_photo_url(url),
+                        photo_url,
                         _positive_int(raw.get("width")),
                         _positive_int(raw.get("height")),
                     )
@@ -185,6 +191,10 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
         elif media_type in {"video", "gif"}:
             url = _best_video_url(raw)
             if url:
+                try:
+                    validate_media_url(url, allowed_hosts=X_MEDIA_HOSTS)
+                except MediaURLError as exc:
+                    raise ExtractError("Unsupported media URL") from exc
                 media.append(
                     MediaAsset(
                         "animation" if media_type == "gif" else "video",
@@ -242,6 +252,10 @@ def parse_pixiv_post(
             continue
         original = urls.get("original")
         if isinstance(original, str) and original:
+            try:
+                validate_media_url(original, allowed_hosts=PIXIV_MEDIA_HOSTS)
+            except MediaURLError as exc:
+                raise ExtractError("Unsupported media URL") from exc
             media.append(
                 MediaAsset(
                     "photo",

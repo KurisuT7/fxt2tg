@@ -109,9 +109,9 @@ class ExtractorTests(unittest.TestCase):
                             "width": 1280,
                             "height": 720,
                             "formats": [
-                                {"container": "m3u8", "url": "https://video/x.m3u8", "width": 1920, "height": 1080},
-                                {"container": "mp4", "codec": "h264", "url": "https://video/low.mp4", "width": 640, "height": 360, "bitrate": 300},
-                                {"container": "mp4", "codec": "h264", "url": "https://video/high.mp4", "width": 1280, "height": 720, "bitrate": 900},
+                                {"container": "m3u8", "url": "https://video.twimg.com/x.m3u8", "width": 1920, "height": 1080},
+                                {"container": "mp4", "codec": "h264", "url": "https://video.twimg.com/low.mp4", "width": 640, "height": 360, "bitrate": 300},
+                                {"container": "mp4", "codec": "h264", "url": "https://video.twimg.com/high.mp4", "width": 1280, "height": 720, "bitrate": 900},
                             ],
                         },
                     ]
@@ -121,7 +121,7 @@ class ExtractorTests(unittest.TestCase):
         post = parse_post(payload)
         self.assertEqual([item.kind for item in post.media], ["photo", "video"])
         self.assertTrue(post.media[0].url.endswith("name=orig"))
-        self.assertEqual(post.media[1].url, "https://video/high.mp4")
+        self.assertEqual(post.media[1].url, "https://video.twimg.com/high.mp4")
         self.assertEqual(post.source_url, "https://x.com/user/status/1234567890123456789")
 
     def test_parse_post_allows_text_without_media(self) -> None:
@@ -279,6 +279,51 @@ class ExtractorTests(unittest.TestCase):
                 {"error": False, "body": {"illustType": 2}},
                 {"error": False, "body": []},
             )
+
+    def test_parse_post_rejects_disallowed_media_urls(self) -> None:
+        bad_urls = [
+            "http://127.0.0.1:8080/internal.jpg",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/secret.jpg",
+            "http://pbs.twimg.com/media/a.jpg",
+            "file:///etc/passwd",
+            "ftp://pbs.twimg.com/media/a.jpg",
+            "https://user:pass@pbs.twimg.com/media/a.jpg",
+            "https://evil.example/media/a.jpg",
+            "https://i.pximg.net/cross-provider.jpg",
+        ]
+        for bad_url in bad_urls:
+            with self.subTest(url=bad_url):
+                payload = {
+                    "code": 200,
+                    "status": {
+                        "id": "12",
+                        "url": "https://x.com/a/status/12",
+                        "text": "test",
+                        "author": {"name": "A", "screen_name": "a"},
+                        "media": {"all": [{"type": "photo", "url": bad_url}]},
+                    },
+                }
+                with self.assertRaises(ExtractError) as ctx:
+                    parse_post(payload)
+                self.assertNotIn("127.0.0.1", str(ctx.exception))
+                self.assertNotIn("169.254.169.254", str(ctx.exception))
+
+    def test_parse_pixiv_post_rejects_disallowed_media_urls(self) -> None:
+        for bad_url in (
+            "http://127.0.0.1:9000/secret.png",
+            "http://i.pximg.net/insecure.png",
+            "https://pbs.twimg.com/wrong-provider.jpg",
+            "https://evil.example/a.png",
+        ):
+            with self.subTest(url=bad_url):
+                with self.assertRaises(ExtractError) as ctx:
+                    parse_pixiv_post(
+                        "10000001",
+                        {"error": False, "body": {"illustType": 0, "title": "T", "userName": "U"}},
+                        {"error": False, "body": [{"urls": {"original": bad_url}}]},
+                    )
+                self.assertNotIn("127.0.0.1", str(ctx.exception))
 
     def test_parse_post_formats_article_with_optional_extra_text(self) -> None:
         payload = {

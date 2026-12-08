@@ -4,8 +4,9 @@ import tempfile
 from contextlib import AsyncExitStack, ExitStack, suppress
 from html import escape
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
+import httpcore
 import httpx
 from telegram import (
     Bot,
@@ -19,6 +20,14 @@ from telegram.constants import ParseMode
 
 from . import __version__
 from .models import Draft, DraftMode, MediaAsset, Post
+from .net import (
+    MAX_MEDIA_REDIRECTS,
+    MediaURLError,
+    SafeAsyncNetworkBackend,
+    resolve_public_ips,
+    url_origin,
+    validate_media_url,
+)
 from .render import (
     combined_media_caption,
     combined_source_messages,
@@ -56,6 +65,18 @@ def _message_file_id(message: Message) -> str:
     raise SendError("Telegram did not return a reusable media file ID")
 
 
+def _install_safe_media_backend(client: httpx.AsyncClient) -> None:
+    transport = getattr(client, "_transport", None)
+    if not isinstance(transport, httpx.AsyncHTTPTransport):
+        return
+    pool = getattr(transport, "_pool", None)
+    if not isinstance(pool, httpcore.AsyncConnectionPool):
+        return
+    backend = getattr(pool, "_network_backend", None)
+    if backend is not None and not isinstance(backend, SafeAsyncNetworkBackend):
+        pool._network_backend = SafeAsyncNetworkBackend(backend)
+
+
 async def _download(
     client: httpx.AsyncClient,
     asset: MediaAsset,
@@ -63,7 +84,6 @@ async def _download(
     *,
     local_bot_api: bool = False,
 ) -> None:
-    total = 0
     limit = LOCAL_MAX_VIDEO_BYTES if local_bot_api and asset.kind != "photo" else MAX_DOWNLOAD_BYTES
     if limit == LOCAL_MAX_VIDEO_BYTES:
         limit_label = "2000 MB local Bot API"
@@ -71,18 +91,57 @@ async def _download(
         limit_label = "50 MB photo download"
     else:
         limit_label = "50 MB cloud Bot API"
-    headers = {"Referer": asset.referer} if asset.referer else None
-    async with client.stream("GET", asset.url, headers=headers) as response:
-        response.raise_for_status()
-        declared = response.headers.get("content-length")
-        if declared and int(declared) > limit:
-            raise SendError(f"Media is larger than the {limit_label} limit")
-        with destination.open("wb") as output:
-            async for chunk in response.aiter_bytes():
-                total += len(chunk)
-                if total > limit:
-                    raise SendError(f"Media is larger than the {limit_label} limit")
-                output.write(chunk)
+
+    current_url = asset.url
+    headers = {"Referer": asset.referer} if asset.referer else {}
+    for hop in range(MAX_MEDIA_REDIRECTS + 1):
+        try:
+            parsed = validate_media_url(current_url)
+            await resolve_public_ips(parsed.hostname or "", parsed.port or 443)
+        except MediaURLError as exc:
+            raise SendError(str(exc)) from exc
+
+        try:
+            async with client.stream(
+                "GET",
+                current_url,
+                headers=headers or None,
+                follow_redirects=False,
+            ) as response:
+                if response.is_redirect:
+                    if hop >= MAX_MEDIA_REDIRECTS:
+                        raise SendError("Media download exceeded maximum redirects")
+                    location = response.headers.get("location")
+                    if not location:
+                        raise SendError("Unsupported media redirect")
+                    next_url = urljoin(current_url, location)
+                    try:
+                        next_parsed = validate_media_url(next_url)
+                    except MediaURLError as exc:
+                        raise SendError(str(exc)) from exc
+                    if url_origin(next_parsed) != url_origin(parsed):
+                        headers.pop("Referer", None)
+                    current_url = next_url
+                    continue
+
+                response.raise_for_status()
+                declared = response.headers.get("content-length")
+                if declared:
+                    try:
+                        if int(declared) > limit:
+                            raise SendError(f"Media is larger than the {limit_label} limit")
+                    except ValueError:
+                        pass
+                total = 0
+                with destination.open("wb") as output:
+                    async for chunk in response.aiter_bytes():
+                        total += len(chunk)
+                        if total > limit:
+                            raise SendError(f"Media is larger than the {limit_label} limit")
+                        output.write(chunk)
+                return
+        except MediaURLError as exc:
+            raise SendError(str(exc)) from exc
 
 
 async def send_draft(
@@ -160,10 +219,11 @@ async def send_draft(
                 client = await stack.enter_async_context(
                     httpx.AsyncClient(
                         timeout=httpx.Timeout(90.0),
-                        follow_redirects=True,
+                        follow_redirects=False,
                         headers={"User-Agent": f"FxT2TG/{__version__} (+Telegram bot)"},
                     )
                 )
+                _install_safe_media_backend(client)
                 temp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="fxt2tg-"))
                 paths = []
                 for index, asset in enumerate(media):
