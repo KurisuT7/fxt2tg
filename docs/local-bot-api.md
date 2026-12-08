@@ -49,8 +49,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now telegram-bot-api.service
 ```
 
-Verify that the daemon stays active and listens only on `127.0.0.1:8081`. Starting this daemon does
-not affect FxT2TG until `BOT_API_BASE_URL` is configured.
+Verify that the daemon stays active and listens only on `127.0.0.1:8081` (or your chosen local
+port / internal container network). Starting this daemon does not affect FxT2TG until
+`BOT_API_BASE_URL` is configured.
 
 ## 2. Switch FxT2TG from cloud to local Bot API
 
@@ -64,8 +65,10 @@ not affect FxT2TG until `BOT_API_BASE_URL` is configured.
    ```bash
    set -a && sudo sh -c '. /etc/fxt2tg.env && curl -fsS -X POST "https://api.telegram.org/bot${BOT_TOKEN}/logOut"' && echo
    ```
-3. Add `BOT_API_BASE_URL=http://127.0.0.1:8081/bot` to `/etc/fxt2tg.env` and install the ordering
-   drop-in [deploy/fxt2tg-local-api.conf](../deploy/fxt2tg-local-api.conf):
+3. Add `BOT_API_BASE_URL=http://127.0.0.1:8081/bot` to `/etc/fxt2tg.env` (custom local ports,
+   private-network IPs, and single-label Docker service hostnames such as
+   `http://telegram-bot-api:8081/bot` are also accepted; public hosts are rejected) and install the
+   ordering drop-in [deploy/fxt2tg-local-api.conf](../deploy/fxt2tg-local-api.conf):
    ```bash
    sudo mkdir -p /etc/systemd/system/fxt2tg.service.d
    sudo cp deploy/fxt2tg-local-api.conf /etc/systemd/system/fxt2tg.service.d/local-api.conf

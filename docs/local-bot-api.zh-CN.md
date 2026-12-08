@@ -43,7 +43,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now telegram-bot-api.service
 ```
 
-确认服务保持 `active` 且仅监听 `127.0.0.1:8081`。未配置 `BOT_API_BASE_URL` 前，启动该服务不会影响正在运行的 FxT2TG。
+确认服务保持 `active` 且仅监听 `127.0.0.1:8081`（或自定义的本地端口 / 容器内部网络）。未配置 `BOT_API_BASE_URL` 前，启动该服务不会影响正在运行的 FxT2TG。
 
 ## 2. 将 FxT2TG 切换至本机 Bot API
 
@@ -55,7 +55,7 @@ sudo systemctl enable --now telegram-bot-api.service
    ```bash
    set -a && sudo sh -c '. /etc/fxt2tg.env && curl -fsS -X POST "https://api.telegram.org/bot${BOT_TOKEN}/logOut"' && echo
    ```
-3. 在 `/etc/fxt2tg.env` 中加入 `BOT_API_BASE_URL=http://127.0.0.1:8081/bot`，并安装启动顺序约束 [deploy/fxt2tg-local-api.conf](../deploy/fxt2tg-local-api.conf)：
+3. 在 `/etc/fxt2tg.env` 中加入 `BOT_API_BASE_URL=http://127.0.0.1:8081/bot`（同样支持自定义本地端口、内网私有 IP 或单标签 Docker 服务主机名，例如 `http://telegram-bot-api:8081/bot`；公网地址会被拒绝），并安装启动顺序约束 [deploy/fxt2tg-local-api.conf](../deploy/fxt2tg-local-api.conf)：
    ```bash
    sudo mkdir -p /etc/systemd/system/fxt2tg.service.d
    sudo cp deploy/fxt2tg-local-api.conf /etc/systemd/system/fxt2tg.service.d/local-api.conf

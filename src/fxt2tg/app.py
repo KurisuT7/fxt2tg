@@ -26,7 +26,7 @@ from telegram import (
     Message,
     Update,
 )
-from telegram.constants import ParseMode
+from telegram.constants import ChatMemberStatus, ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
@@ -816,27 +816,57 @@ class FxT2TGBot:
             BotCommand("combine", "选取至少两个预览并组合"),
         ]
         await application.bot.set_my_commands(commands)
-        await application.bot.set_my_commands(
-            commands + [
-                BotCommand("pick", "回复多媒体预览并选取一项"),
-                BotCommand("publish", "回复预览并静默发布到频道"),
-                BotCommand("publish_spoiler", "回复预览并加遮罩发布"),
-                BotCommand("republish", "回复预览并重发已发布内容"),
-                BotCommand("allow", "授权 Telegram 用户 ID"),
-                BotCommand("revoke", "撤销 Telegram 用户权限"),
-                BotCommand("allowlist", "查看白名单"),
-                BotCommand("id", "查看自己的 Telegram 用户 ID"),
-                BotCommand("help", "查看使用方法"),
-            ],
-            scope=BotCommandScopeChat(chat_id=self.config.owner_id),
-        )
+        if self.config.owner_id is not None:
+            await application.bot.set_my_commands(
+                commands + [
+                    BotCommand("pick", "回复多媒体预览并选取一项"),
+                    BotCommand("publish", "回复预览并静默发布到频道"),
+                    BotCommand("publish_spoiler", "回复预览并加遮罩发布"),
+                    BotCommand("republish", "回复预览并重发已发布内容"),
+                    BotCommand("allow", "授权 Telegram 用户 ID"),
+                    BotCommand("revoke", "撤销 Telegram 用户权限"),
+                    BotCommand("allowlist", "查看白名单"),
+                    BotCommand("id", "查看自己的 Telegram 用户 ID"),
+                    BotCommand("help", "查看使用方法"),
+                ],
+                scope=BotCommandScopeChat(chat_id=self.config.owner_id),
+            )
         identity = await application.bot.get_me()
         expected_id = int(self.config.bot_token.split(":", 1)[0])
         if identity.id != expected_id:
             raise RuntimeError("BOT_TOKEN does not belong to the expected bot")
+        if self.config.owner_id is None:
+            LOGGER.warning(
+                "OWNER_ID is not set; starting in bootstrap mode. "
+                "Send /id to @%s in a private chat and set OWNER_ID to enable administrator commands.",
+                identity.username,
+            )
+        await self._check_channel_permissions(application.bot, identity.id)
         if self.config.ingest_listen:
             await self.start_ingest_server(application.bot)
         LOGGER.info("Bot started as @%s", identity.username)
+
+    async def _check_channel_permissions(self, bot: Bot, bot_id: int) -> None:
+        try:
+            member = await bot.get_chat_member(self.config.channel_username, bot_id)
+        except TelegramError as exc:
+            LOGGER.warning(
+                "Unable to verify channel permissions for %s: %s. "
+                "Add the bot as an administrator with Post Messages enabled before publishing.",
+                self.config.channel_username,
+                exc,
+            )
+            return
+        status = getattr(member, "status", None)
+        can_post = bool(getattr(member, "can_post_messages", False))
+        if status != ChatMemberStatus.ADMINISTRATOR or not can_post:
+            LOGGER.warning(
+                "Bot lacks Post Messages administrator permission in %s (status=%s, can_post_messages=%s). "
+                "Promote the bot to channel administrator with Post Messages enabled before using /publish.",
+                self.config.channel_username,
+                status,
+                can_post,
+            )
 
     async def start_ingest_server(self, bot: Bot) -> None:
         assert self.config.ingest_listen is not None
@@ -970,6 +1000,8 @@ class FxT2TGBot:
         spoiler: bool = False,
     ) -> None:
         owner_id = self.config.owner_id
+        if owner_id is None:
+            return
         try:
             client = self.fx if reference.provider == "x" else self.pixiv
             post = await client.get_post(reference.post_id)

@@ -1085,6 +1085,91 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(buf.getvalue().strip(), __version__)
 
+    async def test_post_init_bootstrap_mode_skips_owner_scope_and_keeps_deny_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bootstrap = FxT2TGBot(
+                Config(
+                    bot_token="123:token",
+                    owner_id=None,
+                    channel_username="@channel",
+                    data_dir=Path(temp_dir),
+                    fx_api_base="https://api.fxtwitter.com",
+                )
+            )
+            try:
+                bot = AsyncMock(username="testbot")
+                bot.get_me.return_value = SimpleNamespace(id=123, username="testbot")
+                bot.get_chat_member.return_value = SimpleNamespace(
+                    status="administrator", can_post_messages=True
+                )
+                with self.assertLogs("fxt2tg", level="WARNING") as logs:
+                    await bootstrap.post_init(SimpleNamespace(bot=bot))
+
+                self.assertEqual(bot.set_my_commands.await_count, 1)
+                self.assertNotIn("scope", bot.set_my_commands.await_args.kwargs)
+                self.assertTrue(
+                    any("OWNER_ID" in entry and "/id" in entry for entry in logs.output)
+                )
+
+                id_update, id_msg = self.update_for(999, "/id")
+                await bootstrap.show_id(id_update, SimpleNamespace())
+                id_msg.reply_text.assert_awaited_once_with("你的 Telegram 用户 ID：999")
+
+                preview_update, preview_msg = self.update_for(
+                    999, "https://x.com/a/status/1234567890123456789"
+                )
+                await bootstrap.preview_link(preview_update, SimpleNamespace(bot=bot))
+                preview_msg.reply_text.assert_awaited_once_with("无权限。")
+
+                allow_update, allow_msg = self.update_for(999, "/allowlist")
+                await bootstrap.manage_access(allow_update, SimpleNamespace(args=[]))
+                allow_msg.reply_text.assert_awaited_once_with("无权限。")
+
+                publish_update, publish_msg = self.update_for(
+                    999, "/publish", SimpleNamespace(message_id=100)
+                )
+                await bootstrap.publish(publish_update, SimpleNamespace(bot=bot))
+                publish_msg.reply_text.assert_awaited_once_with("无权限。")
+            finally:
+                await bootstrap.fx.close()
+                await bootstrap.pixiv.close()
+                await bootstrap.telegraph.close()
+                bootstrap.storage.close()
+
+    async def test_post_init_checks_channel_permissions(self) -> None:
+        bot = AsyncMock(username="testbot")
+        bot.get_me.return_value = SimpleNamespace(id=123, username="testbot")
+        bot.get_chat_member.return_value = SimpleNamespace(
+            status="administrator", can_post_messages=True
+        )
+        with self.assertLogs("fxt2tg", level="INFO") as logs:
+            await self.service.post_init(SimpleNamespace(bot=bot))
+        bot.get_chat_member.assert_awaited_once_with("@channel", 123)
+        self.assertFalse(any("WARNING" in entry for entry in logs.output))
+
+        for member in (
+            SimpleNamespace(status="administrator", can_post_messages=False),
+            SimpleNamespace(status="member", can_post_messages=None),
+        ):
+            with self.subTest(member=member):
+                bot.get_chat_member.reset_mock()
+                bot.get_chat_member.return_value = member
+                with self.assertLogs("fxt2tg", level="WARNING") as logs:
+                    await self.service.post_init(SimpleNamespace(bot=bot))
+                bot.get_chat_member.assert_awaited_once_with("@channel", 123)
+                self.assertTrue(
+                    any("@channel" in entry and "can_post_messages" in entry for entry in logs.output)
+                )
+
+        bot.get_chat_member.reset_mock()
+        bot.get_chat_member.side_effect = BadRequest("Chat not found")
+        with self.assertLogs("fxt2tg", level="WARNING") as logs:
+            await self.service.post_init(SimpleNamespace(bot=bot))
+        bot.get_chat_member.assert_awaited_once_with("@channel", 123)
+        self.assertTrue(
+            any("@channel" in entry and "Chat not found" in entry for entry in logs.output)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

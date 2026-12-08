@@ -17,9 +17,11 @@ Prepare a host running Python 3.11 or newer that can reach `api.telegram.org`, `
 `www.pixiv.net`, `i.pximg.net`, and `api.telegra.ph`, along with:
 
 - A bot token created with [@BotFather](https://t.me/BotFather).
-- A target Telegram channel where the bot is an administrator with **Post Messages** permission.
-- Your numeric Telegram user ID (`OWNER_ID`). Once the bot is running, any user can send `/id` to
-  it in a private chat to inspect their user ID.
+- A target Telegram channel where the bot is an administrator with **Post Messages** permission
+  (the bot checks this on startup and logs a warning if permissions are missing).
+- Your numeric Telegram user ID (`OWNER_ID`). If you do not know it yet, leave `OWNER_ID` empty to
+  start in `/id` bootstrap mode, send `/id` to the bot in a private chat to inspect your user ID,
+  then set `OWNER_ID` and restart.
 
 Optional BotFather settings depending on how you share in chats:
 
@@ -206,11 +208,11 @@ step and a 10-minute cloud re-login cooldown.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `BOT_TOKEN` | None | Required BotFather token (redacted from logs) |
-| `OWNER_ID` | None | Required numeric Telegram user ID of the administrator |
+| `OWNER_ID` | Empty | Numeric Telegram user ID of the administrator (leave empty for `/id` bootstrap mode; required when `INGEST_LISTEN` is set) |
 | `CHANNEL_USERNAME` | None | Required target channel (`@username` or `-100...` ID) |
 | `DATA_DIR` | `./data` | Directory storing `fxt2tg.sqlite3` |
 | `FX_API_BASE` | `https://api.fxtwitter.com` | FxEmbed-compatible API base URL |
-| `BOT_API_BASE_URL` | Empty | Optional local Bot API URL; must be `http://127.0.0.1:8081/bot` |
+| `BOT_API_BASE_URL` | Empty | Optional local Bot API `http://.../bot` URL on a loopback IP, private IP, or single-label Docker service hostname |
 | `INGEST_LISTEN` | Empty | Optional loopback HTTP listener (`127.0.0.1:<port>`) |
 | `INGEST_TOKEN` | Empty | Bearer secret (>= 16 chars) required when `INGEST_LISTEN` is set |
 

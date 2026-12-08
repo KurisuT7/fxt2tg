@@ -9,8 +9,8 @@
 需要一台安装 Python 3.11 或更新版本、可访问 `api.telegram.org`、`api.fxtwitter.com`、`www.pixiv.net`、`i.pximg.net` 与 `api.telegra.ph` 的主机，并提前准备：
 
 - 在 [@BotFather](https://t.me/BotFather) 创建 Bot 后取得的 `BOT_TOKEN`；
-- 目标 Telegram 频道，且已将该 Bot 设为频道管理员并开启**发布消息**权限；
-- 管理员本人的数字 Telegram 用户 ID（`OWNER_ID`）。Bot 启动后，任何人都可以在私聊发送 `/id` 查看自己的数字 ID。
+- 目标 Telegram 频道，且已将该 Bot 设为频道管理员并开启**发布消息**权限（Bot 启动时会自动检查权限，缺失时会输出告警日志）；
+- 管理员本人的数字 Telegram 用户 ID（`OWNER_ID`）。若尚未获取，可先留空 `OWNER_ID` 以 `/id` 引导模式启动，在私聊向 Bot 发送 `/id` 查看自己的数字 ID 后再填入并重启。
 
 按需在 BotFather 中开启以下附加模式：
 
@@ -156,11 +156,11 @@ Telegram 云端 Bot API 的新视频上传上限为 50 MB。在同一台机器�
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `BOT_TOKEN` | 无 | 必填，BotFather 生成的 Token（日志自动脱敏） |
-| `OWNER_ID` | 无 | 必填，管理员的数字 Telegram 用户 ID |
+| `OWNER_ID` | 空 | 管理员的数字 Telegram 用户 ID（留空时进入 `/id` 引导模式；启用 `INGEST_LISTEN` 时必填） |
 | `CHANNEL_USERNAME` | 无 | 必填，目标频道 `@用户名` 或 `-100...` 数字 ID |
 | `DATA_DIR` | `./data` | `fxt2tg.sqlite3` 数据库存放目录 |
 | `FX_API_BASE` | `https://api.fxtwitter.com` | 兼容 FxEmbed 的解析接口根地址 |
-| `BOT_API_BASE_URL` | 空 | 可选本机 Bot API 地址，须为 `http://127.0.0.1:8081/bot` |
+| `BOT_API_BASE_URL` | 空 | 可选本地 Bot API 地址，须为回环 IP、内网私有 IP 或单标签 Docker 服务主机名的 `http://.../bot` 地址 |
 | `INGEST_LISTEN` | 空 | 可选本机 HTTP 入库监听地址（`127.0.0.1:<端口>`） |
 | `INGEST_TOKEN` | 空 | 启用 `INGEST_LISTEN` 时必填的 Bearer 密钥（至少 16 位） |
 
