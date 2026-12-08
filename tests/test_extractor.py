@@ -9,7 +9,6 @@ from fxt2tg.extractor import (
     FxTwitterClient,
     PostReference,
     extract_post_reference,
-    extract_status_id,
     original_photo_url,
     parse_pixiv_post,
     parse_post,
@@ -21,20 +20,20 @@ from fxt2tg.telegraph import TelegraphClient
 class ExtractorTests(unittest.TestCase):
     def test_extracts_x_and_twitter_status_ids(self) -> None:
         self.assertEqual(
-            extract_status_id("see https://x.com/example/status/1000000000000000001?s=20"),
-            "1000000000000000001",
+            extract_post_reference("see https://x.com/example/status/1000000000000000001?s=20"),
+            PostReference("x", "1000000000000000001"),
         )
         self.assertEqual(
-            extract_status_id("https://mobile.twitter.com/i/status/1234567890123456789"),
-            "1234567890123456789",
+            extract_post_reference("https://mobile.twitter.com/i/status/1234567890123456789"),
+            PostReference("x", "1234567890123456789"),
         )
         self.assertEqual(
-            extract_status_id("https://x.com/i/web/status/1000000000000000002"),
-            "1000000000000000002",
+            extract_post_reference("https://x.com/i/web/status/1000000000000000002"),
+            PostReference("x", "1000000000000000002"),
         )
 
     def test_rejects_non_status_urls(self) -> None:
-        self.assertIsNone(extract_status_id("https://x.com/example"))
+        self.assertIsNone(extract_post_reference("https://x.com/example"))
 
     def test_extracts_pixiv_artwork_urls(self) -> None:
         self.assertEqual(
@@ -52,8 +51,8 @@ class ExtractorTests(unittest.TestCase):
 
     def test_extracts_domainless_shorthand_references(self) -> None:
         self.assertEqual(
-            extract_status_id("@example_bot\nexample_user/status/1000000000000000003"),
-            "1000000000000000003",
+            extract_post_reference("@example_bot\nexample_user/status/1000000000000000003"),
+            PostReference("x", "1000000000000000003"),
         )
         self.assertEqual(
             extract_post_reference("@example_bot s t example_user/status/1000000000000000003"),
