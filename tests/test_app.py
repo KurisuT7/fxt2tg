@@ -231,6 +231,150 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         create_and_send.assert_not_awaited()
         message.reply_text.assert_awaited_once_with("请输入 1 到 2 之间的序号。")
 
+    async def test_pick_supports_multiple_indices_commas_ranges_and_deduplication(self) -> None:
+        multi_post = Post(
+            self.post.status_id,
+            self.post.source_url,
+            self.post.text,
+            self.post.author_name,
+            self.post.author_handle,
+            (
+                MediaAsset("photo", "https://pbs.twimg.com/a.jpg", file_id="photo-1"),
+                MediaAsset("photo", "https://pbs.twimg.com/b.jpg", file_id="photo-2"),
+                MediaAsset("photo", "https://pbs.twimg.com/c.jpg", file_id="photo-3"),
+                MediaAsset("video", "https://video.twimg.com/d.mp4", file_id="video-4"),
+            ),
+        )
+        draft = self.service.storage.create_draft(42, multi_post, "text")
+        self.service.storage.map_messages(draft.id, 42, [200, 201, 202, 203])
+
+        cases = [
+            (["1", "3"], (0, 2)),
+            (["1,3"], (0, 2)),
+            (["1，3"], (0, 2)),
+            (["1,", "4"], (0, 3)),
+            (["2-4"], (1, 2, 3)),
+            (["1-3", "2"], (0, 1, 2)),
+            (["4", "2", "4"], (3, 1)),
+        ]
+        for args, expected_positions in cases:
+            with self.subTest(args=args):
+                update, message = self.update_for(
+                    42,
+                    "/pick",
+                    SimpleNamespace(message_id=200, has_media_spoiler=True),
+                )
+                context = SimpleNamespace(bot=object(), args=args)
+                with patch.object(self.service, "_create_and_send", AsyncMock()) as create_and_send:
+                    await self.service.pick(update, context)
+
+                selected_post = create_and_send.await_args.args[2]
+                self.assertEqual(
+                    selected_post.media,
+                    tuple(multi_post.media[pos] for pos in expected_positions),
+                )
+                create_and_send.assert_awaited_once_with(
+                    update, context, selected_post, "text", spoiler=True
+                )
+                message.reply_text.assert_not_awaited()
+
+    async def test_pick_rejects_invalid_lists_and_ranges(self) -> None:
+        multi_post = Post(
+            self.post.status_id,
+            self.post.source_url,
+            self.post.text,
+            self.post.author_name,
+            self.post.author_handle,
+            (
+                MediaAsset("photo", "https://pbs.twimg.com/a.jpg"),
+                MediaAsset("photo", "https://pbs.twimg.com/b.jpg"),
+                MediaAsset("photo", "https://pbs.twimg.com/c.jpg"),
+            ),
+        )
+        draft = self.service.storage.create_draft(42, multi_post, "clean")
+        self.service.storage.map_messages(draft.id, 42, [200, 201, 202])
+
+        invalid_cases = [
+            [],
+            [","],
+            ["0"],
+            ["abc"],
+            ["3-1"],
+            ["1-4"],
+            ["1-2-3"],
+            ["-2"],
+            ["2-"],
+            ["1", "x"],
+        ]
+        for args in invalid_cases:
+            with self.subTest(args=args):
+                update, message = self.update_for(
+                    42, "/pick", SimpleNamespace(message_id=200)
+                )
+                context = SimpleNamespace(bot=object(), args=args)
+                with patch.object(self.service, "_create_and_send", AsyncMock()) as create_and_send:
+                    await self.service.pick(update, context)
+
+                create_and_send.assert_not_awaited()
+                message.reply_text.assert_awaited_once_with("请输入 1 到 3 之间的序号。")
+
+    async def test_pick_from_combined_draft_groups_sources_and_aligns_mixed_spoilers(self) -> None:
+        first = Post(
+            "1000000000000000010",
+            "https://x.com/a/status/1000000000000000010",
+            "第一条",
+            "A",
+            "a",
+            (
+                MediaAsset("photo", "https://pbs.twimg.com/a1.jpg", file_id="a1"),
+                MediaAsset("photo", "https://pbs.twimg.com/a2.jpg", file_id="a2"),
+            ),
+        )
+        second = Post(
+            "pixiv:20000002",
+            "https://www.pixiv.net/artworks/20000002",
+            "第二条",
+            "Artist",
+            "",
+            (
+                MediaAsset("photo", "https://i.pximg.net/b1.jpg", file_id="b1"),
+                MediaAsset("photo", "https://i.pximg.net/b2.jpg", file_id="b2"),
+            ),
+        )
+        combined = self.service.storage.create_draft(
+            42,
+            first,
+            "clean",
+            other_posts=(second,),
+            media_spoilers=(True, True, False, False),
+        )
+        self.service.storage.map_messages(combined.id, 42, [300, 301, 302, 303])
+
+        # Non-contiguous pick: 1 (first:a1, True), 3 (second:b1, False), 2 (first:a2, True).
+        # Must group by status_id in first-seen order without duplicating status_id in draft_sources.
+        update, message = self.update_for(42, "/pick 1 3 2", SimpleNamespace(message_id=300))
+        context = SimpleNamespace(bot=object(), args=["1", "3", "2"])
+        expected_media = (first.media[0], first.media[1], second.media[0])
+        sent = [SimpleNamespace(message_id=410 + index) for index in range(3)]
+        with patch(
+            "fxt2tg.app.send_draft",
+            AsyncMock(return_value=(sent, expected_media)),
+        ) as send:
+            await self.service.pick(update, context)
+
+        picked_draft = self.service.storage.find_by_message(42, 410)
+        self.assertIsNotNone(picked_draft)
+        self.assertEqual(
+            picked_draft.posts,
+            (
+                replace(first, media=(first.media[0], first.media[1])),
+                replace(second, media=(second.media[0],)),
+            ),
+        )
+        self.assertEqual(picked_draft.media_spoilers, (True, True, False))
+        self.assertFalse(send.await_args.kwargs["spoiler"])
+        message.reply_text.assert_not_awaited()
+
     async def test_combine_three_previews_preserves_order_and_individual_masks(self) -> None:
         pixiv = Post(
             "pixiv:123",

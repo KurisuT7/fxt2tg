@@ -89,6 +89,36 @@ def configure_logging(*secrets: str | None) -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
+def _parse_pick_indices(args: Sequence[str], max_index: int) -> list[int] | None:
+    raw = " ".join(args).strip()
+    if not raw:
+        return None
+    tokens = [token for token in re.split(r"[\s,，]+", raw) if token]
+    if not tokens:
+        return None
+
+    indices: list[int] = []
+    seen: set[int] = set()
+    for token in tokens:
+        if re.fullmatch(r"[0-9]+", token):
+            start = end = int(token)
+        elif match := re.fullmatch(r"([0-9]+)-([0-9]+)", token):
+            start = int(match.group(1))
+            end = int(match.group(2))
+            if start > end:
+                return None
+        else:
+            return None
+
+        if start < 1 or end > max_index:
+            return None
+        for value in range(start, end + 1):
+            if value not in seen:
+                seen.add(value)
+                indices.append(value)
+    return indices
+
+
 class FxT2TGBot:
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -168,7 +198,7 @@ class FxT2TGBot:
             "/id：查看自己的 Telegram 用户 ID\n\n"
             "在其他聊天中提及本 bot 并附上 X 或 Pixiv 链接，可获取访客预览；加 s 可添加媒体遮罩，加 t 可附带原帖文字。"
             + (
-                "\n\n管理员：/pick <序号>（选取媒体）；"
+                "\n\n管理员：/pick <序号或范围>（选取一项或多项媒体，如 1 3 或 2-4）；"
                 "/publish、/publish_spoiler（回复预览发布到频道）；"
                 "/republish（重发已发布的内容）；"
                 "/allow <用户 ID>、/revoke <用户 ID>、/allowlist"
@@ -535,7 +565,9 @@ class FxT2TGBot:
         message = update.effective_message
         reply = message.reply_to_message
         if not reply:
-            await message.reply_text("请回复多媒体预览，再发送 /pick <序号>。")
+            await message.reply_text(
+                "请回复多媒体预览，再发送 /pick <序号或范围>（如 /pick 2、/pick 1 3 或 /pick 1-3）。"
+            )
             return
 
         draft = self.storage.find_by_message(message.chat_id, reply.message_id)
@@ -546,24 +578,49 @@ class FxT2TGBot:
         if len(media) < 2:
             await message.reply_text("这条预览没有多个媒体，无需选取。")
             return
-        if len(context.args) != 1 or not context.args[0].isdigit():
+        indices = _parse_pick_indices(context.args or (), len(media))
+        if indices is None:
             await message.reply_text(f"请输入 1 到 {len(media)} 之间的序号。")
             return
 
-        index = int(context.args[0])
-        if not 1 <= index <= len(media):
-            await message.reply_text(f"请输入 1 到 {len(media)} 之间的序号。")
-            return
+        all_spoilers = self.replied_media_spoilers(message, draft)
+        grouped: dict[str, tuple[Post, list[MediaAsset], list[bool]]] = {}
+        for index in indices:
+            source_post, asset = media[index - 1]
+            item_spoiler = all_spoilers[index - 1]
+            entry = grouped.get(source_post.status_id)
+            if entry is None:
+                grouped[source_post.status_id] = (source_post, [asset], [item_spoiler])
+            else:
+                entry[1].append(asset)
+                entry[2].append(item_spoiler)
 
-        source_post, asset = media[index - 1]
-        selected_post = replace(source_post, media=(asset,))
-        await self._create_and_send(
-            update,
-            context,
-            selected_post,
-            draft.mode,
-            spoiler=self.replied_media_spoilers(message, draft)[index - 1],
+        selected_posts = tuple(
+            replace(source_post, media=tuple(assets))
+            for source_post, assets, _ in grouped.values()
         )
+        selected_spoilers = tuple(
+            item_spoiler
+            for _, _, item_spoilers in grouped.values()
+            for item_spoiler in item_spoilers
+        )
+        if len(selected_posts) == 1:
+            await self._create_and_send(
+                update,
+                context,
+                selected_posts[0],
+                draft.mode,
+                spoiler=all(selected_spoilers),
+            )
+        else:
+            await self._create_and_send(
+                update,
+                context,
+                selected_posts[0],
+                draft.mode,
+                other_posts=selected_posts[1:],
+                media_spoilers=selected_spoilers,
+            )
 
     async def combine(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self.reject_if_needed(update):
@@ -818,7 +875,7 @@ class FxT2TGBot:
         await application.bot.set_my_commands(commands)
         await application.bot.set_my_commands(
             commands + [
-                BotCommand("pick", "回复多媒体预览并选取一项"),
+                BotCommand("pick", "回复多媒体预览并选取一项或多项"),
                 BotCommand("publish", "回复预览并静默发布到频道"),
                 BotCommand("publish_spoiler", "回复预览并加遮罩发布"),
                 BotCommand("republish", "回复预览并重发已发布内容"),

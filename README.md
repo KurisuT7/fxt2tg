@@ -128,8 +128,9 @@ Available to `OWNER_ID` and allowlisted users:
 
 Available to `OWNER_ID` only:
 
-- Reply `/pick <index>` to a multi-media preview (1-based): create a standalone preview from that
-  single item.
+- Reply `/pick <indices>` to a multi-media preview (1-based): create a standalone preview from one
+  or more selected items, supporting space/comma-separated indices and inclusive ranges (for
+  example, `/pick 2`, `/pick 1 3`, `/pick 1,3`, or `/pick 2-4`).
 - Reply `/publish` to a preview: post it silently to the channel, preserving any spoiler masks on
   the replied preview.
 - Reply `/publish_spoiler` to a preview: post it silently with media spoilers applied.
