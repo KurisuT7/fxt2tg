@@ -29,6 +29,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+lint = [
+    "ruff>=0.9,<1",
+]
+build = [
+    "build>=1.2,<2",
+    "twine>=6,<8",
+]
 dev = [
     "build>=1.2,<2",
     "ruff>=0.9,<1",
