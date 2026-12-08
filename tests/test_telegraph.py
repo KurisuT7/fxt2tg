@@ -306,8 +306,8 @@ class ParseArticleTests(unittest.TestCase):
                 "tag": "a",
                 "attrs": {"href": "https://openai.com"},
                 "children": [
-                    {"tag": "b", "children": ["Op"]},
-                    {"tag": "b", "children": [{"tag": "i", "children": ["enAI"]}]},
+                    {"tag": "strong", "children": ["Op"]},
+                    {"tag": "strong", "children": [{"tag": "em", "children": ["enAI"]}]},
                 ],
             },
         )
@@ -383,6 +383,191 @@ class ParseArticleTests(unittest.TestCase):
         self.assertEqual(
             parsed.nodes[0],
             {"tag": "figure", "children": [{"tag": "img", "attrs": {"src": "https://pbs.twimg.com/poster.jpg"}}]},
+        )
+
+    @staticmethod
+    def _article_status(
+        blocks: list[dict],
+        *,
+        entity_map: list[dict] | None = None,
+        title: str = "Test Article",
+    ) -> dict:
+        return {
+            "id": "42",
+            "url": "https://x.com/a/status/42",
+            "text": "https://x.com/i/article/42",
+            "author": {"name": "A", "screen_name": "a"},
+            "article": {
+                "id": "42",
+                "title": title,
+                "created_at": "2026-11-17T00:00:00Z",
+                "cover_media": {},
+                "media_entities": [],
+                "content": {
+                    "blocks": blocks,
+                    "entityMap": entity_map or [],
+                },
+            },
+        }
+
+    def test_parses_non_fenced_and_mixed_markdown_blocks_semantically(self) -> None:
+        mixed_markdown = "\n".join(
+            [
+                "# Primary Heading",
+                "## Secondary Heading",
+                "",
+                "Plain paragraph line 1",
+                "Plain paragraph line 2",
+                "",
+                "- First bullet",
+                "* Second bullet",
+                "1. Step one",
+                "2) Step two",
+                "",
+                "> Quoted line 1",
+                "> Quoted line 2",
+                "",
+                "---",
+                "",
+                "| Name | Value |",
+                "| --- | ---: |",
+                "| Alpha | 1 |",
+                "| Beta | 2 |",
+                "",
+                "```python",
+                "print('unclosed')",
+            ]
+        )
+        status = self._article_status(
+            blocks=[
+                {
+                    "type": "atomic",
+                    "text": " ",
+                    "inlineStyleRanges": [],
+                    "entityRanges": [{"offset": 0, "length": 1, "key": 0}],
+                    "data": {},
+                }
+            ],
+            entity_map=[
+                {
+                    "key": "0",
+                    "value": {"type": "MARKDOWN", "data": {"markdown": mixed_markdown}},
+                }
+            ],
+        )
+        parsed = parse_article(status)
+        assert parsed is not None
+        _assert_valid_telegraph_nodes(self, parsed.nodes)
+        self.assertEqual(
+            list(parsed.nodes),
+            [
+                {"tag": "h3", "children": ["Primary Heading"]},
+                {"tag": "h4", "children": ["Secondary Heading"]},
+                {"tag": "p", "children": ["Plain paragraph line 1", {"tag": "br"}, "Plain paragraph line 2"]},
+                {
+                    "tag": "ul",
+                    "children": [
+                        {"tag": "li", "children": ["First bullet"]},
+                        {"tag": "li", "children": ["Second bullet"]},
+                    ],
+                },
+                {
+                    "tag": "ol",
+                    "children": [
+                        {"tag": "li", "children": ["Step one"]},
+                        {"tag": "li", "children": ["Step two"]},
+                    ],
+                },
+                {"tag": "blockquote", "children": ["Quoted line 1", {"tag": "br"}, "Quoted line 2"]},
+                {"tag": "hr"},
+                {
+                    "tag": "pre",
+                    "children": ["| Name | Value |\n| --- | ---: |\n| Alpha | 1 |\n| Beta | 2 |"],
+                },
+                {"tag": "pre", "children": ["print('unclosed')"]},
+            ],
+        )
+
+    def test_markdown_plain_paragraph_is_not_wrapped_in_blockquote(self) -> None:
+        status = self._article_status(
+            blocks=[
+                {
+                    "type": "atomic",
+                    "text": " ",
+                    "inlineStyleRanges": [],
+                    "entityRanges": [{"offset": 0, "length": 1, "key": 0}],
+                    "data": {},
+                }
+            ],
+            entity_map=[
+                {
+                    "key": "0",
+                    "value": {"type": "MARKDOWN", "data": {"markdown": "Just a regular note."}},
+                }
+            ],
+        )
+        parsed = parse_article(status)
+        assert parsed is not None
+        _assert_valid_telegraph_nodes(self, parsed.nodes)
+        self.assertEqual(list(parsed.nodes), [{"tag": "p", "children": ["Just a regular note."]}])
+
+    def test_preserves_two_level_heading_hierarchy_for_header_two_and_three(self) -> None:
+        status = self._article_status(
+            blocks=[
+                {"type": "header-two", "text": "Major Section", "inlineStyleRanges": [], "entityRanges": [], "data": {}},
+                {"type": "unstyled", "text": "Intro.", "inlineStyleRanges": [], "entityRanges": [], "data": {}},
+                {"type": "header-three", "text": "Subsection", "inlineStyleRanges": [], "entityRanges": [], "data": {}},
+                {"type": "unstyled", "text": "Details.", "inlineStyleRanges": [], "entityRanges": [], "data": {}},
+            ]
+        )
+        parsed = parse_article(status)
+        assert parsed is not None
+        _assert_valid_telegraph_nodes(self, parsed.nodes)
+        self.assertEqual(
+            list(parsed.nodes),
+            [
+                {"tag": "h3", "children": ["Major Section"]},
+                {"tag": "p", "children": ["Intro."]},
+                {"tag": "h4", "children": ["Subsection"]},
+                {"tag": "p", "children": ["Details."]},
+            ],
+        )
+
+    def test_preserves_three_level_heading_hierarchy_without_double_strong(self) -> None:
+        status = self._article_status(
+            blocks=[
+                {"type": "header-one", "text": "Top Level", "inlineStyleRanges": [], "entityRanges": [], "data": {}},
+                {"type": "header-two", "text": "Second Level", "inlineStyleRanges": [], "entityRanges": [], "data": {}},
+                {
+                    "type": "header-three",
+                    "text": "Third Level",
+                    "inlineStyleRanges": [
+                        {"offset": 0, "length": 11, "style": "Bold"},
+                        {"offset": 6, "length": 5, "style": "Italic"},
+                    ],
+                    "entityRanges": [],
+                    "data": {},
+                },
+            ]
+        )
+        parsed = parse_article(status)
+        assert parsed is not None
+        _assert_valid_telegraph_nodes(self, parsed.nodes)
+        self.assertEqual(
+            list(parsed.nodes),
+            [
+                {"tag": "h3", "children": ["Top Level"]},
+                {"tag": "h4", "children": ["Second Level"]},
+                {
+                    "tag": "p",
+                    "children": [
+                        {
+                            "tag": "strong",
+                            "children": ["Third ", {"tag": "em", "children": ["Level"]}],
+                        }
+                    ],
+                },
+            ],
         )
 
 

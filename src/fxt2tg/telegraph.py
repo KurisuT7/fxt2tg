@@ -18,13 +18,21 @@ _ARTICLE_URL_RE = re.compile(
 _SAFE_CONTENT_BYTES = 40_000
 _STYLE_ORDER = ("Bold", "Italic", "Underline", "Strikethrough", "Code")
 _STYLE_TAGS = {
-    "Bold": "b",
-    "Italic": "i",
+    "Bold": "strong",
+    "Italic": "em",
     "Underline": "u",
     "Strikethrough": "s",
     "Code": "code",
 }
 _HR_TEXTS = {"---", "***", "___"}
+_HEADING_TYPES = ("header-one", "header-two", "header-three")
+_MD_FENCE_RE = re.compile(r"^\s*(`{3,})")
+_MD_HR_RE = re.compile(r"^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$")
+_MD_HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)(?:\s+#+)?\s*$")
+_MD_QUOTE_RE = re.compile(r"^\s*>\s?(.*)$")
+_MD_UL_RE = re.compile(r"^\s*[-*+]\s+(.+)$")
+_MD_OL_RE = re.compile(r"^\s*\d+[.)]\s+(.+)$")
+_MD_TABLE_CELL_RE = re.compile(r"^\s*:?-{1,}:?\s*$")
 
 
 class TelegraphError(RuntimeError):
@@ -394,14 +402,155 @@ def _render_inline(
     return children
 
 
+def _is_markdown_table_start(lines: list[str], index: int) -> bool:
+    if index + 1 >= len(lines):
+        return False
+    header = lines[index].strip()
+    separator = lines[index + 1].strip()
+    if "|" not in header or "|" not in separator:
+        return False
+    cells = separator.strip("|").split("|")
+    return bool(cells) and all(_MD_TABLE_CELL_RE.match(cell) for cell in cells)
+
+
+def _is_markdown_block_start(lines: list[str], index: int) -> bool:
+    line = lines[index]
+    if not line.strip():
+        return True
+    return bool(
+        _MD_FENCE_RE.match(line)
+        or _MD_HR_RE.match(line)
+        or _MD_HEADING_RE.match(line)
+        or _MD_QUOTE_RE.match(line)
+        or _MD_UL_RE.match(line)
+        or _MD_OL_RE.match(line)
+        or _is_markdown_table_start(lines, index)
+    )
+
+
 def _markdown_block_nodes(markdown: str) -> list[dict[str, Any]]:
-    if markdown.startswith("```"):
-        lines = markdown.splitlines()
-        body_lines = lines[1:-1] if len(lines) >= 2 and lines[-1].strip() == "```" else lines[1:]
-        code = "\n".join(body_lines)
-        return [{"tag": "pre", "children": [code]}] if code else []
-    stripped = markdown.strip()
-    return [{"tag": "blockquote", "children": [stripped]}] if stripped else []
+    lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    nodes: list[dict[str, Any]] = []
+    index = 0
+    total = len(lines)
+
+    while index < total:
+        line = lines[index]
+        if not line.strip():
+            index += 1
+            continue
+
+        fence_match = _MD_FENCE_RE.match(line)
+        if fence_match:
+            fence_len = len(fence_match.group(1))
+            closing_re = re.compile(rf"^\s*`{{{fence_len},}}\s*$")
+            index += 1
+            code_lines: list[str] = []
+            while index < total and not closing_re.match(lines[index]):
+                code_lines.append(lines[index])
+                index += 1
+            if index < total:
+                index += 1
+            code = "\n".join(code_lines)
+            if code:
+                nodes.append({"tag": "pre", "children": [code]})
+            continue
+
+        if _MD_HR_RE.match(line):
+            nodes.append({"tag": "hr"})
+            index += 1
+            continue
+
+        heading_match = _MD_HEADING_RE.match(line)
+        if heading_match:
+            level = len(heading_match.group(1))
+            heading_text = heading_match.group(2).strip()
+            children = _text_to_nodes(heading_text)
+            if children:
+                nodes.append({"tag": "h3" if level == 1 else "h4", "children": children})
+            index += 1
+            continue
+
+        if _MD_QUOTE_RE.match(line):
+            quote_lines: list[str] = []
+            while index < total:
+                quote_match = _MD_QUOTE_RE.match(lines[index])
+                if not quote_match:
+                    break
+                quote_lines.append(quote_match.group(1))
+                index += 1
+            quote_text = "\n".join(quote_lines).strip()
+            children = _text_to_nodes(quote_text)
+            if children:
+                nodes.append({"tag": "blockquote", "children": children})
+            continue
+
+        if _MD_UL_RE.match(line):
+            items: list[dict[str, Any]] = []
+            while index < total:
+                ul_match = _MD_UL_RE.match(lines[index])
+                if not ul_match:
+                    break
+                item_children = _text_to_nodes(ul_match.group(1).strip())
+                if item_children:
+                    items.append({"tag": "li", "children": item_children})
+                index += 1
+            if items:
+                nodes.append({"tag": "ul", "children": items})
+            continue
+
+        if _MD_OL_RE.match(line):
+            items = []
+            while index < total:
+                ol_match = _MD_OL_RE.match(lines[index])
+                if not ol_match:
+                    break
+                item_children = _text_to_nodes(ol_match.group(1).strip())
+                if item_children:
+                    items.append({"tag": "li", "children": item_children})
+                index += 1
+            if items:
+                nodes.append({"tag": "ol", "children": items})
+            continue
+
+        if _is_markdown_table_start(lines, index):
+            table_lines = [lines[index], lines[index + 1]]
+            index += 2
+            while index < total and lines[index].strip() and "|" in lines[index]:
+                table_lines.append(lines[index])
+                index += 1
+            nodes.append({"tag": "pre", "children": ["\n".join(table_lines)]})
+            continue
+
+        para_lines = [line]
+        index += 1
+        while index < total and not _is_markdown_block_start(lines, index):
+            para_lines.append(lines[index])
+            index += 1
+        para_text = "\n".join(para_lines).strip()
+        children = _text_to_nodes(para_text)
+        if children:
+            nodes.append({"tag": "p", "children": children})
+
+    return nodes
+
+
+def _heading_tag_map(blocks: list[Any]) -> dict[str, str]:
+    present = {
+        str(block.get("type") or "")
+        for block in blocks
+        if isinstance(block, dict)
+        and str(block.get("type") or "") in _HEADING_TYPES
+        and str(block.get("text") or "").strip()
+    }
+    ordered = [level for level in _HEADING_TYPES if level in present]
+    if len(ordered) == 1:
+        return {ordered[0]: "h3"}
+    if len(ordered) == 2:
+        return {ordered[0]: "h3", ordered[1]: "h4"}
+    if len(ordered) == 3:
+        return {"header-one": "h3", "header-two": "h4", "header-three": "p_strong"}
+    return {}
 
 
 def _entity_block_nodes(
@@ -530,6 +679,8 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
         list_tag = None
         list_items = []
 
+    heading_map = _heading_tag_map(blocks)
+
     for raw_block in blocks:
         if not isinstance(raw_block, dict):
             continue
@@ -576,15 +727,15 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
             continue
 
         flush_list()
-        if block_type == "header-one":
-            tag = "h3"
-        elif block_type in {"header-two", "header-three"}:
-            tag = "h4"
+        heading_kind = heading_map.get(block_type)
+        if heading_kind == "p_strong":
+            nodes.append({"tag": "p", "children": [{"tag": "strong", "children": children}]})
+        elif heading_kind is not None:
+            nodes.append({"tag": heading_kind, "children": children})
         elif block_type == "blockquote":
-            tag = "blockquote"
+            nodes.append({"tag": "blockquote", "children": children})
         else:
-            tag = "p"
-        nodes.append({"tag": tag, "children": children})
+            nodes.append({"tag": "p", "children": children})
 
     flush_list()
 
