@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import httpx
 from telegram import InputFile, LinkPreviewOptions
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.request._requestparameter import RequestParameter
 
 from fxt2tg.models import Draft, MediaAsset, Post
@@ -792,6 +793,172 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             LinkPreviewOptions(url="https://telegra.ph/Example-Article-Title-01-01"),
         )
         self.assertIn("Author commentary", kwargs["text"])
+
+    async def test_rich_failure_falls_back_to_native_and_reuses_downloaded_media(self) -> None:
+        download_count = 0
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal download_count
+            download_count += 1
+            return httpx.Response(200, content=b"img-bytes")
+
+        class FailingRichBot(FakeBot):
+            async def do_api_request(self, endpoint, *, api_kwargs, return_type):
+                self.calls.append(("rich", api_kwargs))
+                raise BadRequest("Unsupported method: send_rich_message")
+
+        assets = tuple(
+            MediaAsset(
+                "photo",
+                f"https://i.pximg.net/{index}.jpg",
+                900,
+                1200,
+                referer="https://www.pixiv.net/",
+            )
+            for index in range(7)
+        )
+        long_text = "字" * 5000
+        spoilers = (True, False, True, False, False, False, False)
+        post = Post(
+            "pixiv:456",
+            "https://www.pixiv.net/artworks/456",
+            long_text,
+            "Artist",
+            "",
+            assets,
+        )
+        item = Draft(1, 42, post, "text", "pending", media_spoilers=spoilers)
+        bot = FailingRichBot()
+        transport = httpx.MockTransport(handler)
+        original = httpx.AsyncClient
+
+        def client(**kwargs):
+            return original(transport=transport, **kwargs)
+
+        with (
+            patch("fxt2tg.sender.httpx.AsyncClient", client),
+            self.assertLogs("fxt2tg.sender", level="WARNING") as logs,
+        ):
+            messages, cached = await send_draft(bot, 42, item, silent=True)
+
+        self.assertEqual(download_count, 7)
+        self.assertTrue(any("falling back to native media" in entry for entry in logs.output))
+        self.assertEqual([name for name, _ in bot.calls], ["rich", "message", "message", "media_group"])
+        self.assertTrue(bot.calls[1][1]["disable_notification"])
+        self.assertTrue(bot.calls[2][1]["disable_notification"])
+        self.assertTrue(bot.calls[3][1]["disable_notification"])
+        album = bot.calls[3][1]["media"]
+        self.assertEqual(len(album), 7)
+        self.assertEqual([media_item.has_spoiler for media_item in album], list(spoilers))
+        self.assertIn("Source", album[0].caption)
+        self.assertEqual(len(messages), 9)
+        self.assertEqual(len(cached), 7)
+        self.assertEqual([media_item.file_id for media_item in cached], [f"cached-photo-{i}" for i in range(1, 8)])
+        self.assertTrue(all(media_item.referer == "https://www.pixiv.net/" for media_item in cached))
+
+    async def test_multi_chunk_rich_partial_failure_deletes_sent_chunk_before_fallback(self) -> None:
+        class SecondChunkFailBot(FakeBot):
+            def __init__(self) -> None:
+                super().__init__()
+                self._attempts = 0
+                self._rich_message_id = 500
+
+            async def do_api_request(self, endpoint, *, api_kwargs, return_type):
+                self._attempts += 1
+                if self._attempts == 2:
+                    self.calls.append(("rich", api_kwargs))
+                    raise TelegramError("Rich message chunk rejected")
+                return await super().do_api_request(endpoint, api_kwargs=api_kwargs, return_type=return_type)
+
+        base = draft()
+        many_assets = tuple(
+            MediaAsset(
+                "photo",
+                f"https://i.pximg.net/{index}.jpg",
+                900,
+                1200,
+                file_id=f"m-{index}",
+                referer="https://www.pixiv.net/",
+            )
+            for index in range(52)
+        )
+        bot = SecondChunkFailBot()
+        with self.assertLogs("fxt2tg.sender", level="WARNING"):
+            messages, cached = await send_draft(
+                bot,
+                42,
+                replace(base, post=replace(base.post, media=many_assets)),
+                silent=True,
+                spoiler=True,
+            )
+
+        self.assertEqual(
+            [name for name, _ in bot.calls],
+            ["rich", "rich", "delete"] + ["media_group"] * 6,
+        )
+        self.assertEqual(bot.calls[2][1], {"chat_id": 42, "message_id": 500})
+        self.assertEqual([message.message_id for message in messages], list(range(12, 64)))
+        self.assertEqual(len(cached), 52)
+        self.assertEqual([item.file_id for item in cached], [f"cached-photo-{i}" for i in range(1, 53)])
+        self.assertTrue(all(item.referer == "https://www.pixiv.net/" for item in cached))
+        for _, kwargs in bot.calls[3:]:
+            self.assertTrue(kwargs["disable_notification"])
+            self.assertTrue(all(item.has_spoiler for item in kwargs["media"]))
+
+    async def test_mixed_animation_rich_failure_falls_back_to_sequential_native_media(self) -> None:
+        class FailingRichBot(FakeBot):
+            async def do_api_request(self, endpoint, *, api_kwargs, return_type):
+                self.calls.append(("rich", api_kwargs))
+                raise TelegramError("send_rich_message not supported")
+
+        base = draft("text", "正文")
+        mixed_assets = (
+            MediaAsset("photo", "https://pbs.twimg.com/0.jpg", 900, 1200, file_id="p-0"),
+            MediaAsset("photo", "https://pbs.twimg.com/1.jpg", 900, 1200, file_id="p-1"),
+            MediaAsset("animation", "https://video.twimg.com/g.mp4", 640, 480, file_id="gif-1"),
+        )
+        item = replace(
+            base,
+            post=replace(base.post, media=mixed_assets),
+            media_spoilers=(False, True, True),
+        )
+        bot = FailingRichBot()
+        with self.assertLogs("fxt2tg.sender", level="WARNING"):
+            messages, cached = await send_draft(bot, 42, item, silent=True)
+
+        self.assertEqual([name for name, _ in bot.calls], ["rich", "photo", "photo", "animation"])
+        self.assertEqual([kwargs["has_spoiler"] for _, kwargs in bot.calls[1:]], [False, True, True])
+        self.assertTrue(all(kwargs["disable_notification"] for _, kwargs in bot.calls[1:]))
+        self.assertIn("正文", bot.calls[1][1]["caption"])
+        self.assertEqual(bot.calls[2][1]["caption"], "")
+        self.assertEqual(bot.calls[3][1]["caption"], "")
+        self.assertEqual(len(messages), 3)
+        self.assertEqual([media_item.file_id for media_item in cached], ["cached-photo", "cached-photo", "cached-animation"])
+
+    async def test_fallback_propagates_native_failure_and_cleans_up_partial_messages(self) -> None:
+        class DoubleFailBot(FakeBot):
+            async def do_api_request(self, endpoint, *, api_kwargs, return_type):
+                self.calls.append(("rich", api_kwargs))
+                raise BadRequest("Unsupported method: send_rich_message")
+
+            async def send_media_group(self, **kwargs):
+                self.calls.append(("media_group", kwargs))
+                raise Forbidden("Forbidden: bot was kicked from the channel chat")
+
+        base = draft("text", "字" * 1200)
+        assets = tuple(
+            MediaAsset("photo", f"https://pbs.twimg.com/{index}.jpg", 900, 1200, file_id=f"p-{index}")
+            for index in range(7)
+        )
+        bot = DoubleFailBot()
+        with (
+            self.assertLogs("fxt2tg.sender", level="WARNING"),
+            self.assertRaises(Forbidden),
+        ):
+            await send_draft(bot, "@channel", replace(base, post=replace(base.post, media=assets)))
+
+        self.assertEqual([name for name, _ in bot.calls], ["rich", "message", "media_group", "delete"])
+        self.assertEqual(bot.calls[3][1], {"chat_id": "@channel", "message_id": 9})
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import unittest
 from fxt2tg.models import MediaAsset, Post
 from fxt2tg.render import (
     CAPTION_LIMIT,
+    MESSAGE_LIMIT,
     album_row_count,
     combined_source_messages,
     combined_text_messages,
@@ -64,7 +65,12 @@ class RenderTests(unittest.TestCase):
             self.assertEqual(message.count("<blockquote expandable>"), 1)
 
         blocks = rich_message_blocks((post(value),), "text", [])
-        self.assertEqual(blocks[1], {"type": "expandable_blockquote", "text": value})
+        quote_blocks = blocks[1:-1]
+        self.assertEqual(len(quote_blocks), 2)
+        for block in quote_blocks:
+            self.assertEqual(block["type"], "expandable_blockquote")
+            self.assertLessEqual(len(block["text"]), MESSAGE_LIMIT)
+        self.assertEqual("".join(block["text"] for block in quote_blocks), value)
         blocks = rich_message_blocks((post("短文"),), "text", [])
         self.assertEqual(blocks[1], {"type": "paragraph", "text": "短文"})
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import tempfile
 from contextlib import AsyncExitStack, ExitStack, suppress
 from html import escape
@@ -16,6 +17,7 @@ from telegram import (
     Message,
 )
 from telegram.constants import ParseMode
+from telegram.error import TelegramError
 
 from . import __version__
 from .models import Draft, DraftMode, MediaAsset, Post
@@ -33,6 +35,7 @@ MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 LOCAL_MAX_VIDEO_BYTES = 2_000_000_000
 ALBUM_LIMIT = 10
 RICH_MEDIA_LIMIT = 50
+LOGGER = logging.getLogger(__name__)
 
 
 class SendError(RuntimeError):
@@ -137,22 +140,6 @@ async def send_draft(
         rich = len(media) > 1 and (
             slideshow or any(item.kind == "animation" for item in media)
         )
-        if not rich:
-            if len(posts) > 1:
-                text_before, caption = combined_media_caption(posts, draft.mode)
-            else:
-                before, caption = media_caption(draft.post, draft.mode)
-                text_before = text_messages(draft.post, include_source=False) if before else []
-            for chunk in text_before:
-                messages.append(
-                    await bot.send_message(
-                        chat_id=chat_id,
-                        text=chunk,
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                        disable_notification=silent,
-                    )
-                )
 
         async with AsyncExitStack() as stack:
             paths: list[Path] | None = None
@@ -171,36 +158,63 @@ async def send_draft(
                     await _download(client, asset, path, local_bot_api=local_bot_api)
                     paths.append(path)
             if rich:
-                file_ids = []
-                for offset in range(0, len(media), RICH_MEDIA_LIMIT):
-                    end = offset + RICH_MEDIA_LIMIT
-                    chunk_posts = draft.posts if end >= len(media) else ()
-                    rich_message = await _send_rich(
+                try:
+                    file_ids = []
+                    for offset in range(0, len(media), RICH_MEDIA_LIMIT):
+                        end = offset + RICH_MEDIA_LIMIT
+                        chunk_posts = draft.posts if end >= len(media) else ()
+                        rich_message = await _send_rich(
+                            bot,
+                            chat_id,
+                            chunk_posts,
+                            draft.mode,
+                            media[offset:end],
+                            paths[offset:end] if paths is not None else None,
+                            silent=silent,
+                            media_spoilers=media_spoilers[offset:end],
+                            slideshow=slideshow,
+                        )
+                        messages.append(rich_message)
+                        file_ids.extend(_rich_file_ids(rich_message))
+                except TelegramError as exc:
+                    for message in reversed(messages):
+                        with suppress(Exception):
+                            await bot.delete_message(chat_id=chat_id, message_id=message.message_id)
+                    messages.clear()
+                    LOGGER.warning(
+                        "Rich message delivery failed; falling back to native media "
+                        "(chat_id=%s, media_count=%d, slideshow=%s, error=%s: %s)",
+                        chat_id,
+                        len(media),
+                        slideshow,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    file_ids = await _send_native_media(
                         bot,
                         chat_id,
-                        chunk_posts,
+                        posts,
                         draft.mode,
-                        media[offset:end],
-                        paths[offset:end] if paths is not None else None,
+                        media,
+                        paths,
                         silent=silent,
-                        media_spoilers=media_spoilers[offset:end],
-                        slideshow=slideshow,
+                        spoiler=spoiler,
+                        media_spoilers=media_spoilers,
+                        messages=messages,
                     )
-                    messages.append(rich_message)
-                    file_ids.extend(_rich_file_ids(rich_message))
             else:
-                media_messages = await _send_media(
+                file_ids = await _send_native_media(
                     bot,
                     chat_id,
+                    posts,
+                    draft.mode,
                     media,
-                    caption,
                     paths,
                     silent=silent,
                     spoiler=spoiler,
                     media_spoilers=media_spoilers,
+                    messages=messages,
                 )
-                messages.extend(media_messages)
-                file_ids = [_message_file_id(message) for message in media_messages]
 
         if len(file_ids) != len(media):
             raise SendError("Telegram did not return a file ID for every media item")
@@ -282,6 +296,52 @@ def _rich_file_ids(message: Message) -> list[str]:
 
     collect(rich_message.get("blocks") or [])
     return file_ids
+
+
+def _native_media_text(posts: tuple[Post, ...], mode: DraftMode) -> tuple[list[str], str]:
+    if len(posts) > 1:
+        return combined_media_caption(posts, mode)
+    before, caption = media_caption(posts[0], mode)
+    text_before = text_messages(posts[0], include_source=False) if before else []
+    return text_before, caption
+
+
+async def _send_native_media(
+    bot: Bot,
+    chat_id: int | str,
+    posts: tuple[Post, ...],
+    mode: DraftMode,
+    media: tuple[MediaAsset, ...],
+    paths: list[Path] | None,
+    *,
+    silent: bool,
+    spoiler: bool,
+    media_spoilers: tuple[bool, ...],
+    messages: list[Message],
+) -> list[str]:
+    text_before, caption = _native_media_text(posts, mode)
+    for chunk in text_before:
+        messages.append(
+            await bot.send_message(
+                chat_id=chat_id,
+                text=chunk,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                disable_notification=silent,
+            )
+        )
+    media_messages = await _send_media(
+        bot,
+        chat_id,
+        media,
+        caption,
+        paths,
+        silent=silent,
+        spoiler=spoiler,
+        media_spoilers=media_spoilers,
+    )
+    messages.extend(media_messages)
+    return [_message_file_id(message) for message in media_messages]
 
 
 async def _send_media(

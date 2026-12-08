@@ -163,7 +163,8 @@ def _rich_author_block(post: Post, index: int, *, numbered: bool) -> dict[str, o
 
 def _append_rich_text_blocks(blocks: list[dict[str, object]], text: str) -> None:
     if is_long_text(text):
-        blocks.append({"type": "expandable_blockquote", "text": text})
+        for chunk in split_message(text, 3500):
+            blocks.append({"type": "expandable_blockquote", "text": chunk})
     else:
         blocks.extend(
             {"type": "paragraph", "text": line}
