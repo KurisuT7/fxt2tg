@@ -2,12 +2,19 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs
 
 import httpx
 
+from fxt2tg import telegraph
 from fxt2tg.storage import Storage
-from fxt2tg.telegraph import TelegraphClient, parse_article
+from fxt2tg.telegraph import (
+    TelegraphClient,
+    _encoded_size_node,
+    _split_nodes,
+    parse_article,
+)
 
 _ALLOWED_TAGS = {
     "a",
@@ -558,6 +565,156 @@ class TelegraphClientTests(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             await client.close()
+
+
+class SplitNodesTests(unittest.TestCase):
+    @staticmethod
+    def _reference_encoded_size(nodes: list[dict[str, object]]) -> int:
+        return len(json.dumps(nodes, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    @classmethod
+    def _reference_split_nodes(
+        cls,
+        nodes: list[dict[str, object]],
+        max_bytes: int = 40_000,
+    ) -> list[list[dict[str, object]]]:
+        if cls._reference_encoded_size(nodes) <= max_bytes:
+            return [nodes]
+
+        footer_reserve = 256
+        limit = max(1024, max_bytes - footer_reserve)
+        chunks: list[list[dict[str, object]]] = []
+        current: list[dict[str, object]] = []
+        for node in nodes:
+            candidate = [*current, node]
+            if current and cls._reference_encoded_size(candidate) > limit:
+                chunks.append(current)
+                current = [node]
+            else:
+                current = candidate
+        if current:
+            chunks.append(current)
+        return chunks
+
+    def test_chunk_equivalence_against_full_serialization(self) -> None:
+        nodes: list[dict[str, object]] = []
+        for i in range(60):
+            if i % 3 == 0:
+                nodes.append({"tag": "h3", "children": [f"Section {i} " + ("a" * 80)]})
+            elif i % 3 == 1:
+                nodes.append(
+                    {
+                        "tag": "p",
+                        "children": [
+                            f"Intro {i} ",
+                            {"tag": "a", "attrs": {"href": f"https://example.com/{i}"}, "children": ["link"]},
+                            " " + ("b" * 120),
+                        ],
+                    }
+                )
+            else:
+                nodes.append({"tag": "blockquote", "children": [f"Quote {i}: " + ("c" * 150)]})
+
+        for max_bytes in (1500, 2000, 4000, 40_000):
+            with self.subTest(max_bytes=max_bytes):
+                expected = self._reference_split_nodes(nodes, max_bytes=max_bytes)
+                actual = _split_nodes(nodes, max_bytes=max_bytes)
+                self.assertEqual(actual, expected)
+                if len(actual) > 1:
+                    limit = max(1024, max_bytes - 256)
+                    for chunk in actual:
+                        if len(chunk) > 1:
+                            self.assertLessEqual(self._reference_encoded_size(chunk), limit)
+
+    def test_multibyte_utf8_cjk_and_emoji_nodes(self) -> None:
+        nodes: list[dict[str, object]] = [
+            {"tag": "p", "children": [f"第{i}段：测试中文与表情🚀✨🎉" + ("汉" * 60)]}
+            for i in range(40)
+        ]
+        # Verify single-node helper matches full serialization for a single-element list.
+        for node in nodes[:5]:
+            self.assertEqual(2 + _encoded_size_node(node), self._reference_encoded_size([node]))
+
+        expected = self._reference_split_nodes(nodes, max_bytes=2000)
+        actual = _split_nodes(nodes, max_bytes=2000)
+        self.assertEqual(actual, expected)
+        self.assertGreater(len(actual), 1)
+
+    def test_boundary_sizes_and_footer_reserve_window(self) -> None:
+        max_bytes = 2000
+        limit = max_bytes - 256  # 1744
+
+        # Build two nodes whose combined serialized size lands inside (limit, max_bytes].
+        node_a = {"tag": "p", "children": ["a" * 900]}
+        node_b = {"tag": "p", "children": ["b" * 900]}
+        combined_size = self._reference_encoded_size([node_a, node_b])
+        self.assertGreater(combined_size, limit)
+        self.assertLessEqual(combined_size, max_bytes)
+        self.assertEqual(_split_nodes([node_a, node_b], max_bytes=max_bytes), [[node_a, node_b]])
+
+        # Exact max_bytes boundary: should not split at exact total_bytes, should split at max_bytes - 1.
+        self.assertEqual(_split_nodes([node_a, node_b], max_bytes=combined_size), [[node_a, node_b]])
+        self.assertEqual(_split_nodes([node_a, node_b], max_bytes=combined_size - 1), [[node_a], [node_b]])
+
+        # Exact chunk limit boundary when overall article exceeds max_bytes.
+        first = {"tag": "p", "children": ["x" * 800]}
+        first_bytes = _encoded_size_node(first)
+        # Choose second node so that [first, second] is exactly `limit` bytes.
+        overhead = len(json.dumps({"tag": "p", "children": [""]}, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        # 2 + first_bytes + 1 + (overhead + pad) == limit
+        pad = limit - (2 + first_bytes + 1 + overhead)
+        second_exact = {"tag": "p", "children": ["y" * pad]}
+        second_over = {"tag": "p", "children": ["y" * (pad + 1)]}
+        tail = {"tag": "p", "children": ["z" * 600]}
+
+        self.assertEqual(self._reference_encoded_size([first, second_exact]), limit)
+        self.assertEqual(self._reference_encoded_size([first, second_over]), limit + 1)
+        self.assertGreater(self._reference_encoded_size([first, second_exact, tail]), max_bytes)
+
+        self.assertEqual(
+            _split_nodes([first, second_exact, tail], max_bytes=max_bytes),
+            [[first, second_exact], [tail]],
+        )
+        self.assertEqual(
+            _split_nodes([first, second_over, tail], max_bytes=max_bytes),
+            [[first], [second_over, tail]],
+        )
+
+    def test_empty_nodes_returns_single_empty_chunk(self) -> None:
+        self.assertEqual(_split_nodes([]), [[]])
+        self.assertEqual(_split_nodes([], max_bytes=2), [[]])
+
+    def test_oversized_single_node_stays_in_own_chunk(self) -> None:
+        small_a = {"tag": "p", "children": ["short before"]}
+        oversized = {"tag": "p", "children": ["x" * 2500]}
+        small_b = {"tag": "p", "children": ["short after"]}
+
+        self.assertEqual(_split_nodes([oversized], max_bytes=2000), [[oversized]])
+        self.assertEqual(
+            _split_nodes([small_a, oversized, small_b], max_bytes=2000),
+            [[small_a], [oversized], [small_b]],
+        )
+
+    def test_linear_serialization_count(self) -> None:
+        orig_dumps = json.dumps
+        for block_count in (250, 500):
+            nodes = [{"tag": "p", "children": [f"Block {i} " + ("x" * 200)]} for i in range(block_count)]
+            calls = 0
+            list_calls = 0
+
+            def counting_dumps(obj: object, *args: object, **kwargs: object) -> str:
+                nonlocal calls, list_calls
+                calls += 1
+                if isinstance(obj, list):
+                    list_calls += 1
+                return orig_dumps(obj, *args, **kwargs)
+
+            with patch.object(telegraph.json, "dumps", side_effect=counting_dumps):
+                chunks = _split_nodes(nodes)
+
+            self.assertGreater(len(chunks), 1)
+            self.assertEqual(calls, block_count)
+            self.assertEqual(list_calls, 0)
 
 
 if __name__ == "__main__":
