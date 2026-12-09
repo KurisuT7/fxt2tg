@@ -1,23 +1,95 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 
 from .models import Draft, DraftMode, MediaAsset, Post
 
+_DIR_MODE = 0o700
+_FILE_MODE = 0o600
 SCHEMA_VERSION = 1
 
 
+def _is_file_backed_db(path: Path | str) -> bool:
+    return str(path) not in {"", ":memory:"}
+
+
+def _should_restrict_directory(directory: Path) -> bool:
+    try:
+        resolved = directory.resolve()
+        dir_stat = os.stat(resolved)
+    except OSError:
+        return False
+    if resolved == resolved.parent:
+        return False
+    if dir_stat.st_mode & stat.S_ISVTX:
+        return False
+    if hasattr(os, "geteuid") and dir_stat.st_uid != os.geteuid():
+        return False
+    for shared in (Path("/tmp"), Path("/var/tmp"), Path(tempfile.gettempdir())):
+        try:
+            if resolved == shared.resolve():
+                return False
+        except OSError:
+            continue
+    return True
+
+
+def _restrict_directory_permissions(directory: Path) -> None:
+    if os.name != "posix" or not _should_restrict_directory(directory):
+        return
+    try:
+        os.chmod(directory, _DIR_MODE)
+    except PermissionError:
+        pass
+
+
+def _ensure_private_db_file(path: Path) -> None:
+    if os.name != "posix":
+        return
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, _FILE_MODE)
+    try:
+        pass
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(path, _FILE_MODE)
+    except PermissionError:
+        pass
+
+
+def _restrict_db_files(path: Path) -> None:
+    if os.name != "posix":
+        return
+    for target in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+        if not target.exists():
+            continue
+        try:
+            os.chmod(target, _FILE_MODE)
+        except (FileNotFoundError, PermissionError):
+            pass
+
+
 class Storage:
-    def __init__(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, path: Path | str) -> None:
+        is_file_db = _is_file_backed_db(path)
+        db_path = Path(path) if is_file_db else None
+        if db_path is not None:
+            db_path.parent.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
+            _restrict_directory_permissions(db_path.parent)
+            _ensure_private_db_file(db_path)
         self._connection = sqlite3.connect(path)
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute("PRAGMA foreign_keys=ON")
         self._migrate()
+        if db_path is not None:
+            _restrict_db_files(db_path)
 
     def close(self) -> None:
         self._connection.close()

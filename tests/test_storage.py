@@ -1,4 +1,6 @@
+import os
 import sqlite3
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -283,6 +285,85 @@ class StorageTests(unittest.TestCase):
             self.assertIsNone(legacy.get_draft(1).post.article_url)
         finally:
             legacy.close()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions test")
+    def test_storage_enforces_owner_only_permissions_under_default_umask(self) -> None:
+        previous_umask = os.umask(0o022)
+        try:
+            data_dir = Path(self.temp.name) / "private-data"
+            db_path = data_dir / "fxt2tg.sqlite3"
+            storage = Storage(db_path)
+            try:
+                storage.set_setting("telegraph_token", "secret-token")
+                self.assertEqual(stat.S_IMODE(os.stat(data_dir).st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(os.stat(db_path).st_mode), 0o600)
+                for target in (data_dir, db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+                    if target.exists():
+                        mode = stat.S_IMODE(os.stat(target).st_mode)
+                        self.assertEqual(mode & 0o077, 0)
+                        expected = 0o700 if target == data_dir else 0o600
+                        self.assertEqual(mode, expected)
+            finally:
+                storage.close()
+        finally:
+            os.umask(previous_umask)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions test")
+    def test_storage_tightens_existing_permissive_directory_and_files(self) -> None:
+        previous_umask = os.umask(0o022)
+        try:
+            data_dir = Path(self.temp.name) / "existing-data"
+            data_dir.mkdir(mode=0o755)
+            os.chmod(data_dir, 0o755)
+            db_path = data_dir / "fxt2tg.sqlite3"
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)")
+                conn.commit()
+            finally:
+                conn.close()
+            os.chmod(db_path, 0o644)
+            wal_path = Path(f"{db_path}-wal")
+            shm_path = Path(f"{db_path}-shm")
+            wal_path.touch()
+            shm_path.touch()
+            os.chmod(wal_path, 0o644)
+            os.chmod(shm_path, 0o644)
+
+            storage = Storage(db_path)
+            try:
+                storage.set_setting("telegraph_token", "secret-token")
+                self.assertEqual(stat.S_IMODE(os.stat(data_dir).st_mode), 0o700)
+                for target in (db_path, wal_path, shm_path):
+                    if target.exists():
+                        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+            finally:
+                storage.close()
+        finally:
+            os.umask(previous_umask)
+
+    def test_memory_database_skips_filesystem_operations(self) -> None:
+        storage = Storage(Path(":memory:"))
+        try:
+            storage.set_setting("k", "v")
+            self.assertEqual(storage.get_setting("k"), "v")
+            self.assertFalse(Path(":memory:").exists())
+        finally:
+            storage.close()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions test")
+    def test_shared_sticky_parent_directory_permissions_are_not_modified(self) -> None:
+        sticky_dir = Path(self.temp.name) / "shared-sticky"
+        sticky_dir.mkdir(mode=0o755)
+        os.chmod(sticky_dir, 0o1755)
+        db_path = sticky_dir / "fxt2tg.sqlite3"
+        storage = Storage(db_path)
+        try:
+            self.assertEqual(stat.S_IMODE(os.stat(sticky_dir).st_mode), 0o1755)
+            self.assertEqual(stat.S_IMODE(os.stat(db_path).st_mode), 0o600)
+        finally:
+            storage.close()
 
     def test_migration_sets_user_version_and_indexes_publishing_recovery(self) -> None:
         version = int(self.storage._connection.execute("PRAGMA user_version").fetchone()[0])
