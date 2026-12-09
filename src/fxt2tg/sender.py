@@ -38,7 +38,9 @@ MAX_TOTAL_DOWNLOAD_BYTES = 250 * 1024 * 1024
 LOCAL_MAX_TOTAL_DOWNLOAD_BYTES = LOCAL_MAX_VIDEO_BYTES
 MAX_CONCURRENT_DOWNLOAD_JOBS = 3
 ALBUM_LIMIT = 10
+DOWNLOAD_WRITE_BUFFER_BYTES = 1024 * 1024
 RICH_MEDIA_LIMIT = 50
+DOWNLOAD_CONCURRENCY = 6
 
 _DOWNLOAD_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
     WeakKeyDictionary()
@@ -75,6 +77,20 @@ def _message_file_id(message: Message) -> str:
     raise SendError("Telegram did not return a reusable media file ID")
 
 
+class _DownloadBudget:
+    def __init__(self, remaining: int) -> None:
+        self.remaining = remaining
+
+    def check_declared(self, size: int) -> None:
+        if size > self.remaining:
+            raise SendError("Total media size exceeds the per-draft download limit")
+
+    def consume(self, size: int) -> None:
+        if size > self.remaining:
+            raise SendError("Total media size exceeds the per-draft download limit")
+        self.remaining -= size
+
+
 async def _download(
     client: httpx.AsyncClient,
     asset: MediaAsset,
@@ -82,8 +98,11 @@ async def _download(
     *,
     local_bot_api: bool = False,
     remaining_budget: int | None = None,
+    budget: _DownloadBudget | None = None,
 ) -> int:
     total = 0
+    if budget is None and remaining_budget is not None:
+        budget = _DownloadBudget(remaining_budget)
     limit = LOCAL_MAX_VIDEO_BYTES if local_bot_api and asset.kind != "photo" else MAX_DOWNLOAD_BYTES
     if limit == LOCAL_MAX_VIDEO_BYTES:
         limit_label = "2000 MB local Bot API"
@@ -99,16 +118,47 @@ async def _download(
             declared_bytes = int(declared)
             if declared_bytes > limit:
                 raise SendError(f"Media is larger than the {limit_label} limit")
-            if remaining_budget is not None and declared_bytes > remaining_budget:
-                raise SendError("Total media size exceeds the per-draft download limit")
-        with destination.open("wb") as output:
+            if budget is not None:
+                budget.check_declared(declared_bytes)
+        output = await asyncio.to_thread(destination.open, "wb")
+        buffer = bytearray()
+        pending_write: asyncio.Task[int] | None = None
+
+        async def flush(data: bytes) -> None:
+            nonlocal pending_write
+            pending_write = asyncio.create_task(asyncio.to_thread(output.write, data))
+            try:
+                await asyncio.shield(pending_write)
+            finally:
+                if pending_write.done():
+                    pending_write = None
+
+        try:
             async for chunk in response.aiter_bytes():
+                if not chunk:
+                    continue
                 total += len(chunk)
                 if total > limit:
                     raise SendError(f"Media is larger than the {limit_label} limit")
-                if remaining_budget is not None and total > remaining_budget:
-                    raise SendError("Total media size exceeds the per-draft download limit")
-                output.write(chunk)
+                if budget is not None:
+                    budget.consume(len(chunk))
+                if not buffer and len(chunk) >= DOWNLOAD_WRITE_BUFFER_BYTES:
+                    await flush(chunk)
+                else:
+                    buffer.extend(chunk)
+                    if len(buffer) >= DOWNLOAD_WRITE_BUFFER_BYTES:
+                        payload = bytes(buffer)
+                        buffer.clear()
+                        await flush(payload)
+            if buffer:
+                payload = bytes(buffer)
+                buffer.clear()
+                await flush(payload)
+        finally:
+            if pending_write is not None:
+                with suppress(Exception):
+                    await pending_write
+            await asyncio.to_thread(output.close)
     return total
 
 
@@ -118,24 +168,45 @@ async def _download_batch(
     temp_dir: Path,
     *,
     local_bot_api: bool,
-    remaining_budget: int,
-) -> tuple[list[Path | None], int]:
-    paths: list[Path | None] = []
-    for index, asset in enumerate(batch_media):
-        if asset.file_id:
-            paths.append(None)
-            continue
+    budget: _DownloadBudget,
+) -> list[Path | None]:
+    paths: list[Path | None] = [None] * len(batch_media)
+    uncached = [(index, asset) for index, asset in enumerate(batch_media) if not asset.file_id]
+    if not uncached:
+        return paths
+
+    semaphore = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
+
+    async def download_item(index: int, asset: MediaAsset) -> None:
         path = temp_dir / f"media-{index}{_temporary_suffix(asset)}"
-        downloaded = await _download(
-            client,
-            asset,
-            path,
-            local_bot_api=local_bot_api,
-            remaining_budget=remaining_budget,
-        )
-        remaining_budget -= downloaded
-        paths.append(path)
-    return paths, remaining_budget
+        async with semaphore:
+            await _download(
+                client,
+                asset,
+                path,
+                local_bot_api=local_bot_api,
+                budget=budget,
+            )
+        paths[index] = path
+
+    tasks = [asyncio.create_task(download_item(index, asset)) for index, asset in uncached]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        first_exc: BaseException | None = None
+        for task in done:
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None and first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    return paths
 
 
 async def send_draft(
@@ -146,6 +217,7 @@ async def send_draft(
     silent: bool = False,
     spoiler: bool = False,
     local_bot_api: bool = False,
+    http_client: httpx.AsyncClient | None = None,
     max_total_bytes: int | None = None,
     download_semaphore: asyncio.Semaphore | None = None,
 ) -> tuple[list[Message], tuple[MediaAsset, ...]]:
@@ -183,7 +255,7 @@ async def send_draft(
                     send_kwargs["link_preview_options"] = LinkPreviewOptions(url=preview_url)
                     preview_attached = True
                 else:
-                    send_kwargs["disable_web_page_preview"] = True
+                    send_kwargs["link_preview_options"] = LinkPreviewOptions(is_disabled=True)
                 messages.append(await bot.send_message(**send_kwargs))
             return messages, ()
 
@@ -204,13 +276,13 @@ async def send_draft(
                         chat_id=chat_id,
                         text=chunk,
                         parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
+                        link_preview_options=LinkPreviewOptions(is_disabled=True),
                         disable_notification=silent,
                     )
                 )
 
         needs_download = any(not item.file_id for item in media)
-        remaining_budget = (
+        budget = _DownloadBudget(
             max_total_bytes
             if max_total_bytes is not None
             else (LOCAL_MAX_TOTAL_DOWNLOAD_BYTES if local_bot_api else MAX_TOTAL_DOWNLOAD_BYTES)
@@ -226,11 +298,15 @@ async def send_draft(
                     else _default_download_semaphore()
                 )
                 await stack.enter_async_context(semaphore)
-                client = await stack.enter_async_context(
-                    httpx.AsyncClient(
-                        timeout=httpx.Timeout(90.0),
-                        follow_redirects=True,
-                        headers={"User-Agent": f"FxT2TG/{__version__} (+Telegram bot)"},
+                client = (
+                    http_client
+                    if http_client is not None
+                    else await stack.enter_async_context(
+                        httpx.AsyncClient(
+                            timeout=httpx.Timeout(90.0),
+                            follow_redirects=True,
+                            headers={"User-Agent": f"FxT2TG/{__version__} (+Telegram bot)"},
+                        )
                     )
                 )
             if rich:
@@ -238,20 +314,19 @@ async def send_draft(
                     end = offset + RICH_MEDIA_LIMIT
                     batch_media = media[offset:end]
                     chunk_posts = draft.posts if end >= len(media) else ()
-                    with ExitStack() as batch_stack:
+                    async with AsyncExitStack() as batch_stack:
                         batch_paths: list[Path | None] | None = None
                         if client is not None and any(not item.file_id for item in batch_media):
-                            temp_dir = Path(
-                                batch_stack.enter_context(
-                                    tempfile.TemporaryDirectory(prefix="fxt2tg-")
-                                )
+                            temp_dir = await asyncio.to_thread(
+                                tempfile.TemporaryDirectory, prefix="fxt2tg-"
                             )
-                            batch_paths, remaining_budget = await _download_batch(
+                            batch_stack.push_async_callback(asyncio.to_thread, temp_dir.cleanup)
+                            batch_paths = await _download_batch(
                                 client,
                                 batch_media,
-                                temp_dir,
+                                Path(temp_dir.name),
                                 local_bot_api=local_bot_api,
-                                remaining_budget=remaining_budget,
+                                budget=budget,
                             )
                         rich_message = await _send_rich(
                             bot,
@@ -270,20 +345,19 @@ async def send_draft(
                 for offset in range(0, len(media), ALBUM_LIMIT):
                     end = offset + ALBUM_LIMIT
                     batch_media = media[offset:end]
-                    with ExitStack() as batch_stack:
+                    async with AsyncExitStack() as batch_stack:
                         batch_paths = None
                         if client is not None and any(not item.file_id for item in batch_media):
-                            temp_dir = Path(
-                                batch_stack.enter_context(
-                                    tempfile.TemporaryDirectory(prefix="fxt2tg-")
-                                )
+                            temp_dir = await asyncio.to_thread(
+                                tempfile.TemporaryDirectory, prefix="fxt2tg-"
                             )
-                            batch_paths, remaining_budget = await _download_batch(
+                            batch_stack.push_async_callback(asyncio.to_thread, temp_dir.cleanup)
+                            batch_paths = await _download_batch(
                                 client,
                                 batch_media,
-                                temp_dir,
+                                Path(temp_dir.name),
                                 local_bot_api=local_bot_api,
-                                remaining_budget=remaining_budget,
+                                budget=budget,
                             )
                         media_messages = await _send_media(
                             bot,
@@ -337,11 +411,9 @@ async def _send_rich(
         for index, asset in enumerate(media):
             if asset.file_id:
                 value = asset.file_id
-            elif paths is not None and paths[index] is not None:
+            elif paths is not None and (path := paths[index]) is not None:
                 # Uploaded as a separate multipart field and referenced from the block.
                 name = f"media{index}"
-                path = paths[index]
-                assert path is not None
                 file = stack.enter_context(path.open("rb"))
                 api_kwargs[name] = InputFile(file, filename=path.name, read_file_handle=False)
                 value = f"attach://{name}"
@@ -393,62 +465,6 @@ async def _send_media(
     spoiler: bool,
     media_spoilers: tuple[bool, ...] | None = None,
 ) -> list[Message]:
-    if len(media) > ALBUM_LIMIT:
-        messages: list[Message] = []
-        try:
-            for offset in range(0, len(media), ALBUM_LIMIT):
-                batch_paths = paths[offset : offset + ALBUM_LIMIT] if paths is not None else None
-                messages.extend(
-                    await _send_media(
-                        bot,
-                        chat_id,
-                        media[offset : offset + ALBUM_LIMIT],
-                        caption if offset == 0 else "",
-                        batch_paths,
-                        silent=silent,
-                        spoiler=spoiler,
-                        media_spoilers=(
-                            media_spoilers[offset : offset + ALBUM_LIMIT]
-                            if media_spoilers is not None
-                            else None
-                        ),
-                    )
-                )
-        except Exception:
-            for message in reversed(messages):
-                with suppress(Exception):
-                    await bot.delete_message(chat_id=chat_id, message_id=message.message_id)
-            raise
-        return messages
-
-    if len(media) > 1 and any(asset.kind == "animation" for asset in media):
-        messages: list[Message] = []
-        try:
-            for index, asset in enumerate(media):
-                asset_paths = [paths[index]] if paths is not None else None
-                messages.extend(
-                    await _send_media(
-                        bot,
-                        chat_id,
-                        (asset,),
-                        caption if index == 0 else "",
-                        asset_paths,
-                        silent=silent,
-                        spoiler=spoiler,
-                        media_spoilers=(
-                            media_spoilers[index : index + 1]
-                            if media_spoilers is not None
-                            else None
-                        ),
-                    )
-                )
-        except Exception:
-            for message in reversed(messages):
-                with suppress(Exception):
-                    await bot.delete_message(chat_id=chat_id, message_id=message.message_id)
-            raise
-        return messages
-
     with ExitStack() as stack:
         payloads: list[object] = []
         for index, asset in enumerate(media):
@@ -456,9 +472,7 @@ async def _send_media(
             value: object
             if asset.file_id:
                 value = asset.file_id
-            elif paths is not None and paths[index] is not None:
-                path = paths[index]
-                assert path is not None
+            elif paths is not None and (path := paths[index]) is not None:
                 file = stack.enter_context(path.open("rb"))
                 value = InputFile(file, attach=len(media) > 1, read_file_handle=False)
             else:

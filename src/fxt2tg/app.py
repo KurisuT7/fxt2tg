@@ -7,7 +7,8 @@ import json
 import logging
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from urllib.parse import parse_qs, urlsplit
 
@@ -66,6 +67,7 @@ from .storage import Storage
 from .telegraph import TelegraphClient
 
 LOGGER = logging.getLogger("fxt2tg")
+MAX_CONCURRENT_UPDATES = 16
 
 MAX_COMBINE_DRAFTS = 20
 MAX_COMBINE_MEDIA = MAX_MEDIA_ITEMS
@@ -102,8 +104,31 @@ class FxT2TGBot:
         self.telegraph = TelegraphClient(self.storage)
         self.fx = FxTwitterClient(config.fx_api_base, telegraph=self.telegraph)
         self.pixiv = PixivClient()
+        self.media_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(90.0),
+            follow_redirects=True,
+            headers={"User-Agent": f"FxT2TG/{__version__} (+Telegram bot)"},
+        )
         self._ingest_server: asyncio.AbstractServer | None = None
         self._ingest_tasks: set[asyncio.Task[None]] = set()
+        self._user_locks: dict[int, tuple[asyncio.Lock, int]] = {}
+
+    @asynccontextmanager
+    async def _user_lock(self, user_id: int) -> AsyncIterator[None]:
+        lock, waiters = self._user_locks.get(user_id, (None, 0))
+        if lock is None:
+            lock = asyncio.Lock()
+        self._user_locks[user_id] = (lock, waiters + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            current_lock, remaining = self._user_locks[user_id]
+            remaining -= 1
+            if remaining == 0:
+                del self._user_locks[user_id]
+            else:
+                self._user_locks[user_id] = (current_lock, remaining)
 
     def authorized(self, update: Update) -> bool:
         user = update.effective_user
@@ -238,6 +263,7 @@ class FxT2TGBot:
                                 silent=True,
                                 spoiler=spoiler,
                                 local_bot_api=bool(self.config.bot_api_base),
+                                http_client=self.media_client,
                             )
                             result = self._guest_media_result(
                                 post, media, mode=mode, spoiler=spoiler
@@ -316,6 +342,7 @@ class FxT2TGBot:
                     silent=True,
                     spoiler=spoiler,
                     local_bot_api=bool(self.config.bot_api_base),
+                    http_client=self.media_client,
                 )
                 media_result = self._guest_media_result(
                     post, media, mode=mode, spoiler=spoiler
@@ -579,76 +606,79 @@ class FxT2TGBot:
         if await self.reject_if_needed(update):
             return
 
-        message = update.effective_message
-        reply = message.reply_to_message
-        selected = self.storage.get_combine_selection(update.effective_user.id)
-        if not reply:
-            if len(selected) < 2:
-                if selected:
-                    self.storage.clear_combine_selection(update.effective_user.id)
-                    await message.reply_text("已取消合并选择。")
-                else:
+        async with self._user_lock(update.effective_user.id):
+            message = update.effective_message
+            reply = message.reply_to_message
+            selected = self.storage.get_combine_selection(update.effective_user.id)
+            if not reply:
+                if len(selected) < 2:
+                    if selected:
+                        self.storage.clear_combine_selection(update.effective_user.id)
+                        await message.reply_text("已取消合并选择。")
+                    else:
+                        await message.reply_text(
+                            "请依次回复至少两个预览发送 /combine，选完后直接发送 /combine 生成预览。"
+                        )
+                    return
+
+                posts = tuple(post for draft, _ in selected for post in draft.posts)
+                media_spoilers = tuple(mask for _, masks in selected for mask in masks)
+                if len(selected) > MAX_COMBINE_DRAFTS:
                     await message.reply_text(
-                        "请依次回复至少两个预览发送 /combine，选完后直接发送 /combine 生成预览。"
+                        f"最多只能合并 {MAX_COMBINE_DRAFTS} 份预览，请先移除多余项。"
                     )
-                return
-
-            posts = tuple(post for draft, _ in selected for post in draft.posts)
-            media_spoilers = tuple(mask for _, masks in selected for mask in masks)
-            if len(selected) > MAX_COMBINE_DRAFTS:
-                await message.reply_text(f"最多只能合并 {MAX_COMBINE_DRAFTS} 份预览，请先移除多余项。")
-                return
-            if sum(len(post.media) for post in posts) > MAX_COMBINE_MEDIA:
-                await message.reply_text(
-                    f"合并后的媒体总数不能超过 {MAX_COMBINE_MEDIA} 项，请先移除多余项。"
+                    return
+                if sum(len(post.media) for post in posts) > MAX_COMBINE_MEDIA:
+                    await message.reply_text(
+                        f"合并后的媒体总数不能超过 {MAX_COMBINE_MEDIA} 项，请先移除多余项。"
+                    )
+                    return
+                if any(self.storage.published_for_draft(draft) for draft, _ in selected):
+                    await message.reply_text("所选内容已有发布记录，请移除后再生成合并预览。")
+                    return
+                created = await self._create_and_send(
+                    update,
+                    context,
+                    posts[0],
+                    "clean",
+                    other_posts=posts[1:],
+                    media_spoilers=media_spoilers,
                 )
+                if created:
+                    self.storage.clear_combine_selection(update.effective_user.id)
                 return
-            if any(self.storage.published_for_draft(draft) for draft, _ in selected):
-                await message.reply_text("所选内容已有发布记录，请移除后再生成合并预览。")
+
+            draft = self.storage.find_by_message(message.chat_id, reply.message_id)
+            if draft is None or draft.owner_id != update.effective_user.id:
+                await message.reply_text("这不是可合并的预览。")
                 return
-            created = await self._create_and_send(
-                update,
-                context,
-                posts[0],
-                "clean",
-                other_posts=posts[1:],
-                media_spoilers=media_spoilers,
-            )
-            if created:
-                self.storage.clear_combine_selection(update.effective_user.id)
-            return
 
-        draft = self.storage.find_by_message(message.chat_id, reply.message_id)
-        if draft is None or draft.owner_id != update.effective_user.id:
-            await message.reply_text("这不是可合并的预览。")
-            return
-
-        if any(item.id == draft.id for item, _ in selected):
-            selected = [(item, masks) for item, masks in selected if item.id != draft.id]
+            if any(item.id == draft.id for item, _ in selected):
+                selected = [(item, masks) for item, masks in selected if item.id != draft.id]
+                self.storage.set_combine_selection(update.effective_user.id, selected)
+                await message.reply_text(f"已移除这份预览，当前选中 {len(selected)} 份。")
+                return
+            statuses = {post.status_id for item, _ in selected for post in item.posts}
+            if any(post.status_id in statuses for post in draft.posts):
+                await message.reply_text("这份预览与已选内容包含相同来源，请选择不同的内容。")
+                return
+            if self.storage.published_for_draft(draft):
+                await message.reply_text("所选内容已有发布记录，无法合并为新的待发布投稿。")
+                return
+            if len(selected) >= MAX_COMBINE_DRAFTS:
+                await message.reply_text(f"最多只能合并 {MAX_COMBINE_DRAFTS} 份预览。")
+                return
+            selected_media = sum(len(post.media) for item, _ in selected for post in item.posts)
+            draft_media = sum(len(post.media) for post in draft.posts)
+            if selected_media + draft_media > MAX_COMBINE_MEDIA:
+                await message.reply_text(f"合并后的媒体总数不能超过 {MAX_COMBINE_MEDIA} 项。")
+                return
+            selected.append((draft, self.replied_media_spoilers(message, draft)))
             self.storage.set_combine_selection(update.effective_user.id, selected)
-            await message.reply_text(f"已移除这份预览，当前选中 {len(selected)} 份。")
-            return
-        statuses = {post.status_id for item, _ in selected for post in item.posts}
-        if any(post.status_id in statuses for post in draft.posts):
-            await message.reply_text("这份预览与已选内容包含相同来源，请选择不同的内容。")
-            return
-        if self.storage.published_for_draft(draft):
-            await message.reply_text("所选内容已有发布记录，无法合并为新的待发布投稿。")
-            return
-        if len(selected) >= MAX_COMBINE_DRAFTS:
-            await message.reply_text(f"最多只能合并 {MAX_COMBINE_DRAFTS} 份预览。")
-            return
-        selected_media = sum(len(post.media) for item, _ in selected for post in item.posts)
-        draft_media = sum(len(post.media) for post in draft.posts)
-        if selected_media + draft_media > MAX_COMBINE_MEDIA:
-            await message.reply_text(f"合并后的媒体总数不能超过 {MAX_COMBINE_MEDIA} 项。")
-            return
-        selected.append((draft, self.replied_media_spoilers(message, draft)))
-        self.storage.set_combine_selection(update.effective_user.id, selected)
-        await message.reply_text(
-            f"已选中 {len(selected)} 份预览。继续回复其他预览发送 /combine；"
-            "选完后直接发送 /combine 生成合并预览。"
-        )
+            await message.reply_text(
+                f"已选中 {len(selected)} 份预览。继续回复其他预览发送 /combine；"
+                "选完后直接发送 /combine 生成合并预览。"
+            )
 
     async def publish(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await self._publish(update, context, spoiler=False, command="/publish")
@@ -685,6 +715,7 @@ class FxT2TGBot:
                 draft,
                 spoiler=True,
                 local_bot_api=bool(self.config.bot_api_base),
+                http_client=self.media_client,
             )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             LOGGER.warning(
@@ -709,57 +740,61 @@ class FxT2TGBot:
     ) -> None:
         if await self.reject_owner_if_needed(update):
             return
-        message = update.effective_message
-        reply = message.reply_to_message
-        if not reply:
-            await message.reply_text(f"请回复你要发布的预览，再发送 {command}。")
-            return
-
-        draft = self.storage.find_by_message(message.chat_id, reply.message_id)
-        if draft is None or draft.owner_id != update.effective_user.id:
-            await message.reply_text("这不是可发布的预览。")
-            return
-
-        published = self.storage.published_for_draft(draft, exact=repeat)
-        if repeat:
-            if published is None:
-                await message.reply_text("这条内容尚未发布，请使用 /publish。")
-                return
-        else:
-            if published:
-                await message.reply_text("这条内容已经发布过；如需重发，请回复预览发送 /republish。")
-                return
-            if not self.storage.claim_publish(draft.id):
-                await message.reply_text("这条内容正在发布，或已经发布过。")
+        async with self._user_lock(update.effective_user.id):
+            message = update.effective_message
+            reply = message.reply_to_message
+            if not reply:
+                await message.reply_text(f"请回复你要发布的预览，再发送 {command}。")
                 return
 
-        has_spoiler = spoiler or self.replied_preview_has_spoiler(message, draft)
+            draft = self.storage.find_by_message(message.chat_id, reply.message_id)
+            if draft is None or draft.owner_id != update.effective_user.id:
+                await message.reply_text("这不是可发布的预览。")
+                return
 
-        try:
-            sent, _ = await send_draft(
-                context.bot,
-                self.config.channel_username,
-                draft,
-                silent=True,
-                spoiler=has_spoiler,
-                local_bot_api=bool(self.config.bot_api_base),
-            )
-        except (TelegramError, SendError, httpx.HTTPError) as exc:
-            if not repeat:
-                self.storage.publish_failed(draft.id)
-            LOGGER.warning("Publish failed for draft %s: %s", draft.id, type(exc).__name__)
-            await message.reply_text(
-                "重发失败，原发布记录保留；可以重试 /republish。"
-                if repeat
-                else "发布失败，频道权限或媒体上传可能有问题；没有记录为已发布，可以重试。"
-            )
-            return
+            published = self.storage.published_for_draft(draft, exact=repeat)
+            if repeat:
+                if published is None:
+                    await message.reply_text("这条内容尚未发布，请使用 /publish。")
+                    return
+            else:
+                if published:
+                    await message.reply_text(
+                        "这条内容已经发布过；如需重发，请回复预览发送 /republish。"
+                    )
+                    return
+                if not self.storage.claim_publish(draft.id):
+                    await message.reply_text("这条内容正在发布，或已经发布过。")
+                    return
 
-        channel_ids = [item.message_id for item in sent]
-        if repeat:
-            self.storage.record_republication(draft.id, channel_ids, spoiler=has_spoiler)
-        else:
-            self.storage.publish_succeeded(draft.id, channel_ids)
+            has_spoiler = spoiler or self.replied_preview_has_spoiler(message, draft)
+
+            try:
+                sent, _ = await send_draft(
+                    context.bot,
+                    self.config.channel_username,
+                    draft,
+                    silent=True,
+                    spoiler=has_spoiler,
+                    local_bot_api=bool(self.config.bot_api_base),
+                    http_client=self.media_client,
+                )
+            except (TelegramError, SendError, httpx.HTTPError) as exc:
+                if not repeat:
+                    self.storage.publish_failed(draft.id)
+                LOGGER.warning("Publish failed for draft %s: %s", draft.id, type(exc).__name__)
+                await message.reply_text(
+                    "重发失败，原发布记录保留；可以重试 /republish。"
+                    if repeat
+                    else "发布失败，频道权限或媒体上传可能有问题；没有记录为已发布，可以重试。"
+                )
+                return
+
+            channel_ids = [item.message_id for item in sent]
+            if repeat:
+                self.storage.record_republication(draft.id, channel_ids, spoiler=has_spoiler)
+            else:
+                self.storage.publish_succeeded(draft.id, channel_ids)
 
     async def _preview_status(
         self,
@@ -831,6 +866,7 @@ class FxT2TGBot:
                 draft,
                 spoiler=spoiler,
                 local_bot_api=bool(self.config.bot_api_base),
+                http_client=self.media_client,
             )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
@@ -910,7 +946,7 @@ class FxT2TGBot:
             auth = headers.get("authorization", "")
             token = auth.removeprefix("Bearer ").strip() if auth.startswith("Bearer ") else ""
             if not self.config.ingest_token or not hmac.compare_digest(
-                token, self.config.ingest_token
+                token.encode("utf-8"), self.config.ingest_token.encode("utf-8")
             ):
                 await self._write_http(writer, 401, {"ok": False, "error": "unauthorized"})
                 return
@@ -1060,6 +1096,7 @@ class FxT2TGBot:
                 silent=True,
                 spoiler=spoiler,
                 local_bot_api=bool(self.config.bot_api_base),
+                http_client=self.media_client,
             )
         except (TelegramError, SendError, httpx.HTTPError) as exc:
             self.storage.delete_pending_draft(draft.id)
@@ -1088,6 +1125,7 @@ class FxT2TGBot:
             self._ingest_server = None
         if self._ingest_tasks:
             await asyncio.gather(*tuple(self._ingest_tasks), return_exceptions=True)
+        await self.media_client.aclose()
         await self.fx.close()
         await self.pixiv.close()
         await self.telegraph.close()
@@ -1101,7 +1139,8 @@ def build_application(config: Config) -> Application:
         # Keep PTB's local_mode off: the separate service cannot read our PrivateTmp paths.
         builder = builder.base_url(config.bot_api_base)
     application = (
-        builder.media_write_timeout(180.0)
+        builder.concurrent_updates(MAX_CONCURRENT_UPDATES)
+        .media_write_timeout(180.0)
         .read_timeout(600.0 if config.bot_api_base else 60.0)
         .post_init(service.post_init)
         .post_shutdown(service.post_shutdown)
