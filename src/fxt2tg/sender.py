@@ -31,7 +31,6 @@ from .render import (
 
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 LOCAL_MAX_VIDEO_BYTES = 2_000_000_000
-ALBUM_LIMIT = 10
 RICH_MEDIA_LIMIT = 50
 
 
@@ -128,7 +127,7 @@ async def send_draft(
                     send_kwargs["link_preview_options"] = LinkPreviewOptions(url=preview_url)
                     preview_attached = True
                 else:
-                    send_kwargs["disable_web_page_preview"] = True
+                    send_kwargs["link_preview_options"] = LinkPreviewOptions(is_disabled=True)
                 messages.append(await bot.send_message(**send_kwargs))
             return messages, ()
 
@@ -149,7 +148,7 @@ async def send_draft(
                         chat_id=chat_id,
                         text=chunk,
                         parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
+                        link_preview_options=LinkPreviewOptions(is_disabled=True),
                         disable_notification=silent,
                     )
                 )
@@ -295,62 +294,6 @@ async def _send_media(
     spoiler: bool,
     media_spoilers: tuple[bool, ...] | None = None,
 ) -> list[Message]:
-    if len(media) > ALBUM_LIMIT:
-        messages: list[Message] = []
-        try:
-            for offset in range(0, len(media), ALBUM_LIMIT):
-                batch_paths = paths[offset : offset + ALBUM_LIMIT] if paths is not None else None
-                messages.extend(
-                    await _send_media(
-                        bot,
-                        chat_id,
-                        media[offset : offset + ALBUM_LIMIT],
-                        caption if offset == 0 else "",
-                        batch_paths,
-                        silent=silent,
-                        spoiler=spoiler,
-                        media_spoilers=(
-                            media_spoilers[offset : offset + ALBUM_LIMIT]
-                            if media_spoilers is not None
-                            else None
-                        ),
-                    )
-                )
-        except Exception:
-            for message in reversed(messages):
-                with suppress(Exception):
-                    await bot.delete_message(chat_id=chat_id, message_id=message.message_id)
-            raise
-        return messages
-
-    if len(media) > 1 and any(asset.kind == "animation" for asset in media):
-        messages: list[Message] = []
-        try:
-            for index, asset in enumerate(media):
-                asset_paths = [paths[index]] if paths is not None else None
-                messages.extend(
-                    await _send_media(
-                        bot,
-                        chat_id,
-                        (asset,),
-                        caption if index == 0 else "",
-                        asset_paths,
-                        silent=silent,
-                        spoiler=spoiler,
-                        media_spoilers=(
-                            media_spoilers[index : index + 1]
-                            if media_spoilers is not None
-                            else None
-                        ),
-                    )
-                )
-        except Exception:
-            for message in reversed(messages):
-                with suppress(Exception):
-                    await bot.delete_message(chat_id=chat_id, message_id=message.message_id)
-            raise
-        return messages
-
     with ExitStack() as stack:
         payloads: list[object] = []
         for index, asset in enumerate(media):

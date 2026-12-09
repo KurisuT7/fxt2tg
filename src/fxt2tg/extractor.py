@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Iterable
 from dataclasses import dataclass
 from html import unescape
 from typing import Literal
@@ -45,15 +44,6 @@ class ExtractError(RuntimeError):
 
 class UnsupportedContentError(ExtractError):
     pass
-
-
-def extract_status_id(text: str) -> str | None:
-    matches = [
-        (match.start(), match.group(1))
-        for pattern in (_STATUS_RE, _SHORT_STATUS_RE)
-        if (match := pattern.search(text)) is not None
-    ]
-    return min(matches, key=lambda item: item[0])[1] if matches else None
 
 
 def extract_post_reference(text: str) -> PostReference | None:
@@ -357,10 +347,3 @@ class PixivClient:
         if not isinstance(detail_payload, dict) or not isinstance(pages_payload, dict):
             raise ExtractError("Pixiv returned an invalid response")
         return parse_pixiv_post(artwork_id, detail_payload, pages_payload)
-
-
-def with_file_ids(media: Iterable[MediaAsset], file_ids: Iterable[str]) -> tuple[MediaAsset, ...]:
-    return tuple(
-        MediaAsset(item.kind, item.url, item.width, item.height, file_id, item.referer)
-        for item, file_id in zip(media, file_ids, strict=True)
-    )

@@ -322,6 +322,11 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("字" * 1100, bot.calls[0][1]["text"])
         self.assertIn("作品说明", bot.calls[0][1]["text"])
         self.assertIn("https://www.pixiv.net/artworks/123", bot.calls[0][1]["text"])
+        self.assertNotIn("disable_web_page_preview", bot.calls[0][1])
+        self.assertEqual(
+            bot.calls[0][1]["link_preview_options"],
+            LinkPreviewOptions(is_disabled=True),
+        )
         self.assertEqual(bot.calls[1][1]["media"][0].caption, "")
 
     async def test_combined_text_only_clean_preview_shows_sources_only(self) -> None:
@@ -566,6 +571,11 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         )
         messages, media = await send_draft(bot, 42, text_only)
         self.assertEqual([name for name, _ in bot.calls], ["message"])
+        self.assertNotIn("disable_web_page_preview", bot.calls[0][1])
+        self.assertEqual(
+            bot.calls[0][1]["link_preview_options"],
+            LinkPreviewOptions(is_disabled=True),
+        )
         self.assertEqual(
             bot.calls[0][1]["text"],
             '<a href="https://x.com/a">A</a>:\n\n正文\n\n'
@@ -792,6 +802,66 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             LinkPreviewOptions(url="https://telegra.ph/Example-Article-Title-01-01"),
         )
         self.assertIn("Author commentary", kwargs["text"])
+
+    async def test_multi_chunk_article_draft_disables_preview_on_following_chunks(self) -> None:
+        article = Post(
+            "1000000000000000031",
+            "https://x.com/author/status/1000000000000000031",
+            "Long Article Title\n\n" + ("a" * 4000),
+            "Author",
+            "author",
+            (),
+            article_url="https://telegra.ph/Long-Article-Title-01-01",
+        )
+        bot = FakeBot()
+        await send_draft(bot, 42, Draft(1, 42, article, "text", "pending"))
+
+        self.assertGreaterEqual(len(bot.calls), 2)
+        self.assertTrue(all(name == "message" for name, _ in bot.calls))
+        first_kwargs = bot.calls[0][1]
+        self.assertNotIn("disable_web_page_preview", first_kwargs)
+        self.assertEqual(
+            first_kwargs["link_preview_options"],
+            LinkPreviewOptions(url="https://telegra.ph/Long-Article-Title-01-01"),
+        )
+        for _, kwargs in bot.calls[1:]:
+            self.assertNotIn("disable_web_page_preview", kwargs)
+            self.assertEqual(
+                kwargs["link_preview_options"],
+                LinkPreviewOptions(is_disabled=True),
+            )
+
+    async def test_combined_multiple_articles_disable_link_preview_on_all_chunks(self) -> None:
+        first = Post(
+            "1000000000000000032",
+            "https://x.com/author1/status/1000000000000000032",
+            "First Article\n\nFirst commentary",
+            "Author One",
+            "author1",
+            (),
+            article_url="https://telegra.ph/First-Article-01-01",
+        )
+        second = Post(
+            "1000000000000000033",
+            "https://x.com/author2/status/1000000000000000033",
+            "Second Article\n\nSecond commentary",
+            "Author Two",
+            "author2",
+            (),
+            article_url="https://telegra.ph/Second-Article-01-01",
+        )
+        combined = Draft(1, 42, first, "text", "pending", other_posts=(second,))
+        bot = FakeBot()
+        await send_draft(bot, 42, combined)
+
+        self.assertGreaterEqual(len(bot.calls), 1)
+        for name, kwargs in bot.calls:
+            self.assertEqual(name, "message")
+            self.assertNotIn("disable_web_page_preview", kwargs)
+            self.assertEqual(
+                kwargs["link_preview_options"],
+                LinkPreviewOptions(is_disabled=True),
+            )
 
 
 if __name__ == "__main__":
