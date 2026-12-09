@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import tempfile
 from contextlib import AsyncExitStack, ExitStack, suppress
 from dataclasses import replace
@@ -36,8 +37,10 @@ MAX_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_PHOTO_DIMENSION_SUM = 10_000
 MAX_PHOTO_ASPECT_RATIO = 20
 LOCAL_MAX_VIDEO_BYTES = 2_000_000_000
+DOWNLOAD_WRITE_BUFFER_BYTES = 1024 * 1024
 ALBUM_LIMIT = 10
 RICH_MEDIA_LIMIT = 50
+DOWNLOAD_CONCURRENCY = 6
 
 
 class SendError(RuntimeError):
@@ -97,12 +100,43 @@ async def _stream_to_path(
         declared = response.headers.get("content-length")
         if declared and int(declared) > limit:
             raise _FileTooLargeError(f"Media is larger than the {limit_label} limit")
-        with destination.open("wb") as output:
+        output = await asyncio.to_thread(destination.open, "wb")
+        buffer = bytearray()
+        pending_write: asyncio.Task[int] | None = None
+
+        async def flush(data: bytes) -> None:
+            nonlocal pending_write
+            pending_write = asyncio.create_task(asyncio.to_thread(output.write, data))
+            try:
+                await asyncio.shield(pending_write)
+            finally:
+                if pending_write.done():
+                    pending_write = None
+
+        try:
             async for chunk in response.aiter_bytes():
+                if not chunk:
+                    continue
                 total += len(chunk)
                 if total > limit:
                     raise _FileTooLargeError(f"Media is larger than the {limit_label} limit")
-                output.write(chunk)
+                if not buffer and len(chunk) >= DOWNLOAD_WRITE_BUFFER_BYTES:
+                    await flush(chunk)
+                else:
+                    buffer.extend(chunk)
+                    if len(buffer) >= DOWNLOAD_WRITE_BUFFER_BYTES:
+                        payload = bytes(buffer)
+                        buffer.clear()
+                        await flush(payload)
+            if buffer:
+                payload = bytes(buffer)
+                buffer.clear()
+                await flush(payload)
+        finally:
+            if pending_write is not None:
+                with suppress(Exception):
+                    await pending_write
+            await asyncio.to_thread(output.close)
     return total
 
 
@@ -211,6 +245,7 @@ async def send_draft(
     silent: bool = False,
     spoiler: bool = False,
     local_bot_api: bool = False,
+    http_client: httpx.AsyncClient | None = None,
 ) -> tuple[list[Message], tuple[MediaAsset, ...]]:
     messages: list[Message] = []
     posts = draft.posts
@@ -246,65 +281,109 @@ async def send_draft(
                     send_kwargs["link_preview_options"] = LinkPreviewOptions(url=preview_url)
                     preview_attached = True
                 else:
-                    send_kwargs["disable_web_page_preview"] = True
+                    send_kwargs["link_preview_options"] = LinkPreviewOptions(is_disabled=True)
                 messages.append(await bot.send_message(**send_kwargs))
             return messages, ()
 
-        async with AsyncExitStack() as stack:
-            paths: list[Path | None] | None = None
-            if not all(item.file_id for item in media):
-                client = await stack.enter_async_context(
-                    httpx.AsyncClient(
-                        timeout=httpx.Timeout(90.0),
-                        follow_redirects=True,
-                        headers={"User-Agent": f"FxT2TG/{__version__} (+Telegram bot)"},
+        # Keep native albums to two rows; deeper galleries and GIF mixes use rich messages,
+        # except when any item is a document (which rich messages do not support).
+        slideshow = should_use_slideshow(media)
+        rich = (
+            not any(item.kind == "document" for item in media)
+            and len(media) > 1
+            and (slideshow or any(item.kind == "animation" for item in media))
+        )
+        caption = ""
+        text_before_sent = False
+
+        async def send_text_before() -> None:
+            nonlocal caption, text_before_sent
+            if text_before_sent:
+                return
+            if len(posts) > 1:
+                text_before, caption = combined_media_caption(posts, draft.mode)
+            else:
+                before, caption = media_caption(draft.post, draft.mode)
+                text_before = text_messages(draft.post, include_source=False) if before else []
+            for chunk in text_before:
+                messages.append(
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=chunk,
+                        parse_mode=ParseMode.HTML,
+                        link_preview_options=LinkPreviewOptions(is_disabled=True),
+                        disable_notification=silent,
                     )
                 )
-                temp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="fxt2tg-"))
-                paths = []
-                resolved_media: list[MediaAsset] = []
-                for index, asset in enumerate(media):
-                    if asset.file_id:
-                        resolved_media.append(asset)
-                        paths.append(None)
-                        continue
-                    path = Path(temp_dir) / f"media-{index}{_temporary_suffix(asset)}"
-                    resolved = await _download(client, asset, path, local_bot_api=local_bot_api)
-                    resolved_suffix = _temporary_suffix(resolved)
-                    if resolved_suffix != path.suffix:
-                        renamed = path.with_suffix(resolved_suffix)
-                        path.rename(renamed)
-                        path = renamed
-                    resolved_media.append(resolved)
-                    paths.append(path)
-                media = tuple(resolved_media)
+            text_before_sent = True
 
-            # Keep native albums to two rows; deeper galleries and GIF mixes use rich messages,
-            # except when any item is a document (which rich messages do not support).
-            has_document = any(item.kind == "document" for item in media)
-            slideshow = should_use_slideshow(media)
-            rich = (
-                not has_document
-                and len(media) > 1
-                and (slideshow or any(item.kind == "animation" for item in media))
-            )
-            if not rich:
-                if len(posts) > 1:
-                    text_before, caption = combined_media_caption(posts, draft.mode)
-                else:
-                    before, caption = media_caption(draft.post, draft.mode)
-                    text_before = text_messages(draft.post, include_source=False) if before else []
-                for chunk in text_before:
-                    messages.append(
-                        await bot.send_message(
-                            chat_id=chat_id,
-                            text=chunk,
-                            parse_mode=ParseMode.HTML,
-                            disable_web_page_preview=True,
-                            disable_notification=silent,
+        if not rich:
+            await send_text_before()
+
+        async with AsyncExitStack() as stack:
+            paths: list[Path | None] | None = None
+            uncached = [
+                (index, asset) for index, asset in enumerate(media) if not asset.file_id
+            ]
+            if uncached:
+                client = (
+                    http_client
+                    if http_client is not None
+                    else await stack.enter_async_context(
+                        httpx.AsyncClient(
+                            timeout=httpx.Timeout(90.0),
+                            follow_redirects=True,
+                            headers={"User-Agent": f"FxT2TG/{__version__} (+Telegram bot)"},
                         )
                     )
+                )
+                temp_dir = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="fxt2tg-")
+                stack.push_async_callback(asyncio.to_thread, temp_dir.cleanup)
+                paths = [None] * len(media)
+                resolved_media = list(media)
+                semaphore = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
 
+                async def download_item(index: int, asset: MediaAsset) -> None:
+                    path = Path(temp_dir.name) / f"media-{index}{_temporary_suffix(asset)}"
+                    async with semaphore:
+                        resolved = await _download(
+                            client, asset, path, local_bot_api=local_bot_api
+                        )
+                        resolved_suffix = _temporary_suffix(resolved)
+                        if resolved_suffix != path.suffix:
+                            renamed = path.with_suffix(resolved_suffix)
+                            await asyncio.to_thread(path.rename, renamed)
+                            path = renamed
+                    resolved_media[index] = resolved
+                    paths[index] = path
+
+                tasks = [
+                    asyncio.create_task(download_item(index, asset))
+                    for index, asset in uncached
+                ]
+                try:
+                    done, _ = await asyncio.wait(
+                        tasks, return_when=asyncio.FIRST_EXCEPTION
+                    )
+                    first_exc: BaseException | None = None
+                    for task in done:
+                        if not task.cancelled():
+                            exc = task.exception()
+                            if exc is not None and first_exc is None:
+                                first_exc = exc
+                    if first_exc is not None:
+                        raise first_exc
+                except BaseException:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+                media = tuple(resolved_media)
+
+            if rich and any(item.kind == "document" for item in media):
+                rich = False
+                await send_text_before()
             if rich:
                 file_ids = []
                 for offset in range(0, len(media), RICH_MEDIA_LIMIT):
@@ -377,11 +456,11 @@ async def _send_rich(
         for index, asset in enumerate(media):
             if asset.file_id:
                 value = asset.file_id
-            elif paths is not None and paths[index] is not None:
+            elif paths is not None and (path := paths[index]) is not None:
                 # Uploaded as a separate multipart field and referenced from the block.
                 name = f"media{index}"
-                file = stack.enter_context(paths[index].open("rb"))
-                api_kwargs[name] = InputFile(file, filename=paths[index].name, read_file_handle=False)
+                file = stack.enter_context(path.open("rb"))
+                api_kwargs[name] = InputFile(file, filename=path.name, read_file_handle=False)
                 value = f"attach://{name}"
             else:
                 raise SendError("Media has neither a Telegram file ID nor a local file")
@@ -497,8 +576,8 @@ async def _send_media(
             value: object
             if asset.file_id:
                 value = asset.file_id
-            elif paths is not None and paths[index] is not None:
-                file = stack.enter_context(paths[index].open("rb"))
+            elif paths is not None and (path := paths[index]) is not None:
+                file = stack.enter_context(path.open("rb"))
                 value = InputFile(file, attach=len(media) > 1, read_file_handle=False)
             else:
                 raise SendError("Media has neither a Telegram file ID nor a local file")

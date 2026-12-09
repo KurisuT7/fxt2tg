@@ -12,6 +12,7 @@ EnvironmentFile=/etc/fxt2tg.env
 ExecStart=/opt/fxt2tg/.venv/bin/fxt2tg
 Restart=on-failure
 RestartSec=5
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

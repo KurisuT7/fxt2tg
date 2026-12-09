@@ -1,42 +1,46 @@
+import asyncio
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 
+from fxt2tg import extractor
 from fxt2tg.extractor import (
     ExtractError,
     FxTwitterClient,
+    PixivClient,
     PostReference,
+    UnsupportedContentError,
     extract_post_reference,
-    extract_status_id,
     original_photo_url,
     parse_pixiv_post,
     parse_post,
-    with_file_ids,
 )
 from fxt2tg.models import MediaAsset
 from fxt2tg.storage import Storage
-from fxt2tg.telegraph import TelegraphClient
+from fxt2tg.telegraph import TelegraphClient, parse_article
 
 
 class ExtractorTests(unittest.TestCase):
     def test_extracts_x_and_twitter_status_ids(self) -> None:
         self.assertEqual(
-            extract_status_id("see https://x.com/example/status/1000000000000000001?s=20"),
-            "1000000000000000001",
+            extract_post_reference("see https://x.com/example/status/1000000000000000001?s=20"),
+            PostReference("x", "1000000000000000001"),
         )
         self.assertEqual(
-            extract_status_id("https://mobile.twitter.com/i/status/1234567890123456789"),
-            "1234567890123456789",
+            extract_post_reference("https://mobile.twitter.com/i/status/1234567890123456789"),
+            PostReference("x", "1234567890123456789"),
         )
         self.assertEqual(
-            extract_status_id("https://x.com/i/web/status/1000000000000000002"),
-            "1000000000000000002",
+            extract_post_reference("https://x.com/i/web/status/1000000000000000002"),
+            PostReference("x", "1000000000000000002"),
         )
 
     def test_rejects_non_status_urls(self) -> None:
-        self.assertIsNone(extract_status_id("https://x.com/example"))
+        self.assertIsNone(extract_post_reference("https://x.com/example"))
 
     def test_extracts_pixiv_artwork_urls(self) -> None:
         self.assertEqual(
@@ -54,8 +58,8 @@ class ExtractorTests(unittest.TestCase):
 
     def test_extracts_domainless_shorthand_references(self) -> None:
         self.assertEqual(
-            extract_status_id("@example_bot\nexample_user/status/1000000000000000003"),
-            "1000000000000000003",
+            extract_post_reference("@example_bot\nexample_user/status/1000000000000000003"),
+            PostReference("x", "1000000000000000003"),
         )
         self.assertEqual(
             extract_post_reference("@example_bot s t example_user/status/1000000000000000003"),
@@ -323,12 +327,6 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(post.media[1].fallback_url, "https://i.pximg.net/small-2.jpg")
         self.assertIsNone(post.media[2].fallback_url)
 
-        cached = with_file_ids(post.media, ["f1", "f2", "f3"])
-        self.assertEqual(cached[0].file_id, "f1")
-        self.assertEqual(cached[0].fallback_url, "https://i.pximg.net/regular-1.jpg")
-        self.assertEqual(cached[1].fallback_url, "https://i.pximg.net/small-2.jpg")
-        self.assertIsNone(cached[2].fallback_url)
-
         legacy = MediaAsset.from_dict(
             {
                 "kind": "photo",
@@ -373,6 +371,40 @@ class ExtractorTests(unittest.TestCase):
             },
         }
         post = parse_post(payload, article_url="https://telegra.ph/Example-Article-Title-01-01")
+        self.assertEqual(post.source_url, "https://x.com/author/status/1000000000000000030")
+        self.assertEqual(post.article_url, "https://telegra.ph/Example-Article-Title-01-01")
+        self.assertEqual(post.media, ())
+        self.assertEqual(post.text, "Example Article Title\n\nMy thoughts example.com/ref")
+
+    def test_parse_post_reuses_supplied_parsed_article(self) -> None:
+        status = {
+            "id": "1000000000000000030",
+            "url": "https://twitter.com/author/status/1000000000000000030",
+            "text": "My thoughts http://example.com/ref https://x.com/i/article/99",
+            "raw_text": {"facets": [{"type": "url", "replacement": "http://example.com/ref"}]},
+            "author": {"name": "Author", "screen_name": "author"},
+            "media": {},
+            "article": {
+                "id": "99",
+                "title": "Example Article Title",
+                "created_at": "2026-01-01T00:00:00.000Z",
+                "cover_media": {},
+                "media_entities": [],
+                "content": {
+                    "entityMap": [],
+                    "blocks": [{"type": "unstyled", "text": "Body", "inlineStyleRanges": [], "entityRanges": [], "data": {}}],
+                },
+            },
+        }
+        payload = {"code": 200, "status": status}
+        parsed = parse_article(status)
+        self.assertIsNotNone(parsed)
+        with patch.object(extractor, "parse_article", side_effect=AssertionError("should not re-parse")):
+            post = parse_post(
+                payload,
+                article_url="https://telegra.ph/Example-Article-Title-01-01",
+                article=parsed,
+            )
         self.assertEqual(post.source_url, "https://x.com/author/status/1000000000000000030")
         self.assertEqual(post.article_url, "https://telegra.ph/Example-Article-Title-01-01")
         self.assertEqual(post.media, ())
@@ -428,6 +460,209 @@ class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
                 await fx.close()
                 await telegraph.close()
                 storage.close()
+
+    async def test_fxtwitter_client_parses_article_once_per_request_on_miss_and_hit(self) -> None:
+        fx_payload = {
+            "code": 200,
+            "status": {
+                "id": "1000000000000000030",
+                "url": "https://x.com/author/status/1000000000000000030",
+                "text": "https://x.com/i/article/99",
+                "author": {"name": "Author", "screen_name": "author"},
+                "media": {},
+                "article": {
+                    "id": "99",
+                    "title": "Example Article Title",
+                    "created_at": "2026-01-01T00:00:00.000Z",
+                    "cover_media": {},
+                    "media_entities": [],
+                    "content": {
+                        "entityMap": [],
+                        "blocks": [{"type": "unstyled", "text": "Body", "inlineStyleRanges": [], "entityRanges": [], "data": {}}],
+                    },
+                },
+            },
+        }
+        create_page_calls = 0
+
+        async def fx_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=fx_payload)
+
+        async def tg_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal create_page_calls
+            if request.url.path == "/createAccount":
+                return httpx.Response(200, json={"ok": True, "result": {"access_token": "tok"}})
+            create_page_calls += 1
+            return httpx.Response(200, json={"ok": True, "result": {"url": "https://telegra.ph/Article-01-01"}})
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage = Storage(Path(temp_dir) / "db.sqlite3")
+            telegraph = TelegraphClient(storage, transport=httpx.MockTransport(tg_handler))
+            fx = FxTwitterClient(
+                "https://api.fxtwitter.com",
+                telegraph=telegraph,
+                transport=httpx.MockTransport(fx_handler),
+            )
+            try:
+                with patch.object(extractor, "parse_article", wraps=parse_article) as spy:
+                    first = await fx.get_post("1000000000000000030")
+                    self.assertEqual(spy.call_count, 1)
+                    self.assertEqual(create_page_calls, 1)
+                    self.assertEqual(first.article_url, "https://telegra.ph/Article-01-01")
+                    self.assertEqual(first.text, "Example Article Title")
+
+                    second = await fx.get_post("1000000000000000030")
+                    self.assertEqual(spy.call_count, 2)
+                    self.assertEqual(create_page_calls, 1)
+                    self.assertEqual(second.article_url, "https://telegra.ph/Article-01-01")
+                    self.assertEqual(second.text, "Example Article Title")
+            finally:
+                await fx.close()
+                await telegraph.close()
+                storage.close()
+
+
+class PixivClientTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _detail_payload(*, illust_type: int = 0) -> dict[str, object]:
+        return {
+            "error": False,
+            "body": {
+                "illustType": illust_type,
+                "title": "Artwork Title",
+                "description": "first<br>second",
+                "userName": "Example Artist",
+            },
+        }
+
+    @staticmethod
+    def _pages_payload() -> dict[str, object]:
+        return {
+            "error": False,
+            "body": [
+                {
+                    "urls": {"original": "https://i.pximg.net/original-1.png"},
+                    "width": 2048,
+                    "height": 2720,
+                },
+                {
+                    "urls": {"original": "https://i.pximg.net/original-2.jpg"},
+                    "width": 1200,
+                    "height": 900,
+                },
+            ],
+        }
+
+    async def test_pixiv_client_fetches_detail_and_pages_concurrently(self) -> None:
+        in_flight = 0
+        max_in_flight = 0
+        both_started = asyncio.Event()
+        seen_paths: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, max_in_flight
+            seen_paths.append(request.url.path)
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            if in_flight == 2:
+                both_started.set()
+            try:
+                await asyncio.wait_for(both_started.wait(), timeout=1.0)
+            finally:
+                in_flight -= 1
+
+            if request.url.path == "/ajax/illust/10000001":
+                return httpx.Response(200, json=self._detail_payload())
+            if request.url.path == "/ajax/illust/10000001/pages":
+                return httpx.Response(200, json=self._pages_payload())
+            return httpx.Response(404)
+
+        client = PixivClient(transport=httpx.MockTransport(handler))
+        try:
+            post = await client.get_post("10000001")
+        finally:
+            await client.close()
+
+        self.assertEqual(max_in_flight, 2)
+        self.assertCountEqual(seen_paths, ["/ajax/illust/10000001", "/ajax/illust/10000001/pages"])
+        self.assertEqual(post.status_id, "pixiv:10000001")
+        self.assertEqual(post.source_url, "https://www.pixiv.net/artworks/10000001")
+        self.assertEqual(post.author_name, "Example Artist")
+        self.assertEqual(post.text, "Artwork Title\n\nfirst\nsecond")
+        self.assertEqual(len(post.media), 2)
+
+    async def test_pixiv_client_reduces_latency_with_simulated_rtt(self) -> None:
+        rtt_seconds = 0.1
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(rtt_seconds)
+            if request.url.path == "/ajax/illust/10000001":
+                return httpx.Response(200, json=self._detail_payload())
+            if request.url.path == "/ajax/illust/10000001/pages":
+                return httpx.Response(200, json=self._pages_payload())
+            return httpx.Response(404)
+
+        client = PixivClient(transport=httpx.MockTransport(handler))
+        try:
+            started = time.perf_counter()
+            post = await client.get_post("10000001")
+            elapsed = time.perf_counter() - started
+        finally:
+            await client.close()
+
+        self.assertEqual(post.status_id, "pixiv:10000001")
+        self.assertLess(elapsed, rtt_seconds * 1.7)
+
+    async def test_pixiv_client_raises_extract_error_on_http_and_json_failures(self) -> None:
+        async def status_error_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/pages"):
+                return httpx.Response(503)
+            return httpx.Response(200, json=self._detail_payload())
+
+        async def network_error_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/pages"):
+                raise httpx.ConnectError("connection failed", request=request)
+            return httpx.Response(200, json=self._detail_payload())
+
+        async def invalid_json_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/pages"):
+                return httpx.Response(200, content=b"{not-json")
+            return httpx.Response(200, json=self._detail_payload())
+
+        async def non_dict_json_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/pages"):
+                return httpx.Response(200, json=["unexpected"])
+            return httpx.Response(200, json=self._detail_payload())
+
+        cases = [
+            ("http_status", status_error_handler, "Could not reach Pixiv"),
+            ("network_error", network_error_handler, "Could not reach Pixiv"),
+            ("invalid_json", invalid_json_handler, "Could not reach Pixiv"),
+            ("non_dict_json", non_dict_json_handler, "Pixiv returned an invalid response"),
+        ]
+        for label, handler, expected_message in cases:
+            with self.subTest(case=label):
+                client = PixivClient(transport=httpx.MockTransport(handler))
+                try:
+                    with self.assertRaisesRegex(ExtractError, expected_message):
+                        await client.get_post("10000001")
+                finally:
+                    await client.close()
+
+    async def test_pixiv_client_raises_unsupported_content_error_on_ugoira(self) -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/ajax/illust/10000001":
+                return httpx.Response(200, json=self._detail_payload(illust_type=2))
+            if request.url.path == "/ajax/illust/10000001/pages":
+                return httpx.Response(200, json={"error": False, "body": []})
+            return httpx.Response(404)
+
+        client = PixivClient(transport=httpx.MockTransport(handler))
+        try:
+            with self.assertRaisesRegex(UnsupportedContentError, "ugoira"):
+                await client.get_post("10000001")
+        finally:
+            await client.close()
 
 
 if __name__ == "__main__":
