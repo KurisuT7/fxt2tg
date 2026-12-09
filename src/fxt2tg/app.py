@@ -873,7 +873,7 @@ class FxT2TGBot:
             auth = headers.get("authorization", "")
             token = auth.removeprefix("Bearer ").strip() if auth.startswith("Bearer ") else ""
             if not self.config.ingest_token or not hmac.compare_digest(
-                token, self.config.ingest_token
+                token.encode("utf-8"), self.config.ingest_token.encode("utf-8")
             ):
                 await self._write_http(writer, 401, {"ok": False, "error": "unauthorized"})
                 return
