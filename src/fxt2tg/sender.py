@@ -33,8 +33,8 @@ from .render import (
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 LOCAL_MAX_VIDEO_BYTES = 2_000_000_000
 DOWNLOAD_WRITE_BUFFER_BYTES = 1024 * 1024
-ALBUM_LIMIT = 10
 RICH_MEDIA_LIMIT = 50
+DOWNLOAD_CONCURRENCY = 6
 
 
 class SendError(RuntimeError):
@@ -126,6 +126,7 @@ async def send_draft(
     silent: bool = False,
     spoiler: bool = False,
     local_bot_api: bool = False,
+    http_client: httpx.AsyncClient | None = None,
 ) -> tuple[list[Message], tuple[MediaAsset, ...]]:
     messages: list[Message] = []
     posts = draft.posts
@@ -161,7 +162,7 @@ async def send_draft(
                     send_kwargs["link_preview_options"] = LinkPreviewOptions(url=preview_url)
                     preview_attached = True
                 else:
-                    send_kwargs["disable_web_page_preview"] = True
+                    send_kwargs["link_preview_options"] = LinkPreviewOptions(is_disabled=True)
                 messages.append(await bot.send_message(**send_kwargs))
             return messages, ()
 
@@ -182,28 +183,61 @@ async def send_draft(
                         chat_id=chat_id,
                         text=chunk,
                         parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
+                        link_preview_options=LinkPreviewOptions(is_disabled=True),
                         disable_notification=silent,
                     )
                 )
 
         async with AsyncExitStack() as stack:
-            paths: list[Path] | None = None
-            if not all(item.file_id for item in media):
-                client = await stack.enter_async_context(
-                    httpx.AsyncClient(
-                        timeout=httpx.Timeout(90.0),
-                        follow_redirects=True,
-                        headers={"User-Agent": f"FxT2TG/{__version__} (+Telegram bot)"},
+            paths: list[Path | None] | None = None
+            uncached = [
+                (index, asset) for index, asset in enumerate(media) if not asset.file_id
+            ]
+            if uncached:
+                client = (
+                    http_client
+                    if http_client is not None
+                    else await stack.enter_async_context(
+                        httpx.AsyncClient(
+                            timeout=httpx.Timeout(90.0),
+                            follow_redirects=True,
+                            headers={"User-Agent": f"FxT2TG/{__version__} (+Telegram bot)"},
+                        )
                     )
                 )
                 temp_dir = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="fxt2tg-")
                 stack.push_async_callback(asyncio.to_thread, temp_dir.cleanup)
-                paths = []
-                for index, asset in enumerate(media):
+                paths = [None] * len(media)
+                semaphore = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
+
+                async def download_item(index: int, asset: MediaAsset) -> None:
                     path = Path(temp_dir.name) / f"media-{index}{_temporary_suffix(asset)}"
-                    await _download(client, asset, path, local_bot_api=local_bot_api)
-                    paths.append(path)
+                    async with semaphore:
+                        await _download(client, asset, path, local_bot_api=local_bot_api)
+                    paths[index] = path
+
+                tasks = [
+                    asyncio.create_task(download_item(index, asset))
+                    for index, asset in uncached
+                ]
+                try:
+                    done, _ = await asyncio.wait(
+                        tasks, return_when=asyncio.FIRST_EXCEPTION
+                    )
+                    first_exc: BaseException | None = None
+                    for task in done:
+                        if not task.cancelled():
+                            exc = task.exception()
+                            if exc is not None and first_exc is None:
+                                first_exc = exc
+                    if first_exc is not None:
+                        raise first_exc
+                except BaseException:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
             if rich:
                 file_ids = []
                 for offset in range(0, len(media), RICH_MEDIA_LIMIT):
@@ -263,7 +297,7 @@ async def _send_rich(
     posts: tuple[Post, ...],
     mode: DraftMode,
     media: tuple[MediaAsset, ...],
-    paths: list[Path] | None,
+    paths: list[Path | None] | None,
     *,
     silent: bool,
     media_spoilers: tuple[bool, ...],
@@ -275,11 +309,11 @@ async def _send_rich(
         for index, asset in enumerate(media):
             if asset.file_id:
                 value = asset.file_id
-            elif paths is not None:
+            elif paths is not None and (path := paths[index]) is not None:
                 # Uploaded as a separate multipart field and referenced from the block.
                 name = f"media{index}"
-                file = stack.enter_context(paths[index].open("rb"))
-                api_kwargs[name] = InputFile(file, filename=paths[index].name, read_file_handle=False)
+                file = stack.enter_context(path.open("rb"))
+                api_kwargs[name] = InputFile(file, filename=path.name, read_file_handle=False)
                 value = f"attach://{name}"
             else:
                 raise SendError("Media has neither a Telegram file ID nor a local file")
@@ -323,68 +357,12 @@ async def _send_media(
     chat_id: int | str,
     media: tuple[MediaAsset, ...],
     caption: str,
-    paths: list[Path] | None,
+    paths: list[Path | None] | None,
     *,
     silent: bool,
     spoiler: bool,
     media_spoilers: tuple[bool, ...] | None = None,
 ) -> list[Message]:
-    if len(media) > ALBUM_LIMIT:
-        messages: list[Message] = []
-        try:
-            for offset in range(0, len(media), ALBUM_LIMIT):
-                batch_paths = paths[offset : offset + ALBUM_LIMIT] if paths is not None else None
-                messages.extend(
-                    await _send_media(
-                        bot,
-                        chat_id,
-                        media[offset : offset + ALBUM_LIMIT],
-                        caption if offset == 0 else "",
-                        batch_paths,
-                        silent=silent,
-                        spoiler=spoiler,
-                        media_spoilers=(
-                            media_spoilers[offset : offset + ALBUM_LIMIT]
-                            if media_spoilers is not None
-                            else None
-                        ),
-                    )
-                )
-        except Exception:
-            for message in reversed(messages):
-                with suppress(Exception):
-                    await bot.delete_message(chat_id=chat_id, message_id=message.message_id)
-            raise
-        return messages
-
-    if len(media) > 1 and any(asset.kind == "animation" for asset in media):
-        messages: list[Message] = []
-        try:
-            for index, asset in enumerate(media):
-                asset_paths = [paths[index]] if paths is not None else None
-                messages.extend(
-                    await _send_media(
-                        bot,
-                        chat_id,
-                        (asset,),
-                        caption if index == 0 else "",
-                        asset_paths,
-                        silent=silent,
-                        spoiler=spoiler,
-                        media_spoilers=(
-                            media_spoilers[index : index + 1]
-                            if media_spoilers is not None
-                            else None
-                        ),
-                    )
-                )
-        except Exception:
-            for message in reversed(messages):
-                with suppress(Exception):
-                    await bot.delete_message(chat_id=chat_id, message_id=message.message_id)
-            raise
-        return messages
-
     with ExitStack() as stack:
         payloads: list[object] = []
         for index, asset in enumerate(media):
@@ -392,8 +370,8 @@ async def _send_media(
             value: object
             if asset.file_id:
                 value = asset.file_id
-            elif paths is not None:
-                file = stack.enter_context(paths[index].open("rb"))
+            elif paths is not None and (path := paths[index]) is not None:
+                file = stack.enter_context(path.open("rb"))
                 value = InputFile(file, attach=len(media) > 1, read_file_handle=False)
             else:
                 raise SendError("Media has neither a Telegram file ID nor a local file")
