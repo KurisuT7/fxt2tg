@@ -1053,6 +1053,66 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(canary_hits, [])
         self.assertEqual([name for name, _ in stub_bot.calls], ["message", "message"])
 
+    async def test_download_supports_environment_proxy_while_still_validating_urls(self) -> None:
+        requested_urls: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requested_urls.append(str(request.url))
+            if request.url.path == "/redirect-bad.jpg":
+                return httpx.Response(302, headers={"Location": "http://127.0.0.1:8080/secret"})
+            return httpx.Response(200, content=b"proxied-image")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with (
+                patch(
+                    "fxt2tg.net.getproxies",
+                    return_value={"https": "http://127.0.0.1:7890", "no": "127.0.0.1,localhost"},
+                ),
+                patch("socket.getaddrinfo", side_effect=socket.gaierror("local DNS unavailable")),
+            ):
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(handler), trust_env=True
+                ) as client:
+                    dest = Path(temp_dir) / "ok.jpg"
+                    await _download(
+                        client,
+                        MediaAsset("photo", "https://pbs.twimg.com/media/ok.jpg"),
+                        dest,
+                    )
+                    self.assertEqual(dest.read_bytes(), b"proxied-image")
+
+                    with self.assertRaises(SendError):
+                        await _download(
+                            client,
+                            MediaAsset("photo", "http://127.0.0.1:8080/internal.jpg"),
+                            Path(temp_dir) / "blocked.jpg",
+                        )
+
+                    with self.assertRaises(SendError):
+                        await _download(
+                            client,
+                            MediaAsset("photo", "https://pbs.twimg.com/redirect-bad.jpg"),
+                            Path(temp_dir) / "blocked-redirect.jpg",
+                        )
+
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(handler), trust_env=False
+                ) as direct_client:
+                    with self.assertRaises(SendError):
+                        await _download(
+                            direct_client,
+                            MediaAsset("photo", "https://pbs.twimg.com/media/ok.jpg"),
+                            Path(temp_dir) / "direct-fails.jpg",
+                        )
+
+        self.assertEqual(
+            requested_urls,
+            [
+                "https://pbs.twimg.com/media/ok.jpg",
+                "https://pbs.twimg.com/redirect-bad.jpg",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,6 @@ from html import escape
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
-import httpcore
 import httpx
 from telegram import (
     Bot,
@@ -23,9 +22,9 @@ from .models import Draft, DraftMode, MediaAsset, Post
 from .net import (
     MAX_MEDIA_REDIRECTS,
     MediaURLError,
-    SafeAsyncNetworkBackend,
     resolve_public_ips,
     url_origin,
+    uses_environment_proxy,
     validate_media_url,
 )
 from .render import (
@@ -65,18 +64,6 @@ def _message_file_id(message: Message) -> str:
     raise SendError("Telegram did not return a reusable media file ID")
 
 
-def _install_safe_media_backend(client: httpx.AsyncClient) -> None:
-    transport = getattr(client, "_transport", None)
-    if not isinstance(transport, httpx.AsyncHTTPTransport):
-        return
-    pool = getattr(transport, "_pool", None)
-    if not isinstance(pool, httpcore.AsyncConnectionPool):
-        return
-    backend = getattr(pool, "_network_backend", None)
-    if backend is not None and not isinstance(backend, SafeAsyncNetworkBackend):
-        pool._network_backend = SafeAsyncNetworkBackend(backend)
-
-
 async def _download(
     client: httpx.AsyncClient,
     asset: MediaAsset,
@@ -97,51 +84,49 @@ async def _download(
     for hop in range(MAX_MEDIA_REDIRECTS + 1):
         try:
             parsed = validate_media_url(current_url)
-            await resolve_public_ips(parsed.hostname or "", parsed.port or 443)
+            if not (client.trust_env and uses_environment_proxy(parsed)):
+                await resolve_public_ips(parsed.hostname or "", parsed.port or 443)
         except MediaURLError as exc:
             raise SendError(str(exc)) from exc
 
-        try:
-            async with client.stream(
-                "GET",
-                current_url,
-                headers=headers or None,
-                follow_redirects=False,
-            ) as response:
-                if response.is_redirect:
-                    if hop >= MAX_MEDIA_REDIRECTS:
-                        raise SendError("Media download exceeded maximum redirects")
-                    location = response.headers.get("location")
-                    if not location:
-                        raise SendError("Unsupported media redirect")
-                    next_url = urljoin(current_url, location)
-                    try:
-                        next_parsed = validate_media_url(next_url)
-                    except MediaURLError as exc:
-                        raise SendError(str(exc)) from exc
-                    if url_origin(next_parsed) != url_origin(parsed):
-                        headers.pop("Referer", None)
-                    current_url = next_url
-                    continue
+        async with client.stream(
+            "GET",
+            current_url,
+            headers=headers or None,
+            follow_redirects=False,
+        ) as response:
+            if response.is_redirect:
+                if hop >= MAX_MEDIA_REDIRECTS:
+                    raise SendError("Media download exceeded maximum redirects")
+                location = response.headers.get("location")
+                if not location:
+                    raise SendError("Unsupported media redirect")
+                next_url = urljoin(current_url, location)
+                try:
+                    next_parsed = validate_media_url(next_url)
+                except MediaURLError as exc:
+                    raise SendError(str(exc)) from exc
+                if url_origin(next_parsed) != url_origin(parsed):
+                    headers.pop("Referer", None)
+                current_url = next_url
+                continue
 
-                response.raise_for_status()
-                declared = response.headers.get("content-length")
-                if declared:
-                    try:
-                        if int(declared) > limit:
-                            raise SendError(f"Media is larger than the {limit_label} limit")
-                    except ValueError:
-                        pass
-                total = 0
-                with destination.open("wb") as output:
-                    async for chunk in response.aiter_bytes():
-                        total += len(chunk)
-                        if total > limit:
-                            raise SendError(f"Media is larger than the {limit_label} limit")
-                        output.write(chunk)
-                return
-        except MediaURLError as exc:
-            raise SendError(str(exc)) from exc
+            response.raise_for_status()
+            declared = response.headers.get("content-length")
+            if declared:
+                try:
+                    if int(declared) > limit:
+                        raise SendError(f"Media is larger than the {limit_label} limit")
+                except ValueError:
+                    pass
+            total = 0
+            with destination.open("wb") as output:
+                async for chunk in response.aiter_bytes():
+                    total += len(chunk)
+                    if total > limit:
+                        raise SendError(f"Media is larger than the {limit_label} limit")
+                    output.write(chunk)
+            return
 
 
 async def send_draft(
@@ -223,7 +208,6 @@ async def send_draft(
                         headers={"User-Agent": f"FxT2TG/{__version__} (+Telegram bot)"},
                     )
                 )
-                _install_safe_media_backend(client)
                 temp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="fxt2tg-"))
                 paths = []
                 for index, asset in enumerate(media):

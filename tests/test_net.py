@@ -2,65 +2,16 @@ import ipaddress
 import socket
 import unittest
 from unittest.mock import patch
-
-import httpcore
+from urllib.parse import urlsplit
 
 from fxt2tg.net import (
     ALLOWED_MEDIA_HOSTS,
     MediaURLError,
-    SafeAsyncNetworkBackend,
     is_public_ip,
     resolve_public_ips,
+    uses_environment_proxy,
     validate_media_url,
 )
-
-
-class _FakeStream(httpcore.AsyncNetworkStream):
-    def __init__(self, peername: tuple[str, int] | None = None) -> None:
-        self._peername = peername
-        self.closed = False
-
-    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
-        return b""
-
-    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
-        return None
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-    async def start_tls(self, *args, **kwargs):
-        return self
-
-    def get_extra_info(self, info: str):
-        if info == "peername":
-            return self._peername
-        return None
-
-
-class _RecordingBackend(httpcore.AsyncNetworkBackend):
-    def __init__(self, peername: tuple[str, int] | None = None) -> None:
-        self.calls: list[tuple[str, int]] = []
-        self._peername = peername
-        self.last_stream: _FakeStream | None = None
-
-    async def connect_tcp(
-        self,
-        host: str,
-        port: int,
-        timeout: float | None = None,
-        local_address: str | None = None,
-        socket_options=None,
-    ) -> httpcore.AsyncNetworkStream:
-        self.calls.append((host, port))
-        self.last_stream = _FakeStream(peername=self._peername or (host, port))
-        return self.last_stream
-
-    async def connect_unix_socket(self, path: str, timeout=None, socket_options=None):
-        raise AssertionError("unix sockets must never be called")
-
-    async def sleep(self, seconds: float) -> None:
-        return None
 
 
 class NetValidationTests(unittest.IsolatedAsyncioTestCase):
@@ -149,34 +100,54 @@ class NetValidationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(MediaURLError):
                 await resolve_public_ips("pbs.twimg.com", 443)
 
-    async def test_safe_network_backend_connects_to_validated_ip_and_blocks_rebinding(self) -> None:
-        inner = _RecordingBackend()
-        safe = SafeAsyncNetworkBackend(inner)
-        public_records = [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
-        ]
-        with patch("socket.getaddrinfo", return_value=public_records):
-            await safe.connect_tcp("pbs.twimg.com", 443)
-        self.assertEqual(inner.calls, [("93.184.216.34", 443)])
+    def test_uses_environment_proxy_respects_scheme_and_no_proxy(self) -> None:
+        parsed = urlsplit("https://pbs.twimg.com/media/a.jpg")
 
-        inner_blocked = _RecordingBackend()
-        safe_blocked = SafeAsyncNetworkBackend(inner_blocked)
-        rebound_records = [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443)),
-        ]
-        with patch("socket.getaddrinfo", return_value=rebound_records):
-            with self.assertRaises(MediaURLError) as ctx:
-                await safe_blocked.connect_tcp("pbs.twimg.com", 443)
-        self.assertEqual(inner_blocked.calls, [])
-        self.assertNotIn("169.254.169.254", str(ctx.exception))
+        with patch("fxt2tg.net.getproxies", return_value={}):
+            self.assertFalse(uses_environment_proxy(parsed))
 
-        inner_bad_peer = _RecordingBackend(peername=("127.0.0.1", 443))
-        safe_bad_peer = SafeAsyncNetworkBackend(inner_bad_peer)
-        with patch("socket.getaddrinfo", return_value=public_records):
-            with self.assertRaises(MediaURLError):
-                await safe_bad_peer.connect_tcp("pbs.twimg.com", 443)
-        self.assertIsNotNone(inner_bad_peer.last_stream)
-        self.assertTrue(inner_bad_peer.last_stream.closed)
+        with patch("fxt2tg.net.getproxies", return_value={"http": "http://127.0.0.1:7890"}):
+            self.assertFalse(uses_environment_proxy(parsed))
+
+        with patch(
+            "fxt2tg.net.getproxies",
+            return_value={"https": "http://127.0.0.1:7890", "no": "127.0.0.1,localhost"},
+        ):
+            self.assertTrue(uses_environment_proxy(parsed))
+
+        with patch(
+            "fxt2tg.net.getproxies",
+            return_value={"all": "socks5://127.0.0.1:1080"},
+        ):
+            self.assertTrue(uses_environment_proxy(parsed))
+
+        for no_proxy in (
+            "*",
+            "pbs.twimg.com",
+            ".twimg.com",
+            "twimg.com",
+            "https://pbs.twimg.com",
+            "all://twimg.com",
+            "pbs.twimg.com:443",
+        ):
+            with self.subTest(no_proxy=no_proxy):
+                with patch(
+                    "fxt2tg.net.getproxies",
+                    return_value={"https": "http://127.0.0.1:7890", "no": no_proxy},
+                ):
+                    self.assertFalse(uses_environment_proxy(parsed))
+
+        for non_matching_no_proxy in (
+            "not-twimg.com",
+            "http://pbs.twimg.com",
+            "pbs.twimg.com:8443",
+        ):
+            with self.subTest(no_proxy=non_matching_no_proxy):
+                with patch(
+                    "fxt2tg.net.getproxies",
+                    return_value={"https": "http://127.0.0.1:7890", "no": non_matching_no_proxy},
+                ):
+                    self.assertTrue(uses_environment_proxy(parsed))
 
 
 if __name__ == "__main__":

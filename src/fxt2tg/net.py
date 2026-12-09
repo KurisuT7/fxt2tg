@@ -3,10 +3,8 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
-import typing
 from urllib.parse import SplitResult, urlsplit
-
-import httpcore
+from urllib.request import getproxies
 
 X_MEDIA_HOSTS = frozenset({"pbs.twimg.com", "video.twimg.com"})
 PIXIV_MEDIA_HOSTS = frozenset({"i.pximg.net"})
@@ -81,6 +79,62 @@ def url_origin(parsed: SplitResult) -> tuple[str, str, int]:
     )
 
 
+def _host_matches_no_proxy(hostname: str, entry_host: str) -> bool:
+    if not entry_host:
+        return False
+    if entry_host.startswith("."):
+        return hostname.endswith(entry_host)
+    return hostname == entry_host or hostname.endswith(f".{entry_host}")
+
+
+def uses_environment_proxy(parsed: SplitResult) -> bool:
+    """Return True when environment proxy settings apply to the parsed URL."""
+    scheme = parsed.scheme.lower()
+    proxies = getproxies()
+    if not (proxies.get(scheme) or proxies.get("all")):
+        return False
+
+    hostname = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+
+    no_proxy = proxies.get("no", "")
+    for raw_entry in no_proxy.split(","):
+        entry = raw_entry.strip().lower()
+        if not entry:
+            continue
+        if entry == "*":
+            return False
+
+        if "://" in entry:
+            entry_parsed = urlsplit(entry)
+            if entry_parsed.scheme not in (scheme, "all"):
+                continue
+            try:
+                entry_port = entry_parsed.port
+            except ValueError:
+                continue
+            if entry_port is not None and entry_port != port:
+                continue
+            entry_host = (entry_parsed.hostname or "").lower()
+            if _host_matches_no_proxy(hostname, entry_host):
+                return False
+            continue
+
+        entry_host = entry
+        entry_port: int | None = None
+        if ":" in entry and not entry.startswith("["):
+            host_part, _, port_part = entry.rpartition(":")
+            if port_part.isdigit():
+                entry_host = host_part
+                entry_port = int(port_part)
+        if entry_port is not None and entry_port != port:
+            continue
+        if _host_matches_no_proxy(hostname, entry_host):
+            return False
+
+    return True
+
+
 async def resolve_public_ips(hostname: str, port: int = 443) -> tuple[str, ...]:
     loop = asyncio.get_running_loop()
     try:
@@ -108,65 +162,3 @@ async def resolve_public_ips(hostname: str, port: int = 443) -> tuple[str, ...]:
     if not resolved:
         raise MediaURLError("Media host could not be resolved")
     return tuple(resolved)
-
-
-class SafeAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
-    """Network backend that validates resolved IPs and connects directly to them."""
-
-    def __init__(self, backend: httpcore.AsyncNetworkBackend) -> None:
-        self._backend = backend
-
-    async def connect_tcp(
-        self,
-        host: str,
-        port: int,
-        timeout: float | None = None,
-        local_address: str | None = None,
-        socket_options: typing.Iterable[typing.Any] | None = None,
-    ) -> httpcore.AsyncNetworkStream:
-        if _is_ip_literal(host):
-            if not is_public_ip(ipaddress.ip_address(host)):
-                raise MediaURLError("Media host is not allowed")
-            target_ips: tuple[str, ...] = (host,)
-        else:
-            target_ips = await resolve_public_ips(host, port)
-
-        last_error: Exception | None = None
-        for ip in target_ips:
-            try:
-                stream = await self._backend.connect_tcp(
-                    host=ip,
-                    port=port,
-                    timeout=timeout,
-                    local_address=local_address,
-                    socket_options=socket_options,
-                )
-            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
-                last_error = exc
-                continue
-
-            peername = stream.get_extra_info("peername")
-            if isinstance(peername, tuple) and peername:
-                try:
-                    peer_ip = ipaddress.ip_address(str(peername[0]))
-                except ValueError:
-                    await stream.aclose()
-                    raise MediaURLError("Media host is not allowed") from None
-                if not is_public_ip(peer_ip):
-                    await stream.aclose()
-                    raise MediaURLError("Media host is not allowed")
-            return stream
-
-        assert last_error is not None
-        raise last_error
-
-    async def connect_unix_socket(
-        self,
-        path: str,
-        timeout: float | None = None,
-        socket_options: typing.Iterable[typing.Any] | None = None,
-    ) -> httpcore.AsyncNetworkStream:
-        raise MediaURLError("Unsupported media URL")
-
-    async def sleep(self, seconds: float) -> None:
-        await self._backend.sleep(seconds)
