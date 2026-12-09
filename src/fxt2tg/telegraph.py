@@ -597,8 +597,8 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
     )
 
 
-def _encoded_size(nodes: list[dict[str, Any]]) -> int:
-    return len(json.dumps(nodes, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+def _encoded_size_node(node: dict[str, Any]) -> int:
+    return len(json.dumps(node, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
 def _continuation_nodes(next_url: str, label: str) -> list[dict[str, Any]]:
@@ -612,21 +612,28 @@ def _continuation_nodes(next_url: str, label: str) -> list[dict[str, Any]]:
 
 
 def _split_nodes(nodes: list[dict[str, Any]], max_bytes: int = _SAFE_CONTENT_BYTES) -> list[list[dict[str, Any]]]:
-    if _encoded_size(nodes) <= max_bytes:
-        return [nodes]
-
     footer_reserve = 384
     limit = max(1024, max_bytes - footer_reserve)
     chunks: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
+    current_bytes = 2
+    total_bytes = 2
 
-    for node in nodes:
-        candidate = [*current, node]
-        if current and _encoded_size(candidate) > limit:
+    for i, node in enumerate(nodes):
+        node_bytes = _encoded_size_node(node)
+        total_bytes += node_bytes if i == 0 else 1 + node_bytes
+
+        candidate_bytes = 2 + node_bytes if not current else current_bytes + 1 + node_bytes
+        if current and candidate_bytes > limit:
             chunks.append(current)
             current = [node]
+            current_bytes = 2 + node_bytes
         else:
-            current = candidate
+            current.append(node)
+            current_bytes = candidate_bytes
+
+    if total_bytes <= max_bytes:
+        return [nodes]
     if current:
         chunks.append(current)
     return chunks

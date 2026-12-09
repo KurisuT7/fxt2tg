@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import asyncio
 import re
-from collections.abc import Iterable
 from dataclasses import dataclass
 from html import unescape
 from typing import Literal
@@ -11,7 +11,7 @@ import httpx
 
 from . import __version__
 from .models import MediaAsset, Post
-from .telegraph import TelegraphClient, TelegraphError, parse_article
+from .telegraph import ParsedArticle, TelegraphClient, TelegraphError, parse_article
 
 _STATUS_RE = re.compile(
     r"https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/(?:i/web/|[^\s/?#]+/)?status/(\d{2,20})(?:[^\s]*)?",
@@ -44,15 +44,6 @@ class ExtractError(RuntimeError):
 
 class UnsupportedContentError(ExtractError):
     pass
-
-
-def extract_status_id(text: str) -> str | None:
-    matches = [
-        (match.start(), match.group(1))
-        for pattern in (_STATUS_RE, _SHORT_STATUS_RE)
-        if (match := pattern.search(text)) is not None
-    ]
-    return min(matches, key=lambda item: item[0])[1] if matches else None
 
 
 def extract_post_reference(text: str) -> PostReference | None:
@@ -135,7 +126,12 @@ def _typed_links(text: str, raw_text: object) -> str:
     return text
 
 
-def parse_post(payload: dict[str, object], *, article_url: str | None = None) -> Post:
+def parse_post(
+    payload: dict[str, object],
+    *,
+    article_url: str | None = None,
+    article: ParsedArticle | None = None,
+) -> Post:
     code = payload.get("code")
     status = payload.get("status")
     if code != 200 or not isinstance(status, dict):
@@ -147,19 +143,20 @@ def parse_post(payload: dict[str, object], *, article_url: str | None = None) ->
         raise ExtractError("FxTwitter returned an incomplete post")
 
     author = status.get("author") if isinstance(status.get("author"), dict) else {}
-    article = parse_article(status)
-    if article is not None and article_url:
-        extra = _typed_links(article.extra_text, status.get("raw_text")).strip()
-        text = f"{article.title}\n\n{extra}" if extra else article.title
-        return Post(
-            status_id=status_id,
-            source_url=source_url.replace("https://twitter.com/", "https://x.com/"),
-            text=text,
-            author_name=str(author.get("name") or "").strip(),
-            author_handle=str(author.get("screen_name") or "").strip(),
-            media=(),
-            article_url=article_url,
-        )
+    if article_url:
+        parsed_article = article if article is not None else parse_article(status)
+        if parsed_article is not None:
+            extra = _typed_links(parsed_article.extra_text, status.get("raw_text")).strip()
+            text = f"{parsed_article.title}\n\n{extra}" if extra else parsed_article.title
+            return Post(
+                status_id=status_id,
+                source_url=source_url.replace("https://twitter.com/", "https://x.com/"),
+                text=text,
+                author_name=str(author.get("name") or "").strip(),
+                author_handle=str(author.get("screen_name") or "").strip(),
+                media=(),
+                article_url=article_url,
+            )
 
     media_container = status.get("media") if isinstance(status.get("media"), dict) else {}
     all_media = media_container.get("all") if isinstance(media_container, dict) else None
@@ -302,6 +299,7 @@ class FxTwitterClient:
             raise ExtractError("FxTwitter returned an invalid response")
 
         article_url: str | None = None
+        article: ParsedArticle | None = None
         status = payload.get("status")
         if payload.get("code") == 200 and isinstance(status, dict) and self._telegraph is not None:
             article = parse_article(status)
@@ -310,15 +308,21 @@ class FxTwitterClient:
                     article_url = await self._telegraph.publish_article(article)
                 except TelegraphError as exc:
                     raise ExtractError("Could not publish article to Telegraph") from exc
-        return parse_post(payload, article_url=article_url)
+        return parse_post(payload, article_url=article_url, article=article)
 
 
 class PixivClient:
-    def __init__(self, *, timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        *,
+        timeout: float = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self._client = httpx.AsyncClient(
             base_url="https://www.pixiv.net",
             timeout=httpx.Timeout(timeout),
             follow_redirects=True,
+            transport=transport,
             headers={
                 "User-Agent": f"FxT2TG/{__version__} (+Telegram bot)",
                 "Referer": "https://www.pixiv.net/",
@@ -330,8 +334,10 @@ class PixivClient:
 
     async def get_post(self, artwork_id: str) -> Post:
         try:
-            detail_response = await self._client.get(f"/ajax/illust/{artwork_id}")
-            pages_response = await self._client.get(f"/ajax/illust/{artwork_id}/pages")
+            detail_response, pages_response = await asyncio.gather(
+                self._client.get(f"/ajax/illust/{artwork_id}"),
+                self._client.get(f"/ajax/illust/{artwork_id}/pages"),
+            )
             detail_response.raise_for_status()
             pages_response.raise_for_status()
             detail_payload = detail_response.json()
@@ -341,10 +347,3 @@ class PixivClient:
         if not isinstance(detail_payload, dict) or not isinstance(pages_payload, dict):
             raise ExtractError("Pixiv returned an invalid response")
         return parse_pixiv_post(artwork_id, detail_payload, pages_payload)
-
-
-def with_file_ids(media: Iterable[MediaAsset], file_ids: Iterable[str]) -> tuple[MediaAsset, ...]:
-    return tuple(
-        MediaAsset(item.kind, item.url, item.width, item.height, file_id, item.referer)
-        for item, file_id in zip(media, file_ids, strict=True)
-    )
