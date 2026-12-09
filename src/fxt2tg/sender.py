@@ -32,7 +32,7 @@ from .render import (
 
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 LOCAL_MAX_VIDEO_BYTES = 2_000_000_000
-ALBUM_LIMIT = 10
+DOWNLOAD_WRITE_BUFFER_BYTES = 1024 * 1024
 RICH_MEDIA_LIMIT = 50
 DOWNLOAD_CONCURRENCY = 6
 
@@ -79,12 +79,43 @@ async def _download(
         declared = response.headers.get("content-length")
         if declared and int(declared) > limit:
             raise SendError(f"Media is larger than the {limit_label} limit")
-        with destination.open("wb") as output:
+        output = await asyncio.to_thread(destination.open, "wb")
+        buffer = bytearray()
+        pending_write: asyncio.Task[int] | None = None
+
+        async def flush(data: bytes) -> None:
+            nonlocal pending_write
+            pending_write = asyncio.create_task(asyncio.to_thread(output.write, data))
+            try:
+                await asyncio.shield(pending_write)
+            finally:
+                if pending_write.done():
+                    pending_write = None
+
+        try:
             async for chunk in response.aiter_bytes():
+                if not chunk:
+                    continue
                 total += len(chunk)
                 if total > limit:
                     raise SendError(f"Media is larger than the {limit_label} limit")
-                output.write(chunk)
+                if not buffer and len(chunk) >= DOWNLOAD_WRITE_BUFFER_BYTES:
+                    await flush(chunk)
+                else:
+                    buffer.extend(chunk)
+                    if len(buffer) >= DOWNLOAD_WRITE_BUFFER_BYTES:
+                        payload = bytes(buffer)
+                        buffer.clear()
+                        await flush(payload)
+            if buffer:
+                payload = bytes(buffer)
+                buffer.clear()
+                await flush(payload)
+        finally:
+            if pending_write is not None:
+                with suppress(Exception):
+                    await pending_write
+            await asyncio.to_thread(output.close)
 
 
 async def send_draft(
@@ -131,7 +162,7 @@ async def send_draft(
                     send_kwargs["link_preview_options"] = LinkPreviewOptions(url=preview_url)
                     preview_attached = True
                 else:
-                    send_kwargs["disable_web_page_preview"] = True
+                    send_kwargs["link_preview_options"] = LinkPreviewOptions(is_disabled=True)
                 messages.append(await bot.send_message(**send_kwargs))
             return messages, ()
 
@@ -152,7 +183,7 @@ async def send_draft(
                         chat_id=chat_id,
                         text=chunk,
                         parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
+                        link_preview_options=LinkPreviewOptions(is_disabled=True),
                         disable_notification=silent,
                     )
                 )
@@ -174,12 +205,13 @@ async def send_draft(
                         )
                     )
                 )
-                temp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="fxt2tg-"))
+                temp_dir = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="fxt2tg-")
+                stack.push_async_callback(asyncio.to_thread, temp_dir.cleanup)
                 paths = [None] * len(media)
                 semaphore = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
 
                 async def download_item(index: int, asset: MediaAsset) -> None:
-                    path = Path(temp_dir) / f"media-{index}{_temporary_suffix(asset)}"
+                    path = Path(temp_dir.name) / f"media-{index}{_temporary_suffix(asset)}"
                     async with semaphore:
                         await _download(client, asset, path, local_bot_api=local_bot_api)
                     paths[index] = path
@@ -331,62 +363,6 @@ async def _send_media(
     spoiler: bool,
     media_spoilers: tuple[bool, ...] | None = None,
 ) -> list[Message]:
-    if len(media) > ALBUM_LIMIT:
-        messages: list[Message] = []
-        try:
-            for offset in range(0, len(media), ALBUM_LIMIT):
-                batch_paths = paths[offset : offset + ALBUM_LIMIT] if paths is not None else None
-                messages.extend(
-                    await _send_media(
-                        bot,
-                        chat_id,
-                        media[offset : offset + ALBUM_LIMIT],
-                        caption if offset == 0 else "",
-                        batch_paths,
-                        silent=silent,
-                        spoiler=spoiler,
-                        media_spoilers=(
-                            media_spoilers[offset : offset + ALBUM_LIMIT]
-                            if media_spoilers is not None
-                            else None
-                        ),
-                    )
-                )
-        except Exception:
-            for message in reversed(messages):
-                with suppress(Exception):
-                    await bot.delete_message(chat_id=chat_id, message_id=message.message_id)
-            raise
-        return messages
-
-    if len(media) > 1 and any(asset.kind == "animation" for asset in media):
-        messages: list[Message] = []
-        try:
-            for index, asset in enumerate(media):
-                asset_paths = [paths[index]] if paths is not None else None
-                messages.extend(
-                    await _send_media(
-                        bot,
-                        chat_id,
-                        (asset,),
-                        caption if index == 0 else "",
-                        asset_paths,
-                        silent=silent,
-                        spoiler=spoiler,
-                        media_spoilers=(
-                            media_spoilers[index : index + 1]
-                            if media_spoilers is not None
-                            else None
-                        ),
-                    )
-                )
-        except Exception:
-            for message in reversed(messages):
-                with suppress(Exception):
-                    await bot.delete_message(chat_id=chat_id, message_id=message.message_id)
-            raise
-        return messages
-
     with ExitStack() as stack:
         payloads: list[object] = []
         for index, asset in enumerate(media):
