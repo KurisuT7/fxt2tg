@@ -68,6 +68,8 @@ from .telegraph import TelegraphClient
 
 LOGGER = logging.getLogger("fxt2tg")
 MAX_CONCURRENT_UPDATES = 16
+MAX_CONCURRENT_INGEST = 4
+MAX_PENDING_INGEST = 64
 MAX_PREVIEW_LINKS = 5
 
 
@@ -157,6 +159,7 @@ class FxT2TGBot:
         )
         self._ingest_server: asyncio.AbstractServer | None = None
         self._ingest_tasks: set[asyncio.Task[None]] = set()
+        self._ingest_semaphore = asyncio.Semaphore(MAX_CONCURRENT_INGEST)
         self._user_locks: dict[int, tuple[asyncio.Lock, int]] = {}
 
     @asynccontextmanager
@@ -1004,6 +1007,9 @@ class FxT2TGBot:
             if not references:
                 await self._write_http(writer, 400, {"ok": False, "error": "invalid_link"})
                 return
+            if len(self._ingest_tasks) >= MAX_PENDING_INGEST:
+                await self._write_http(writer, 429, {"ok": False, "error": "too_many_requests"})
+                return
 
             selected = references[:MAX_PREVIEW_LINKS]
             skipped = len(references) - len(selected)
@@ -1070,6 +1076,7 @@ class FxT2TGBot:
             401: "Unauthorized",
             404: "Not Found",
             413: "Payload Too Large",
+            429: "Too Many Requests",
         }
         body = json.dumps(payload).encode("utf-8")
         head = (
@@ -1113,65 +1120,66 @@ class FxT2TGBot:
         mode: DraftMode = "clean",
         spoiler: bool = False,
     ) -> None:
-        owner_id = self.config.owner_id
-        try:
-            client = self.fx if reference.provider == "x" else self.pixiv
-            post = await client.get_post(reference.post_id)
-        except UnsupportedContentError:
+        async with self._ingest_semaphore:
+            owner_id = self.config.owner_id
             try:
-                await bot.send_message(
-                    owner_id, "暂不支持 Pixiv 动图（ugoira）。", disable_notification=True
+                client = self.fx if reference.provider == "x" else self.pixiv
+                post = await client.get_post(reference.post_id)
+            except UnsupportedContentError:
+                try:
+                    await bot.send_message(
+                        owner_id, "暂不支持 Pixiv 动图（ugoira）。", disable_notification=True
+                    )
+                except TelegramError:
+                    pass
+                return
+            except ExtractError as exc:
+                LOGGER.info(
+                    "Ingest extraction failed for %s:%s: %s",
+                    reference.provider,
+                    reference.post_id,
+                    exc,
                 )
-            except TelegramError:
-                pass
-            return
-        except ExtractError as exc:
-            LOGGER.info(
-                "Ingest extraction failed for %s:%s: %s",
-                reference.provider,
-                reference.post_id,
-                exc,
-            )
-            try:
-                await bot.send_message(
-                    owner_id,
-                    f"无法读取这条内容（{reference.provider}:{reference.post_id}）。",
-                    disable_notification=True,
-                )
-            except TelegramError:
-                pass
-            return
+                try:
+                    await bot.send_message(
+                        owner_id,
+                        f"无法读取这条内容（{reference.provider}:{reference.post_id}）。",
+                        disable_notification=True,
+                    )
+                except TelegramError:
+                    pass
+                return
 
-        draft = self.storage.create_draft(owner_id, post, mode)
-        try:
-            sent, cached_media = await send_draft(
-                bot,
-                owner_id,
-                draft,
-                silent=True,
-                spoiler=spoiler,
-                local_bot_api=bool(self.config.bot_api_base),
-                http_client=self.media_client,
-            )
-        except (TelegramError, SendError, httpx.HTTPError) as exc:
-            self.storage.delete_pending_draft(draft.id)
-            LOGGER.warning("Ingest preview failed for draft %s: %s", draft.id, type(exc).__name__)
+            draft = self.storage.create_draft(owner_id, post, mode)
             try:
-                await bot.send_message(
+                sent, cached_media = await send_draft(
+                    bot,
                     owner_id,
-                    "预览生成失败，媒体下载或 Telegram 上传没有成功。",
-                    disable_notification=True,
+                    draft,
+                    silent=True,
+                    spoiler=spoiler,
+                    local_bot_api=bool(self.config.bot_api_base),
+                    http_client=self.media_client,
                 )
-            except TelegramError:
-                pass
-            return
-        draft = self.storage.update_media(draft.id, cached_media)
-        self.storage.map_messages(
-            draft.id,
-            owner_id,
-            [item.message_id for item in sent],
-            spoiler=spoiler,
-        )
+            except (TelegramError, SendError, httpx.HTTPError) as exc:
+                self.storage.delete_pending_draft(draft.id)
+                LOGGER.warning("Ingest preview failed for draft %s: %s", draft.id, type(exc).__name__)
+                try:
+                    await bot.send_message(
+                        owner_id,
+                        "预览生成失败，媒体下载或 Telegram 上传没有成功。",
+                        disable_notification=True,
+                    )
+                except TelegramError:
+                    pass
+                return
+            draft = self.storage.update_media(draft.id, cached_media)
+            self.storage.map_messages(
+                draft.id,
+                owner_id,
+                [item.message_id for item in sent],
+                spoiler=spoiler,
+            )
 
     async def post_shutdown(self, application: Application) -> None:
         if self._ingest_server is not None:
