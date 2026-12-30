@@ -27,10 +27,11 @@ sudo chmod 0755 /usr/local/bin/telegram-bot-api
 /usr/local/bin/telegram-bot-api --version
 ```
 
-Create the dedicated service user, state directory, and `/etc/telegram-bot-api.env`:
+Create the dedicated service user, `0700` state directory, and `/etc/telegram-bot-api.env`:
 
 ```bash
 sudo useradd --system --home-dir /var/lib/telegram-bot-api --create-home --shell /usr/sbin/nologin telegram-bot-api
+sudo chmod 0700 /var/lib/telegram-bot-api
 sudo install -m 0600 -o root -g root /dev/null /etc/telegram-bot-api.env
 ```
 
@@ -47,6 +48,13 @@ Install and start [deploy/telegram-bot-api.service](../deploy/telegram-bot-api.s
 sudo cp deploy/telegram-bot-api.service /etc/systemd/system/telegram-bot-api.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now telegram-bot-api.service
+```
+
+When upgrading an existing deployment, tighten permissions on previously created state files as well:
+
+```bash
+sudo chmod 0700 /var/lib/telegram-bot-api
+sudo chmod -R go-rwx /var/lib/telegram-bot-api
 ```
 
 Verify that the daemon stays active and listens only on `127.0.0.1:8081`. Starting this daemon does
