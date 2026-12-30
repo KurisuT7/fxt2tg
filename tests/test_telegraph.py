@@ -392,6 +392,55 @@ class ParseArticleTests(unittest.TestCase):
             {"tag": "figure", "children": [{"tag": "img", "attrs": {"src": "https://pbs.twimg.com/poster.jpg"}}]},
         )
 
+    def test_rejects_untrusted_source_urls_and_canonicalizes_valid_hosts(self) -> None:
+        base_article = {
+            "id": "10",
+            "title": "Title",
+            "created_at": "2026-11-17T00:00:00Z",
+            "cover_media": {},
+            "content": {"blocks": [], "entityMap": []},
+            "media_entities": [],
+        }
+        valid_cases = [
+            ("https://twitter.com/author/status/555", "https://x.com/author/status/555"),
+            ("https://mobile.x.com/i/web/status/555?s=20", "https://x.com/i/web/status/555"),
+        ]
+        for raw_url, expected in valid_cases:
+            with self.subTest(raw_url=raw_url):
+                parsed = parse_article(
+                    {
+                        "id": "555",
+                        "url": raw_url,
+                        "text": "https://x.com/i/article/10",
+                        "author": {"name": "Author", "screen_name": "author"},
+                        "article": base_article,
+                    }
+                )
+                assert parsed is not None
+                self.assertEqual(parsed.source_url, expected)
+
+        invalid_urls = [
+            "https://untrusted.example/marker-source",
+            "http://x.com/author/status/555",
+            "tg://resolve?domain=example",
+            "https://x.com.untrusted.example/author/status/555",
+            "https://x.com@untrusted.example/author/status/555",
+            "https://x.com/author/status/999",
+            "",
+        ]
+        for bad_url in invalid_urls:
+            with self.subTest(bad_url=bad_url):
+                parsed = parse_article(
+                    {
+                        "id": "555",
+                        "url": bad_url,
+                        "text": "https://x.com/i/article/10",
+                        "author": {"name": "Author", "screen_name": "author"},
+                        "article": base_article,
+                    }
+                )
+                self.assertIsNone(parsed)
+
 
 class TelegraphClientTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:

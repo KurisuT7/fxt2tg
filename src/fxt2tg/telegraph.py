@@ -9,6 +9,7 @@ from urllib.parse import quote, urlparse
 import httpx
 
 from . import __version__
+from ._urls import normalize_x_source_url
 from .storage import Storage
 
 _ARTICLE_URL_RE = re.compile(
@@ -502,11 +503,20 @@ def parse_article(status: dict[str, Any]) -> ParsedArticle | None:
     if not raw_title and not blocks and cover_node is None and not preview_text:
         return None
 
+    raw_status_id = status.get("id")
+    status_id = (
+        ""
+        if isinstance(raw_status_id, bool) or raw_status_id is None
+        else str(raw_status_id).strip()
+    )
+    source_url = normalize_x_source_url(status.get("url"), status_id)
+    if source_url is None:
+        return None
+
     author = status.get("author") if isinstance(status.get("author"), dict) else {}
     author_handle = str(author.get("screen_name") or "").strip().lstrip("@")
     author_name = str(author.get("name") or author_handle or "X").strip()
     author_url = f"https://x.com/{author_handle}" if author_handle else None
-    source_url = str(status.get("url") or "").replace("https://twitter.com/", "https://x.com/").strip()
 
     article_id = str(article.get("id") or status.get("id") or "").strip()
     version = str(article.get("modified_at") or article.get("created_at") or "").strip()
