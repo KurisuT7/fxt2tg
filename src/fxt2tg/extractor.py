@@ -18,6 +18,7 @@ from urllib.parse import (
 import httpx
 
 from . import __version__
+from ._urls import normalize_x_source_url
 from .models import MediaAsset, Post
 from .telegraph import ParsedArticle, TelegraphClient, TelegraphError, parse_article
 
@@ -271,10 +272,14 @@ def parse_post(
     if code != 200 or not isinstance(status, dict):
         raise ExtractError("FxTwitter could not read this post")
 
-    status_id = str(status.get("id") or "")
-    source_url = str(status.get("url") or "")
-    if not status_id or not source_url:
+    raw_id = status.get("id")
+    status_id = "" if isinstance(raw_id, bool) or raw_id is None else str(raw_id).strip()
+    raw_url = status.get("url")
+    if not status_id or not isinstance(raw_url, str) or not raw_url.strip():
         raise ExtractError("FxTwitter returned an incomplete post")
+    source_url = normalize_x_source_url(raw_url, status_id)
+    if source_url is None:
+        raise ExtractError("FxTwitter returned an invalid source URL")
 
     author = status.get("author") if isinstance(status.get("author"), dict) else {}
     if article_url:
@@ -284,7 +289,7 @@ def parse_post(
             text = f"{parsed_article.title}\n\n{extra}" if extra else parsed_article.title
             return Post(
                 status_id=status_id,
-                source_url=source_url.replace("https://twitter.com/", "https://x.com/"),
+                source_url=source_url,
                 text=text,
                 author_name=str(author.get("name") or "").strip(),
                 author_handle=str(author.get("screen_name") or "").strip(),
@@ -327,7 +332,7 @@ def parse_post(
 
     return Post(
         status_id=status_id,
-        source_url=source_url.replace("https://twitter.com/", "https://x.com/"),
+        source_url=source_url,
         text=_typed_links(str(status.get("text") or ""), status.get("raw_text")).strip(),
         author_name=str(author.get("name") or "").strip(),
         author_handle=str(author.get("screen_name") or "").strip(),

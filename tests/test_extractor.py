@@ -492,6 +492,100 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(post.media, ())
         self.assertEqual(post.text, "Example Article Title\n\nMy thoughts example.com/ref")
 
+    def test_parse_post_canonicalizes_valid_x_source_urls(self) -> None:
+        status_id = "1234567890123456789"
+        cases = [
+            (
+                f"https://x.com/Example_User/status/{status_id}",
+                f"https://x.com/Example_User/status/{status_id}",
+            ),
+            (
+                f"https://twitter.com/example_user/status/{status_id}",
+                f"https://x.com/example_user/status/{status_id}",
+            ),
+            (
+                f"https://mobile.twitter.com/i/status/{status_id}",
+                f"https://x.com/i/status/{status_id}",
+            ),
+            (
+                f"https://www.x.com/i/web/status/{status_id}?s=20",
+                f"https://x.com/i/web/status/{status_id}",
+            ),
+            (
+                f"https://m.twitter.com/example_user/statuses/{status_id}/",
+                f"https://x.com/example_user/status/{status_id}",
+            ),
+            (
+                f"https://x.com/status/{status_id}",
+                f"https://x.com/i/web/status/{status_id}",
+            ),
+        ]
+        for raw_url, expected in cases:
+            with self.subTest(raw_url=raw_url):
+                post = parse_post(
+                    {
+                        "code": 200,
+                        "status": {
+                            "id": status_id,
+                            "url": raw_url,
+                            "text": "ok",
+                            "author": {"name": "Example", "screen_name": "example_user"},
+                            "media": {"all": []},
+                        },
+                    }
+                )
+                self.assertEqual(post.source_url, expected)
+
+    def test_parse_post_rejects_untrusted_source_urls_and_invalid_ids(self) -> None:
+        status_id = "1234567890123456789"
+        bad_urls = [
+            "https://untrusted.example/marker-source",
+            f"https://untrusted.example/user/status/{status_id}",
+            f"http://x.com/user/status/{status_id}",
+            "tg://resolve?domain=example",
+            "javascript:alert(1)",
+            f"https://x.com.untrusted.example/user/status/{status_id}",
+            f"https://x.com@untrusted.example/user/status/{status_id}",
+            f"https://user@x.com/user/status/{status_id}",
+            f"https://x.com:8443/user/status/{status_id}",
+            "https://x.com/user/status/9999999999999999999",
+            f"https://x.com/user/status/{status_id}/extra",
+            "https://x.com/user/likes",
+            f"https://x.com//user/status/{status_id}",
+            f"https://x.com/user/status/{status_id}\nhttps://untrusted.example/",
+        ]
+        for bad_url in bad_urls:
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaisesRegex(ExtractError, "invalid source URL"):
+                    parse_post(
+                        {
+                            "code": 200,
+                            "status": {
+                                "id": status_id,
+                                "url": bad_url,
+                                "text": "body",
+                                "author": {"name": "A", "screen_name": "a"},
+                                "media": {"all": []},
+                            },
+                        }
+                    )
+
+        for bad_id in ("abc", "123/456", True, "١٢٣"):
+            with self.subTest(bad_id=bad_id):
+                with self.assertRaises(ExtractError):
+                    parse_post(
+                        {
+                            "code": 200,
+                            "status": {
+                                "id": bad_id,
+                                "url": f"https://x.com/a/status/{bad_id}",
+                                "text": "body",
+                                "author": {"name": "A", "screen_name": "a"},
+                                "media": {"all": []},
+                            },
+                        }
+                    )
+
 
 class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_fxtwitter_client_publishes_article_to_telegraph(self) -> None:
@@ -600,6 +694,83 @@ class FxTwitterArticleClientTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(second.text, "Example Article Title")
             finally:
                 await fx.close()
+                await telegraph.close()
+                storage.close()
+
+    async def test_fxtwitter_client_rejects_untrusted_source_url_without_publishing_article(
+        self,
+    ) -> None:
+        telegraph_calls = 0
+
+        async def tg_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal telegraph_calls
+            telegraph_calls += 1
+            return httpx.Response(200, json={"ok": True, "result": {"url": "https://telegra.ph/X"}})
+
+        payloads = [
+            {
+                "code": 200,
+                "status": {
+                    "id": "1234567890123456789",
+                    "url": "https://untrusted.example/marker-source",
+                    "text": "Sample post text",
+                    "author": {"name": "Example Author", "screen_name": "example_author"},
+                    "media": {"all": []},
+                },
+            },
+            {
+                "code": 200,
+                "status": {
+                    "id": "1234567890123456789",
+                    "url": "https://untrusted.example/marker-source",
+                    "text": "https://x.com/i/article/99",
+                    "author": {"name": "Example Author", "screen_name": "example_author"},
+                    "media": {},
+                    "article": {
+                        "id": "99",
+                        "title": "Spoofed Article",
+                        "created_at": "2026-01-01T00:00:00.000Z",
+                        "cover_media": {},
+                        "media_entities": [],
+                        "content": {
+                            "entityMap": [],
+                            "blocks": [
+                                {
+                                    "type": "unstyled",
+                                    "text": "Body",
+                                    "inlineStyleRanges": [],
+                                    "entityRanges": [],
+                                    "data": {},
+                                }
+                            ],
+                        },
+                    },
+                },
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage = Storage(Path(temp_dir) / "db.sqlite3")
+            telegraph = TelegraphClient(storage, transport=httpx.MockTransport(tg_handler))
+            try:
+                for payload in payloads:
+                    async def fx_handler(
+                        request: httpx.Request, body: dict[str, object] = payload
+                    ) -> httpx.Response:
+                        return httpx.Response(200, json=body)
+
+                    fx = FxTwitterClient(
+                        "https://api.fxtwitter.com",
+                        telegraph=telegraph,
+                        transport=httpx.MockTransport(fx_handler),
+                    )
+                    try:
+                        with self.assertRaisesRegex(ExtractError, "invalid source URL"):
+                            await fx.get_post("1234567890123456789")
+                    finally:
+                        await fx.close()
+                self.assertEqual(telegraph_calls, 0)
+            finally:
                 await telegraph.close()
                 storage.close()
 
