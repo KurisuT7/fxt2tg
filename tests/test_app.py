@@ -7,13 +7,19 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
-from telegram import Update
+from telegram import MessageEntity, Update
 from telegram.error import BadRequest
 
 from fxt2tg import __version__
-from fxt2tg.app import MAX_CONCURRENT_UPDATES, FxT2TGBot, build_application, main
+from fxt2tg.app import (
+    MAX_CONCURRENT_UPDATES,
+    MAX_PREVIEW_LINKS,
+    FxT2TGBot,
+    build_application,
+    main,
+)
 from fxt2tg.config import Config
-from fxt2tg.extractor import UnsupportedContentError
+from fxt2tg.extractor import ExtractError, UnsupportedContentError
 from fxt2tg.models import MediaAsset, Post
 from fxt2tg.sender import SendError
 
@@ -1617,6 +1623,319 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await holder_task
         self.assertEqual(self.service._user_locks, {})
+
+    async def test_application_routes_captioned_media_forwards_to_preview_link(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            application = build_application(
+                Config(
+                    "123:token",
+                    42,
+                    "@channel",
+                    Path(temp_dir),
+                    "https://api.fxtwitter.com",
+                )
+            )
+            try:
+                captioned_update = Update.de_json(
+                    {
+                        "update_id": 2,
+                        "message": {
+                            "message_id": 2,
+                            "date": 2,
+                            "chat": {"id": 42, "type": "private"},
+                            "from": {"id": 42, "is_bot": False, "first_name": "Owner"},
+                            "photo": [
+                                {
+                                    "file_id": "photo-1",
+                                    "file_unique_id": "u1",
+                                    "width": 100,
+                                    "height": 100,
+                                }
+                            ],
+                            "caption": "❙ Source",
+                            "caption_entities": [
+                                {
+                                    "type": "text_link",
+                                    "offset": 2,
+                                    "length": 6,
+                                    "url": self.post.source_url,
+                                }
+                            ],
+                        },
+                    },
+                    application.bot,
+                )
+                preview_handler = application.handlers[0][-1]
+                self.assertTrue(preview_handler.check_update(captioned_update))
+            finally:
+                await application.post_shutdown(application)
+
+    async def test_preview_link_reads_caption_text_link_and_multiple_links_in_order(self) -> None:
+        pixiv_post = Post(
+            "pixiv:10000001",
+            "https://www.pixiv.net/artworks/10000001",
+            "Title",
+            "Artist",
+            "",
+            (MediaAsset("photo", "https://i.pximg.net/1.png", file_id="pixiv-1"),),
+            author_url="https://www.pixiv.net/users/54321",
+        )
+        # Emoji before link tests UTF-16 offset alignment between text and text_link entities.
+        message = SimpleNamespace(
+            text=None,
+            entities=(),
+            caption="🔥 Source 和 https://www.pixiv.net/artworks/10000001",
+            caption_entities=(
+                MessageEntity(
+                    type=MessageEntity.TEXT_LINK,
+                    offset=3,
+                    length=6,
+                    url="https://fxtwitter.com/a/status/1234567890123456789",
+                ),
+                MessageEntity(
+                    type=MessageEntity.TEXT_LINK,
+                    offset=12,
+                    length=10,
+                    url="https://x.com/a/status/1234567890123456789",
+                ),
+            ),
+            reply_text=AsyncMock(),
+        )
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=42),
+            effective_chat=SimpleNamespace(id=42, type="private"),
+            effective_message=message,
+        )
+        context = SimpleNamespace(bot=object())
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)) as fx_get,
+            patch.object(
+                self.service.pixiv, "get_post", AsyncMock(return_value=pixiv_post)
+            ) as pixiv_get,
+            patch.object(self.service, "_create_and_send", AsyncMock(return_value=True)) as create,
+        ):
+            await self.service.preview_link(update, context)
+
+        fx_get.assert_awaited_once_with("1234567890123456789")
+        pixiv_get.assert_awaited_once_with("10000001")
+        self.assertEqual(
+            [call.args[2] for call in create.await_args_list],
+            [self.post, pixiv_post],
+        )
+        message.reply_text.assert_not_awaited()
+
+    async def test_preview_link_caps_batch_and_continues_after_individual_failure(self) -> None:
+        ids = [f"100000000000000000{i}" for i in range(1, MAX_PREVIEW_LINKS + 3)]
+        text = " ".join(f"x/{item}" for item in ids)
+        update, message = self.update_for(42, text)
+        context = SimpleNamespace(bot=object())
+
+        async def fake_get_post(status_id: str) -> Post:
+            if status_id == ids[1]:
+                raise ExtractError("upstream error")
+            return replace(self.post, status_id=status_id, source_url=f"https://x.com/a/status/{status_id}")
+
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(side_effect=fake_get_post)) as fx_get,
+            patch.object(self.service, "_create_and_send", AsyncMock(return_value=True)) as create,
+        ):
+            await self.service.preview_link(update, context)
+
+        self.assertEqual(fx_get.await_count, MAX_PREVIEW_LINKS)
+        self.assertEqual(create.await_count, MAX_PREVIEW_LINKS - 1)
+        replies = [call.args[0] for call in message.reply_text.await_args_list]
+        self.assertEqual(
+            replies,
+            [
+                f"无法读取这条内容（x:{ids[1]}）。",
+                f"单条消息最多同时解析 {MAX_PREVIEW_LINKS} 个链接，其余 2 个已跳过。",
+            ],
+        )
+
+    async def test_text_preview_supports_text_links_and_replied_non_draft_captions(self) -> None:
+        message = SimpleNamespace(
+            chat_id=42,
+            text="/text 链接",
+            entities=(
+                MessageEntity(
+                    type=MessageEntity.TEXT_LINK,
+                    offset=6,
+                    length=2,
+                    url="https://phixiv.net/artworks/10000001",
+                ),
+            ),
+            reply_to_message=None,
+            reply_text=AsyncMock(),
+        )
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=42),
+            effective_chat=SimpleNamespace(id=42, type="private"),
+            effective_message=message,
+        )
+        context = SimpleNamespace(bot=object(), args=["链接"])
+        with (
+            patch.object(self.service.pixiv, "get_post", AsyncMock(return_value=self.post)) as get_post,
+            patch.object(self.service, "_create_and_send", AsyncMock(return_value=True)) as create,
+        ):
+            await self.service.text_preview(update, context)
+
+        get_post.assert_awaited_once_with("10000001")
+        create.assert_awaited_once_with(update, context, self.post, "text")
+
+        replied_forward = SimpleNamespace(
+            message_id=999,
+            text=None,
+            caption="❙ Source",
+            caption_entities=(
+                MessageEntity(
+                    type=MessageEntity.TEXT_LINK,
+                    offset=2,
+                    length=6,
+                    url=self.post.source_url,
+                ),
+            ),
+        )
+        reply_update, reply_msg = self.update_for(42, "/text", replied_forward)
+        reply_context = SimpleNamespace(bot=object(), args=[])
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)) as fx_get,
+            patch.object(self.service, "_create_and_send", AsyncMock(return_value=True)) as create,
+        ):
+            await self.service.text_preview(reply_update, reply_context)
+
+        fx_get.assert_awaited_once_with(self.post.status_id)
+        create.assert_awaited_once_with(reply_update, reply_context, self.post, "text")
+        reply_msg.reply_text.assert_not_awaited()
+
+    async def test_guest_preview_reads_text_link_entities_on_message_and_reply(self) -> None:
+        direct_msg = SimpleNamespace(
+            guest_query_id="guest-entity",
+            from_user=SimpleNamespace(id=42),
+            sender_chat=None,
+            text="@testbot 原帖",
+            entities=(
+                MessageEntity(
+                    type=MessageEntity.TEXT_LINK,
+                    offset=9,
+                    length=2,
+                    url=self.post.source_url,
+                ),
+            ),
+            caption=None,
+            caption_entities=(),
+            reply_to_message=None,
+        )
+        bot = AsyncMock(username="testbot")
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(return_value=self.post)) as get_post,
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=101)], self.post.media)),
+            ),
+        ):
+            await self.service.guest_preview(
+                SimpleNamespace(guest_message=direct_msg), SimpleNamespace(bot=bot)
+            )
+        get_post.assert_awaited_once_with(self.post.status_id)
+
+        reply_msg = SimpleNamespace(
+            guest_query_id="guest-reply-entity",
+            from_user=SimpleNamespace(id=42),
+            sender_chat=None,
+            text="@testbot",
+            entities=(),
+            caption=None,
+            caption_entities=(),
+            reply_to_message=SimpleNamespace(
+                text=None,
+                entities=(),
+                caption="❙ Source",
+                caption_entities=(
+                    MessageEntity(
+                        type=MessageEntity.TEXT_LINK,
+                        offset=2,
+                        length=6,
+                        url="https://www.pixiv.net/artworks/10000001",
+                    ),
+                ),
+            ),
+        )
+        with (
+            patch.object(
+                self.service.pixiv, "get_post", AsyncMock(return_value=self.post)
+            ) as pixiv_get,
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=102)], self.post.media)),
+            ),
+        ):
+            await self.service.guest_preview(
+                SimpleNamespace(guest_message=reply_msg), SimpleNamespace(bot=bot)
+            )
+        pixiv_get.assert_awaited_once_with("10000001")
+
+    async def test_http_ingest_queues_multiple_links_with_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = FxT2TGBot(
+                Config(
+                    bot_token="123:token",
+                    owner_id=42,
+                    channel_username="@channel",
+                    data_dir=Path(temp_dir),
+                    fx_api_base="https://api.fxtwitter.com",
+                    ingest_listen=("127.0.0.1", 0),
+                    ingest_token="secret-ingest-token-1234",
+                )
+            )
+            bot = AsyncMock()
+            sent = [SimpleNamespace(message_id=501)]
+            try:
+                await service.start_ingest_server(bot)
+                assert service._ingest_server is not None
+                port = service._ingest_server.sockets[0].getsockname()[1]
+
+                ids = [f"100000000000000000{i}" for i in range(1, MAX_PREVIEW_LINKS + 2)]
+                payload_text = " ".join(f"https://fxtwitter.com/a/status/{item}" for item in ids)
+
+                async with httpx.AsyncClient(
+                    base_url=f"http://127.0.0.1:{port}", trust_env=False
+                ) as client:
+                    with (
+                        patch.object(
+                            service.fx, "get_post", AsyncMock(return_value=self.post)
+                        ) as fx_get,
+                        patch(
+                            "fxt2tg.app.send_draft",
+                            AsyncMock(return_value=(sent, self.post.media)),
+                        ) as send_mock,
+                    ):
+                        resp = await client.post(
+                            "/fxt2tg/ingest",
+                            headers={"Authorization": "Bearer secret-ingest-token-1234"},
+                            json={"text": payload_text},
+                        )
+                        self.assertEqual(resp.status_code, 202)
+                        body = resp.json()
+                        self.assertTrue(body["ok"])
+                        self.assertEqual(body["provider"], "x")
+                        self.assertEqual(body["post_id"], ids[0])
+                        self.assertEqual(len(body["items"]), MAX_PREVIEW_LINKS)
+                        self.assertEqual(body["skipped"], 1)
+                        await service.post_shutdown(SimpleNamespace())
+
+                    self.assertEqual(fx_get.await_count, MAX_PREVIEW_LINKS)
+                    self.assertEqual(send_mock.await_count, MAX_PREVIEW_LINKS)
+                    bot.send_message.assert_awaited_once()
+                    self.assertIn("其余 1 个已跳过", bot.send_message.await_args.args[1])
+            finally:
+                if service._ingest_server is not None:
+                    await service.post_shutdown(SimpleNamespace())
+                else:
+                    await service.media_client.aclose()
+                    await service.fx.close()
+                    await service.pixiv.close()
+                    await service.telegraph.close()
+                    service.storage.close()
 
 
 if __name__ == "__main__":

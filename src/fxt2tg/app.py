@@ -48,6 +48,8 @@ from .extractor import (
     PostReference,
     UnsupportedContentError,
     extract_post_reference,
+    extract_post_references,
+    find_post_references,
 )
 from .models import Draft, DraftMode, MediaAsset, Post
 from .render import (
@@ -66,6 +68,56 @@ from .telegraph import TelegraphClient
 
 LOGGER = logging.getLogger("fxt2tg")
 MAX_CONCURRENT_UPDATES = 16
+MAX_PREVIEW_LINKS = 5
+
+
+def _utf16_offset(text: str, index: int) -> int:
+    return len(text[:index].encode("utf-16-le")) // 2
+
+
+def _extract_text_and_entities(
+    text: str | None, entities: Sequence[object] | None
+) -> list[PostReference]:
+    source = text or ""
+    candidates: list[tuple[int, int, int, int, PostReference]] = []
+    for pos, ref in find_post_references(source):
+        candidates.append((_utf16_offset(source, pos), 0, pos, 0, ref))
+    if entities:
+        fallback_offset = _utf16_offset(source, len(source))
+        for entity_index, entity in enumerate(entities):
+            if getattr(entity, "type", None) != "text_link":
+                continue
+            url = getattr(entity, "url", None)
+            if not isinstance(url, str) or not url:
+                continue
+            raw_offset = getattr(entity, "offset", fallback_offset)
+            offset = raw_offset if isinstance(raw_offset, int) else fallback_offset
+            for match_index, ref in enumerate(extract_post_references(url)):
+                candidates.append((offset, 1, entity_index, match_index, ref))
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    seen: set[PostReference] = set()
+    result: list[PostReference] = []
+    for _, _, _, _, ref in candidates:
+        if ref not in seen:
+            seen.add(ref)
+            result.append(ref)
+    return result
+
+
+def _extract_message_references(message: object) -> list[PostReference]:
+    if message is None:
+        return []
+    seen: set[PostReference] = set()
+    result: list[PostReference] = []
+    for text, entities in (
+        (getattr(message, "text", None), getattr(message, "entities", None)),
+        (getattr(message, "caption", None), getattr(message, "caption_entities", None)),
+    ):
+        for ref in _extract_text_and_entities(text, entities):
+            if ref not in seen:
+                seen.add(ref)
+                result.append(ref)
+    return result
 
 
 class RedactingFormatter(logging.Formatter):
@@ -226,10 +278,10 @@ class FxT2TGBot:
         ):
             result = self._guest_notice("无权限。")
         else:
-            reference = extract_post_reference(query)
-            if reference is None and message.reply_to_message:
-                reply = message.reply_to_message
-                reference = extract_post_reference(reply.text or reply.caption or "")
+            references = _extract_message_references(message)
+            if not references and message.reply_to_message:
+                references = _extract_message_references(message.reply_to_message)
+            reference = references[0] if references else None
 
             if reference is None:
                 result = self._guest_notice("请提及本 bot 并附上 X 或 Pixiv 作品链接，或回复含链接的消息。")
@@ -522,8 +574,8 @@ class FxT2TGBot:
     async def preview_link(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self.reject_if_needed(update):
             return
-        text = update.effective_message.text or ""
-        await self._preview_status(update, context, text, "clean")
+        references = _extract_message_references(update.effective_message)
+        await self._preview_references(update, context, references, "clean")
 
     async def text_preview(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self.reject_if_needed(update):
@@ -549,11 +601,18 @@ class FxT2TGBot:
                 )
                 return
 
+        references = _extract_message_references(message)
         command_text = " ".join(context.args)
-        if not extract_post_reference(command_text):
+        if command_text:
+            for ref in extract_post_references(command_text):
+                if ref not in references:
+                    references.append(ref)
+        if not references and reply is not None:
+            references = _extract_message_references(reply)
+        if not references:
             await message.reply_text("请在命令后附 X 或 Pixiv 作品链接，或回复一个预览发送 /text。")
             return
-        await self._preview_status(update, context, command_text, "text")
+        await self._preview_references(update, context, references, "text")
 
     async def pick(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self.reject_owner_if_needed(update):
@@ -768,39 +827,56 @@ class FxT2TGBot:
             else:
                 self.storage.publish_succeeded(draft.id, channel_ids)
 
-    async def _preview_status(
+    async def _preview_references(
         self,
         update: Update,
         context: ContextTypes.DEFAULT_TYPE,
-        text: str,
+        references: Sequence[PostReference],
         mode: DraftMode,
     ) -> None:
-        reference = extract_post_reference(text)
-        if not reference:
+        if not references:
             await update.effective_message.reply_text("没有找到有效的 X 或 Pixiv 作品链接。")
             return
-        try:
-            client = self.fx if reference.provider == "x" else self.pixiv
-            post = await client.get_post(reference.post_id)
-        except UnsupportedContentError as exc:
-            LOGGER.info(
-                "Unsupported content for %s:%s: %s",
-                reference.provider,
-                reference.post_id,
-                str(exc),
+        selected = list(references[:MAX_PREVIEW_LINKS])
+        skipped = len(references) - len(selected)
+        multi = len(selected) > 1
+        for reference in selected:
+            try:
+                client = self.fx if reference.provider == "x" else self.pixiv
+                post = await client.get_post(reference.post_id)
+            except UnsupportedContentError as exc:
+                LOGGER.info(
+                    "Unsupported content for %s:%s: %s",
+                    reference.provider,
+                    reference.post_id,
+                    str(exc),
+                )
+                notice = (
+                    f"暂不支持 Pixiv 动图（ugoira）（{reference.provider}:{reference.post_id}）。"
+                    if multi
+                    else "暂不支持 Pixiv 动图（ugoira）。"
+                )
+                await update.effective_message.reply_text(notice)
+                continue
+            except ExtractError as exc:
+                LOGGER.info(
+                    "Post extraction failed for %s:%s: %s",
+                    reference.provider,
+                    reference.post_id,
+                    str(exc),
+                )
+                notice = (
+                    f"无法读取这条内容（{reference.provider}:{reference.post_id}）。"
+                    if multi
+                    else "无法读取这条内容。"
+                )
+                await update.effective_message.reply_text(notice)
+                continue
+            await self._create_and_send(update, context, post, mode)
+        if skipped > 0:
+            await update.effective_message.reply_text(
+                f"单条消息最多同时解析 {MAX_PREVIEW_LINKS} 个链接，其余 {skipped} 个已跳过。"
             )
-            await update.effective_message.reply_text("暂不支持 Pixiv 动图（ugoira）。")
-            return
-        except ExtractError as exc:
-            LOGGER.info(
-                "Post extraction failed for %s:%s: %s",
-                reference.provider,
-                reference.post_id,
-                str(exc),
-            )
-            await update.effective_message.reply_text("无法读取这条内容。")
-            return
-        await self._create_and_send(update, context, post, mode)
 
     async def _create_and_send(
         self,
@@ -924,21 +1000,34 @@ class FxT2TGBot:
                 headers.get("content-type", ""),
                 parsed_target.query,
             )
-            reference = extract_post_reference(text)
-            if reference is None:
+            references = extract_post_references(text)
+            if not references:
                 await self._write_http(writer, 400, {"ok": False, "error": "invalid_link"})
                 return
 
-            task = asyncio.create_task(
-                self.ingest_to_owner(bot, reference, mode=mode, spoiler=spoiler)
-            )
+            selected = references[:MAX_PREVIEW_LINKS]
+            skipped = len(references) - len(selected)
+            if len(selected) == 1:
+                coro = self.ingest_to_owner(bot, selected[0], mode=mode, spoiler=spoiler)
+            else:
+                coro = self._ingest_many_to_owner(
+                    bot, selected, mode=mode, spoiler=spoiler, skipped=skipped
+                )
+            task = asyncio.create_task(coro)
             self._ingest_tasks.add(task)
             task.add_done_callback(self._ingest_tasks.discard)
-            await self._write_http(
-                writer,
-                202,
-                {"ok": True, "provider": reference.provider, "post_id": reference.post_id},
-            )
+            response_payload: dict[str, object] = {
+                "ok": True,
+                "provider": selected[0].provider,
+                "post_id": selected[0].post_id,
+            }
+            if len(selected) > 1 or skipped > 0:
+                response_payload["items"] = [
+                    {"provider": item.provider, "post_id": item.post_id} for item in selected
+                ]
+                if skipped > 0:
+                    response_payload["skipped"] = skipped
+            await self._write_http(writer, 202, response_payload)
         except (TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError):
             await self._write_http(writer, 400, {"ok": False, "error": "bad_request"})
         finally:
@@ -994,6 +1083,27 @@ class FxT2TGBot:
             await writer.drain()
         except OSError:
             pass
+
+    async def _ingest_many_to_owner(
+        self,
+        bot: Bot,
+        references: Sequence[PostReference],
+        *,
+        mode: DraftMode = "clean",
+        spoiler: bool = False,
+        skipped: int = 0,
+    ) -> None:
+        for reference in references:
+            await self.ingest_to_owner(bot, reference, mode=mode, spoiler=spoiler)
+        if skipped > 0:
+            try:
+                await bot.send_message(
+                    self.config.owner_id,
+                    f"单次请求最多同时解析 {MAX_PREVIEW_LINKS} 个链接，其余 {skipped} 个已跳过。",
+                    disable_notification=True,
+                )
+            except TelegramError:
+                pass
 
     async def ingest_to_owner(
         self,
@@ -1104,7 +1214,10 @@ def build_application(config: Config) -> Application:
     application.add_handler(CommandHandler("spoiler", service.spoiler))
     application.add_handler(CommandHandler("publish", service.publish))
     application.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, service.preview_link)
+        MessageHandler(
+            (filters.TEXT & ~filters.COMMAND) | filters.CAPTION,
+            service.preview_link,
+        )
     )
     return application
 

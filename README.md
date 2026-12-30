@@ -104,20 +104,26 @@ sudo systemctl status fxt2tg.service
 
 ### Supported inputs
 
-- Full URLs: `https://x.com/<user>/status/<id>`, `https://twitter.com/<user>/status/<id>`,
-  `https://x.com/i/web/status/<id>`, and `https://www.pixiv.net/artworks/<id>`. Tracking query
-  parameters such as `?a=...&s=12` are ignored automatically.
-- Domainless shorthand: `<user>/status/<id>`, `i/web/status/<id>`, `x/<id>`, and `pixiv/<id>`.
-  Because Telegram's input field does not recognize these strings as URLs, typing or pasting them
-  does not trigger an automatic web-page preview box.
+- Full URLs: canonical X and Pixiv links (`https://x.com/<user>/status/<id>`,
+  `https://twitter.com/<user>/status/<id>`, `https://x.com/i/web/status/<id>`,
+  `https://www.pixiv.net/artworks/<id>`), common embed mirrors (`fxtwitter.com`, `vxtwitter.com`,
+  `fixupx.com`, `fixvx.com`, `phixiv.net`), and legacy paths (`/statuses/<id>`,
+  `pixiv.net/i/<id>`, `pixiv.net/member_illust.php?illust_id=<id>`, `touch.pixiv.net`). Tracking
+  query parameters such as `?a=...&s=12` are ignored automatically.
+- Domainless shorthand: `<user>/status/<id>`, `i/web/status/<id>`, `x/<id>`, and `pixiv/<id>`
+  (including next to CJK text without spaces). Because Telegram's input field does not recognize
+  these strings as URLs, typing or pasting them does not trigger an automatic web-page preview box.
+- Captioned media forwards and formatted Telegram hyperlinks (`text_link` entities, such as
+  forwarded `❙ Source` posts).
 
 ### Private chat commands
 
 Available to `OWNER_ID` and allowlisted users:
 
-- Send a link or shorthand directly: generate a clean preview (`media + ❙ Source`).
-- `/text <link>` or reply `/text` to an existing preview: include author link and original post
-  text (or Pixiv title and description).
+- Send a link, shorthand, or captioned forward directly: generate a clean preview
+  (`media + ❙ Source`). Messages with multiple unique links generate up to 5 previews in order.
+- `/text <link>`, reply `/text` to an existing preview, or reply `/text` to a forwarded message
+  containing a link: include author link and original post text (or Pixiv title and description).
 - Reply `/spoiler` to an existing preview: generate a copy with media spoiler masks.
 - Reply `/combine` to at least two previews in order, then send `/combine` alone: combine their
   media and source links into one draft while keeping per-item spoiler masks. Reply `/combine` to a
