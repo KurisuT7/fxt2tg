@@ -85,15 +85,16 @@ sudo systemctl status fxt2tg.service
 
 ### 支持的输入格式
 
-- 完整链接：`https://x.com/<user>/status/<id>`、`https://twitter.com/<user>/status/<id>`、`https://x.com/i/web/status/<id>`、`https://www.pixiv.net/artworks/<id>`。链接末尾的 `?a=...&s=12` 等追踪参数会自动忽略。
-- 无域名短标识：`<user>/status/<id>`、`i/web/status/<id>`、`x/<id>`、`pixiv/<id>`。Telegram 客户端输入框不会将这类短串识别为网址，粘贴或发送前不会弹出网页预览卡片。
+- 完整链接：规范的 X / Pixiv 链接（`https://x.com/<user>/status/<id>`、`https://twitter.com/<user>/status/<id>`、`https://x.com/i/web/status/<id>`、`https://www.pixiv.net/artworks/<id>`），常见嵌入镜像域名（`fxtwitter.com`、`vxtwitter.com`、`fixupx.com`、`fixvx.com`、`phixiv.net`），以及旧版路径（`/statuses/<id>`、`pixiv.net/i/<id>`、`pixiv.net/member_illust.php?illust_id=<id>`、`touch.pixiv.net`）。链接末尾的 `?a=...&s=12` 等追踪参数会自动忽略。
+- 无域名短标识：`<user>/status/<id>`、`i/web/status/<id>`、`x/<id>`、`pixiv/<id>`（紧邻中文字符也无需额外空格）。Telegram 客户端输入框不会将这类短串识别为网址，粘贴或发送前不会弹出网页预览卡片。
+- 带说明的媒体转发与 Telegram 富文本超链接（`text_link`，例如转发带 `❙ Source` 超链接的频道消息）。
 
 ### 私聊命令
 
 管理员（`OWNER_ID`）与白名单用户可用：
 
-- 直接发送链接或短标识：生成仅含媒体与 `❙ Source` 的干净预览。
-- `/text <链接>` 或回复已有预览发送 `/text`：生成带作者链接与原帖正文（或 Pixiv 标题及说明）的预览。
+- 直接发送链接、短标识或带说明的转发消息：生成仅含媒体与 `❙ Source` 的干净预览；单条消息含多个不同链接时按顺序最多解析 5 个。
+- `/text <链接>`、回复已有预览发送 `/text`，或回复含链接的转发消息发送 `/text`：生成带作者链接与原帖正文（或 Pixiv 标题及说明）的预览。
 - 回复已有预览发送 `/spoiler`：生成带媒体遮罩的新预览。
 - 依次回复至少两份预览发送 `/combine`，选完后单独发送 `/combine`：按选取顺序合成一份仅含媒体与来源链接的合并预览，保留各媒体原有的遮罩状态。再次回复已选预览发送 `/combine` 可移出选择；选中不足两份时单独发送 `/combine` 取消选择；回复合并预览发送 `/text` 可附上各条原文。
 - `/help`：查看命令说明。
