@@ -3,9 +3,17 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass
-from html import unescape
+from html.parser import HTMLParser
 from typing import Literal
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import (
+    parse_qsl,
+    unquote,
+    urlencode,
+    urljoin,
+    urlparse,
+    urlsplit,
+    urlunparse,
+)
 
 import httpx
 
@@ -13,20 +21,45 @@ from . import __version__
 from .models import MediaAsset, Post
 from .telegraph import ParsedArticle, TelegraphClient, TelegraphError, parse_article
 
-_STATUS_RE = re.compile(
-    r"https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/(?:i/web/|[^\s/?#]+/)?status/(\d{2,20})(?:[^\s]*)?",
+_X_BASE_HOSTS = frozenset(
+    {
+        "x.com",
+        "twitter.com",
+        "fxtwitter.com",
+        "vxtwitter.com",
+        "fixupx.com",
+        "fixvx.com",
+    }
+)
+_X_ALLOWED_HOSTS = frozenset(
+    f"{prefix}{host}"
+    for host in _X_BASE_HOSTS
+    for prefix in ("", "www.", "mobile.", "m.")
+)
+_PIXIV_BASE_HOSTS = frozenset({"pixiv.net", "phixiv.net"})
+_PIXIV_ALLOWED_HOSTS = frozenset(
+    {
+        *(
+            f"{prefix}{host}"
+            for host in _PIXIV_BASE_HOSTS
+            for prefix in ("", "www.", "m.", "mobile.")
+        ),
+        "touch.pixiv.net",
+    }
+)
+_URL_RE = re.compile(
+    r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+",
     re.IGNORECASE,
 )
+_X_ID_RE = re.compile(r"[0-9]{2,20}")
+_PIXIV_ID_RE = re.compile(r"[0-9]{1,20}")
+_PIXIV_LANG_RE = re.compile(r"[a-z]{2}(?:-[a-z]{2})?", re.IGNORECASE)
 _SHORT_STATUS_RE = re.compile(
-    r"(?<![/\w.-])(?:(?:i/web|[A-Za-z0-9_]{1,15})/status/|x/)(\d{2,20})(?![/\w])",
-    re.IGNORECASE,
-)
-_PIXIV_ARTWORK_RE = re.compile(
-    r"https?://(?:www\.)?pixiv\.net/(?:[a-z]{2}/)?artworks/(\d{1,20})(?:[^\s]*)?",
+    r"(?<![/A-Za-z0-9_.-])(?:(?:i/web|[A-Za-z0-9_]{1,15})/status(?:es)?/|x/)([0-9]{2,20})(?![/A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _SHORT_PIXIV_RE = re.compile(
-    r"(?<![/\w.-])pixiv/(?:artworks/)?(\d{1,20})(?![/\w])",
+    r"(?<![/A-Za-z0-9_.-])pixiv/(?:artworks/)?([0-9]{1,20})(?![/A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _LIST_ITEM_LINK_RE = re.compile(r"(\d{1,2}\.)([A-Z][A-Za-z]*)")
@@ -46,18 +79,119 @@ class UnsupportedContentError(ExtractError):
     pass
 
 
+def _trim_url(raw: str) -> str:
+    trimmed = raw.rstrip(".,;:!?\"'<>")
+    while trimmed.endswith(")") and trimmed.count(")") > trimmed.count("("):
+        trimmed = trimmed[:-1].rstrip(".,;:!?\"'<>")
+    while trimmed.endswith("]") and trimmed.count("]") > trimmed.count("["):
+        trimmed = trimmed[:-1].rstrip(".,;:!?\"'<>")
+    return trimmed
+
+
+def _parse_url_reference(raw_url: str) -> PostReference | None:
+    try:
+        parsed = urlsplit(_trim_url(raw_url))
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None
+    if parsed.username is not None or parsed.password is not None or port is not None:
+        return None
+    host = (parsed.hostname or "").lower()
+    segments = [segment for segment in parsed.path.split("/") if segment]
+
+    if host in _X_ALLOWED_HOSTS:
+        if (
+            len(segments) >= 2
+            and segments[0].lower() in ("status", "statuses")
+            and _X_ID_RE.fullmatch(segments[1])
+        ):
+            return PostReference("x", segments[1])
+        if (
+            len(segments) >= 3
+            and segments[1].lower() in ("status", "statuses")
+            and _X_ID_RE.fullmatch(segments[2])
+        ):
+            return PostReference("x", segments[2])
+        if (
+            len(segments) >= 4
+            and segments[0].lower() == "i"
+            and segments[1].lower() == "web"
+            and segments[2].lower() in ("status", "statuses")
+            and _X_ID_RE.fullmatch(segments[3])
+        ):
+            return PostReference("x", segments[3])
+        return None
+
+    if host in _PIXIV_ALLOWED_HOSTS:
+        if (
+            len(segments) >= 2
+            and segments[0].lower() in ("artworks", "i")
+            and _PIXIV_ID_RE.fullmatch(segments[1])
+        ):
+            return PostReference("pixiv", segments[1])
+        if (
+            len(segments) >= 3
+            and _PIXIV_LANG_RE.fullmatch(segments[0])
+            and segments[1].lower() == "artworks"
+            and _PIXIV_ID_RE.fullmatch(segments[2])
+        ):
+            return PostReference("pixiv", segments[2])
+        if (
+            len(segments) == 1
+            and segments[0].lower() == "member_illust.php"
+        ) or (
+            len(segments) == 2
+            and _PIXIV_LANG_RE.fullmatch(segments[0])
+            and segments[1].lower() == "member_illust.php"
+        ):
+            for key, value in parse_qsl(parsed.query, keep_blank_values=False):
+                if key == "illust_id" and _PIXIV_ID_RE.fullmatch(value):
+                    return PostReference("pixiv", value)
+        return None
+
+    return None
+
+
+def find_post_references(text: str) -> list[tuple[int, PostReference]]:
+    matches: list[tuple[int, PostReference]] = []
+    url_spans: list[tuple[int, int]] = []
+    for url_match in _URL_RE.finditer(text):
+        url_spans.append((url_match.start(), url_match.end()))
+        ref = _parse_url_reference(url_match.group(0))
+        if ref is not None:
+            matches.append((url_match.start(), ref))
+
+    def overlaps_url(start: int, end: int) -> bool:
+        return any(start < url_end and end > url_start for url_start, url_end in url_spans)
+
+    for provider, pattern in (
+        ("x", _SHORT_STATUS_RE),
+        ("pixiv", _SHORT_PIXIV_RE),
+    ):
+        for short_match in pattern.finditer(text):
+            if overlaps_url(short_match.start(), short_match.end()):
+                continue
+            matches.append((short_match.start(), PostReference(provider, short_match.group(1))))
+
+    matches.sort(key=lambda item: item[0])
+    return matches
+
+
+def extract_post_references(text: str) -> list[PostReference]:
+    seen: set[PostReference] = set()
+    result: list[PostReference] = []
+    for _, ref in find_post_references(text):
+        if ref not in seen:
+            seen.add(ref)
+            result.append(ref)
+    return result
+
+
 def extract_post_reference(text: str) -> PostReference | None:
-    matches = [
-        (match.start(), PostReference(provider, match.group(1)))
-        for provider, pattern in (
-            ("x", _STATUS_RE),
-            ("x", _SHORT_STATUS_RE),
-            ("pixiv", _PIXIV_ARTWORK_RE),
-            ("pixiv", _SHORT_PIXIV_RE),
-        )
-        if (match := pattern.search(text)) is not None
-    ]
-    return min(matches, key=lambda item: item[0])[1] if matches else None
+    references = extract_post_references(text)
+    return references[0] if references else None
 
 
 def original_photo_url(url: str) -> str:
@@ -201,13 +335,151 @@ def parse_post(
     )
 
 
-def _plain_text(value: object) -> str:
-    if not isinstance(value, str):
+def _normalize_pixiv_href(href: str) -> str | None:
+    raw = href.strip()
+    if not raw:
+        return None
+    resolved = urljoin("https://www.pixiv.net/", raw)
+    try:
+        parsed = urlsplit(resolved)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host in ("pixiv.net", "www.pixiv.net") and parsed.path == "/jump.php" and parsed.query:
+        query = parsed.query
+        lower_query = query.lower()
+        target = ""
+        if lower_query.startswith(("http://", "https://")):
+            target = query
+        elif lower_query.startswith(("http%3a", "https%3a")):
+            target = unquote(query)
+        else:
+            for key, value in parse_qsl(query, keep_blank_values=False):
+                if key == "url" and value:
+                    target = value
+                    break
+        target = target.strip()
+        if not target:
+            return None
+        try:
+            target_parsed = urlsplit(target)
+        except ValueError:
+            return None
+        if target_parsed.scheme.lower() not in ("http", "https") or not target_parsed.netloc:
+            return None
+        return target
+    return resolved
+
+
+def _url_compare_key(value: str) -> str:
+    stripped = value.strip()
+    lower = stripped.lower()
+    if lower.startswith("https://"):
+        stripped = stripped[8:]
+    elif lower.startswith("http://"):
+        stripped = stripped[7:]
+    return stripped.rstrip("/")
+
+
+def _label_matches_url(label: str, url: str) -> bool:
+    if _url_compare_key(label) == _url_compare_key(url):
+        return True
+    if label.lower().startswith(("http://", "https://")) and label.endswith(("...", "…")):
+        prefix = label.removesuffix("...").removesuffix("…")
+        if prefix and url.startswith(prefix):
+            return True
+    return False
+
+
+class _PixivDescriptionParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+        self._anchor_href: str | None = None
+        self._anchor_parts: list[str] | None = None
+
+    def _emit(self, text: str) -> None:
+        if self._anchor_parts is not None:
+            self._anchor_parts.append(text)
+        else:
+            self._parts.append(text)
+
+    def _flush_anchor(self) -> None:
+        if self._anchor_parts is None:
+            return
+        raw_label = "".join(self._anchor_parts)
+        href = self._anchor_href
+        self._anchor_href = None
+        self._anchor_parts = None
+        label = raw_label.strip()
+        leading = " " if label and raw_label[:1].isspace() else ""
+        trailing = " " if label and raw_label[-1:].isspace() else ""
+        url = _normalize_pixiv_href(href) if href else None
+        if not url:
+            if label:
+                self._parts.append(f"{leading}{label}{trailing}")
+            return
+        if not label or _label_matches_url(label, url):
+            self._parts.append(f"{leading}{url}{trailing}")
+        else:
+            self._parts.append(f"{leading}{label} ({url}){trailing}")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower = tag.lower()
+        if lower == "br":
+            self._emit("\n")
+        elif lower in ("p", "div"):
+            self._flush_anchor()
+            if self._parts and not self._parts[-1].endswith("\n\n"):
+                self._parts.append("\n" if self._parts[-1].endswith("\n") else "\n\n")
+        elif lower == "a":
+            self._flush_anchor()
+            attr_map = {key.lower(): value for key, value in attrs}
+            self._anchor_href = attr_map.get("href")
+            self._anchor_parts = []
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "br":
+            self._emit("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if lower == "a":
+            self._flush_anchor()
+        elif lower in ("p", "div"):
+            self._flush_anchor()
+            self._parts.append("\n\n")
+
+    def handle_data(self, data: str) -> None:
+        self._emit(data)
+
+    def render(self) -> str:
+        self._flush_anchor()
+        raw = "".join(self._parts).replace("\r\n", "\n").replace("\r", "\n")
+        lines = [line.strip() for line in raw.split("\n")]
+        normalized: list[str] = []
+        blank_run = 0
+        for line in lines:
+            if line:
+                normalized.append(line)
+                blank_run = 0
+            elif normalized and blank_run == 0:
+                normalized.append("")
+                blank_run = 1
+        while normalized and not normalized[-1]:
+            normalized.pop()
+        return "\n".join(normalized)
+
+
+def _format_pixiv_description(value: object) -> str:
+    if not isinstance(value, str) or not value:
         return ""
-    with_breaks = re.sub(r"<br\s*/?>", "\n", value, flags=re.IGNORECASE)
-    without_tags = re.sub(r"<[^>]+>", "", with_breaks)
-    lines = [line.strip() for line in unescape(without_tags).splitlines()]
-    return "\n".join(line for line in lines if line)
+    parser = _PixivDescriptionParser()
+    parser.feed(value)
+    parser.close()
+    return parser.render()
 
 
 def parse_pixiv_post(
@@ -252,10 +524,20 @@ def parse_pixiv_post(
         raise ExtractError("Pixiv returned no downloadable images")
 
     title = str(detail.get("title") or detail.get("illustTitle") or "").strip()
-    description = _plain_text(detail.get("description") or detail.get("illustComment"))
+    description = _format_pixiv_description(detail.get("description") or detail.get("illustComment"))
     text = title
     if description and description != title:
         text = f"{title}\n\n{description}" if title else description
+
+    raw_user_id = detail.get("userId")
+    user_id = ""
+    if isinstance(raw_user_id, int) and not isinstance(raw_user_id, bool) and raw_user_id > 0:
+        user_id = str(raw_user_id)
+    elif isinstance(raw_user_id, str):
+        candidate = raw_user_id.strip()
+        if _PIXIV_ID_RE.fullmatch(candidate):
+            user_id = candidate
+    author_url = f"https://www.pixiv.net/users/{user_id}" if user_id else None
 
     return Post(
         status_id=f"pixiv:{artwork_id}",
@@ -264,6 +546,7 @@ def parse_pixiv_post(
         author_name=str(detail.get("userName") or "").strip(),
         author_handle="",
         media=tuple(media),
+        author_url=author_url,
     )
 
 
