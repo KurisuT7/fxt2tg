@@ -1,6 +1,8 @@
+import configparser
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from fxt2tg.config import Config
@@ -50,6 +52,21 @@ class ConfigTests(unittest.TestCase):
                 with patch.dict(os.environ, base | bad_env, clear=True):
                     with self.assertRaisesRegex(ValueError, pattern):
                         Config.from_env()
+
+    def test_systemd_units_restrict_umask_and_state_directory(self) -> None:
+        deploy_dir = Path(__file__).resolve().parents[1] / "deploy"
+        if not deploy_dir.is_dir():
+            self.skipTest("deploy directory not present")
+
+        fxt2tg_unit = configparser.ConfigParser(interpolation=None)
+        fxt2tg_unit.read(deploy_dir / "fxt2tg.service", encoding="utf-8")
+        self.assertEqual(fxt2tg_unit["Service"].get("UMask"), "0077")
+
+        bot_api_unit = configparser.ConfigParser(interpolation=None)
+        bot_api_unit.read(deploy_dir / "telegram-bot-api.service", encoding="utf-8")
+        self.assertEqual(bot_api_unit["Service"].get("UMask"), "0077")
+        self.assertEqual(bot_api_unit["Service"].get("StateDirectory"), "telegram-bot-api")
+        self.assertEqual(bot_api_unit["Service"].get("StateDirectoryMode"), "0700")
 
 
 if __name__ == "__main__":

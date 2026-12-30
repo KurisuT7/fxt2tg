@@ -21,10 +21,11 @@ sudo chmod 0755 /usr/local/bin/telegram-bot-api
 /usr/local/bin/telegram-bot-api --version
 ```
 
-创建专用系统用户、状态目录与权限为 `0600` 的环境文件 `/etc/telegram-bot-api.env`：
+创建专用系统用户、权限为 `0700` 的状态目录与权限为 `0600` 的环境文件 `/etc/telegram-bot-api.env`：
 
 ```bash
 sudo useradd --system --home-dir /var/lib/telegram-bot-api --create-home --shell /usr/sbin/nologin telegram-bot-api
+sudo chmod 0700 /var/lib/telegram-bot-api
 sudo install -m 0600 -o root -g root /dev/null /etc/telegram-bot-api.env
 ```
 
@@ -41,6 +42,13 @@ TELEGRAM_API_HASH=你的api_hash
 sudo cp deploy/telegram-bot-api.service /etc/systemd/system/telegram-bot-api.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now telegram-bot-api.service
+```
+
+在已有部署上升级时，也应一并收紧状态目录中既有文件的权限：
+
+```bash
+sudo chmod 0700 /var/lib/telegram-bot-api
+sudo chmod -R go-rwx /var/lib/telegram-bot-api
 ```
 
 确认服务保持 `active` 且仅监听 `127.0.0.1:8081`。未配置 `BOT_API_BASE_URL` 前，启动该服务不会影响正在运行的 FxT2TG。
