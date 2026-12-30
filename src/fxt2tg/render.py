@@ -49,13 +49,23 @@ def source_link(post: Post) -> str:
     return f'❙ <a href="{escape(post.source_url, quote=True)}">Source</a>'
 
 
+def _author_display(post: Post) -> tuple[str, str | None]:
+    fallback = "Pixiv" if post.status_id.startswith("pixiv:") else "X"
+    name = post.author_name or post.author_handle or fallback
+    if post.author_url:
+        return name, post.author_url
+    handle = post.author_handle.lstrip("@")
+    if handle:
+        return name, f"https://x.com/{handle}"
+    return name, None
+
+
 def author_line(post: Post) -> str:
-    name = escape(post.author_name or post.author_handle or "X")
-    if not post.author_handle:
-        return f"{name}:"
-    handle = escape(post.author_handle.lstrip("@"))
-    profile_url = escape(f"https://x.com/{handle}", quote=True)
-    return f'<a href="{profile_url}">{name}</a>:'
+    name, profile_url = _author_display(post)
+    escaped_name = escape(name)
+    if not profile_url:
+        return f"{escaped_name}:"
+    return f'<a href="{escape(profile_url, quote=True)}">{escaped_name}</a>:'
 
 
 def text_messages(
@@ -151,11 +161,10 @@ def combined_media_caption(posts: tuple[Post, ...], mode: DraftMode) -> tuple[li
 
 
 def _rich_author_block(post: Post, index: int, *, numbered: bool) -> dict[str, object]:
-    name = post.author_name or post.author_handle or "X"
-    handle = post.author_handle.lstrip("@")
+    name, profile_url = _author_display(post)
     author: list[object] = [f"{index}. "] if numbered else []
-    if handle:
-        author += [{"type": "url", "text": name, "url": f"https://x.com/{handle}"}, ":"]
+    if profile_url:
+        author += [{"type": "url", "text": name, "url": profile_url}, ":"]
     else:
         author.append(f"{name}:")
     return {"type": "paragraph", "text": author if len(author) > 1 else author[0]}
@@ -166,9 +175,9 @@ def _append_rich_text_blocks(blocks: list[dict[str, object]], text: str) -> None
         blocks.append({"type": "expandable_blockquote", "text": text})
     else:
         blocks.extend(
-            {"type": "paragraph", "text": line}
-            for line in text.splitlines()
-            if line.strip()
+            {"type": "paragraph", "text": paragraph}
+            for paragraph in (part.strip() for part in text.split("\n\n"))
+            if paragraph
         )
 
 

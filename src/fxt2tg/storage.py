@@ -12,7 +12,7 @@ from .models import Draft, DraftMode, MediaAsset, Post
 
 _DIR_MODE = 0o700
 _FILE_MODE = 0o600
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _is_file_backed_db(path: Path | str) -> bool:
@@ -96,7 +96,7 @@ class Storage:
 
     def _migrate(self) -> None:
         user_version = int(self._connection.execute("PRAGMA user_version").fetchone()[0])
-        if user_version < SCHEMA_VERSION:
+        if user_version < 1:
             self._connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS drafts (
@@ -107,6 +107,7 @@ class Storage:
                     post_text TEXT NOT NULL,
                     author_name TEXT NOT NULL,
                     author_handle TEXT NOT NULL,
+                    author_url TEXT,
                     media_json TEXT NOT NULL,
                     article_url TEXT,
                     other_posts_json TEXT NOT NULL DEFAULT '[]',
@@ -192,6 +193,13 @@ class Storage:
                     "ALTER TABLE draft_messages ADD COLUMN has_spoiler INTEGER NOT NULL DEFAULT 0"
                 )
             self._migrate_legacy_gifs()
+        if user_version < 2:
+            draft_columns = {
+                row["name"] for row in self._connection.execute("PRAGMA table_info(drafts)")
+            }
+            if "author_url" not in draft_columns:
+                self._connection.execute("ALTER TABLE drafts ADD COLUMN author_url TEXT")
+        if user_version < SCHEMA_VERSION:
             self._connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self._connection.execute(
             "UPDATE drafts SET state = 'pending' WHERE state = 'publishing'"
@@ -282,8 +290,8 @@ class Storage:
             """
             INSERT INTO drafts (
                 owner_id, status_id, source_url, post_text, author_name,
-                author_handle, media_json, article_url, other_posts_json, media_spoilers_json, mode
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                author_handle, author_url, media_json, article_url, other_posts_json, media_spoilers_json, mode
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 owner_id,
@@ -292,6 +300,7 @@ class Storage:
                 post.text,
                 post.author_name,
                 post.author_handle,
+                post.author_url,
                 json.dumps([item.to_dict() for item in post.media], ensure_ascii=False),
                 post.article_url,
                 json.dumps([item.to_dict() for item in other_posts], ensure_ascii=False),
@@ -412,6 +421,7 @@ class Storage:
             author_handle=row["author_handle"],
             media=media,
             article_url=row["article_url"],
+            author_url=row["author_url"],
         )
         return Draft(
             id=int(row["id"]),

@@ -422,6 +422,83 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(version, SCHEMA_VERSION)
         self.assertEqual(self.storage.get_draft(draft.id).state, "pending")
 
+    def test_author_url_persists_and_migrates_from_v1_database(self) -> None:
+        pixiv = Post(
+            "pixiv:10000001",
+            "https://www.pixiv.net/artworks/10000001",
+            "Title",
+            "Artist",
+            "",
+            (MediaAsset("photo", "https://i.pximg.net/1.png", referer="https://www.pixiv.net/"),),
+            author_url="https://www.pixiv.net/users/54321",
+        )
+        draft = self.storage.create_draft(42, self.post, "text", other_posts=(pixiv,))
+        self.storage.close()
+        self.storage = Storage(Path(self.temp.name) / "db.sqlite3")
+
+        reloaded = self.storage.get_draft(draft.id)
+        self.assertIsNone(reloaded.post.author_url)
+        self.assertEqual(reloaded.other_posts[0].author_url, "https://www.pixiv.net/users/54321")
+
+        single_pixiv = self.storage.create_draft(42, pixiv, "text")
+        self.assertEqual(
+            self.storage.get_draft(single_pixiv.id).post.author_url,
+            "https://www.pixiv.net/users/54321",
+        )
+
+        v1_path = Path(self.temp.name) / "v1.sqlite3"
+        conn = sqlite3.connect(v1_path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE drafts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_id INTEGER NOT NULL,
+                    status_id TEXT NOT NULL,
+                    source_url TEXT NOT NULL,
+                    post_text TEXT NOT NULL,
+                    author_name TEXT NOT NULL,
+                    author_handle TEXT NOT NULL,
+                    media_json TEXT NOT NULL,
+                    article_url TEXT,
+                    other_posts_json TEXT NOT NULL DEFAULT '[]',
+                    media_spoilers_json TEXT NOT NULL DEFAULT '[]',
+                    mode TEXT NOT NULL CHECK (mode IN ('clean', 'text')),
+                    state TEXT NOT NULL DEFAULT 'pending',
+                    published_message_ids TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    published_at TEXT
+                );
+                CREATE TABLE draft_sources (
+                    draft_id INTEGER NOT NULL,
+                    status_id TEXT NOT NULL,
+                    PRIMARY KEY (draft_id, status_id)
+                );
+                INSERT INTO drafts (
+                    owner_id, status_id, source_url, post_text, author_name,
+                    author_handle, media_json, mode
+                ) VALUES (
+                    42, '1', 'https://x.com/a/status/1', 'hi', 'A', 'a', '[]', 'clean'
+                );
+                PRAGMA user_version = 1;
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with mock.patch.object(Storage, "_migrate_legacy_gifs") as migrate_gifs:
+            migrated = Storage(v1_path)
+        try:
+            migrate_gifs.assert_not_called()
+            version = int(migrated._connection.execute("PRAGMA user_version").fetchone()[0])
+            self.assertEqual(version, SCHEMA_VERSION)
+            self.assertIsNone(migrated.get_draft(1).post.author_url)
+            new_draft = migrated.create_draft(42, pixiv, "text")
+            self.assertEqual(new_draft.post.author_url, "https://www.pixiv.net/users/54321")
+        finally:
+            migrated.close()
+
 
 if __name__ == "__main__":
     unittest.main()

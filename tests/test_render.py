@@ -4,6 +4,7 @@ from fxt2tg.models import MediaAsset, Post
 from fxt2tg.render import (
     CAPTION_LIMIT,
     album_row_count,
+    author_line,
     combined_source_messages,
     combined_text_messages,
     media_caption,
@@ -217,6 +218,70 @@ class RenderTests(unittest.TestCase):
         seven_blocks = rich_message_blocks((seven,), "clean", seven_payloads)
         self.assertEqual(seven_blocks[0]["type"], "slideshow")
         self.assertEqual(len(seven_blocks[0]["blocks"]), 7)
+
+    def test_pixiv_author_links_and_fallback_labels_in_html_and_rich_blocks(self) -> None:
+        pixiv = Post(
+            "pixiv:10000001",
+            "https://www.pixiv.net/artworks/10000001",
+            "Title\n\nLine 1\nLine 2\n\nPara 2",
+            "Pixiv Artist",
+            "",
+            (MediaAsset("photo", "https://i.pximg.net/1.png", 900, 1200),),
+            author_url="https://www.pixiv.net/users/54321",
+        )
+        self.assertEqual(
+            author_line(pixiv),
+            '<a href="https://www.pixiv.net/users/54321">Pixiv Artist</a>:',
+        )
+        _, caption = media_caption(pixiv, "text")
+        self.assertIn('<a href="https://www.pixiv.net/users/54321">Pixiv Artist</a>:', caption)
+        self.assertIn("Title\n\nLine 1\nLine 2\n\nPara 2", caption)
+
+        blocks = rich_message_blocks((pixiv,), "text", [{"type": "photo", "media": "p1"}])
+        self.assertEqual(
+            blocks[1],
+            {
+                "type": "paragraph",
+                "text": [
+                    {
+                        "type": "url",
+                        "text": "Pixiv Artist",
+                        "url": "https://www.pixiv.net/users/54321",
+                    },
+                    ":",
+                ],
+            },
+        )
+        self.assertEqual(
+            [block["text"] for block in blocks[2:5]],
+            ["Title", "Line 1\nLine 2", "Para 2"],
+        )
+
+        unnamed_pixiv = Post(
+            "pixiv:10000002",
+            "https://www.pixiv.net/artworks/10000002",
+            "Body",
+            "",
+            "",
+            (),
+        )
+        self.assertEqual(author_line(unnamed_pixiv), "Pixiv:")
+        unnamed_blocks = rich_message_blocks((unnamed_pixiv,), "text", [])
+        self.assertEqual(unnamed_blocks[0], {"type": "paragraph", "text": "Pixiv:"})
+
+        unnamed_pixiv_with_url = Post(
+            "pixiv:10000003",
+            "https://www.pixiv.net/artworks/10000003",
+            "Body",
+            "",
+            "",
+            (),
+            author_url="https://www.pixiv.net/users/999",
+        )
+        self.assertEqual(
+            author_line(unnamed_pixiv_with_url),
+            '<a href="https://www.pixiv.net/users/999">Pixiv</a>:',
+        )
 
 
 if __name__ == "__main__":

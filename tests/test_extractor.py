@@ -15,6 +15,7 @@ from fxt2tg.extractor import (
     PostReference,
     UnsupportedContentError,
     extract_post_reference,
+    extract_post_references,
     original_photo_url,
     parse_pixiv_post,
     parse_post,
@@ -90,6 +91,86 @@ class ExtractorTests(unittest.TestCase):
                 "https://x.com/example/status/1000000000000000001"
             ),
             PostReference("pixiv", "10000001"),
+        )
+
+    def test_extracts_x_embed_mirrors_and_legacy_statuses_paths(self) -> None:
+        cases = [
+            ("https://fxtwitter.com/example/status/1000000000000000001", "1000000000000000001"),
+            ("https://www.vxtwitter.com/example/status/1000000000000000002?s=20", "1000000000000000002"),
+            ("https://fixupx.com/example/status/1000000000000000003/photo/1", "1000000000000000003"),
+            ("https://m.fixvx.com/i/web/status/1000000000000000004", "1000000000000000004"),
+            ("https://twitter.com/example/statuses/1000000000000000005", "1000000000000000005"),
+            ("(https://mobile.x.com/i/statuses/1000000000000000006).", "1000000000000000006"),
+            ("看看https://fxtwitter.com/example/status/1000000000000000007！", "1000000000000000007"),
+        ]
+        for text, expected_id in cases:
+            with self.subTest(text=text):
+                self.assertEqual(extract_post_reference(text), PostReference("x", expected_id))
+
+    def test_extracts_alternate_and_legacy_pixiv_urls(self) -> None:
+        cases = [
+            ("https://www.pixiv.net/i/10000001", "10000001"),
+            ("https://pixiv.net/member_illust.php?mode=medium&illust_id=10000002", "10000002"),
+            ("https://www.pixiv.net/member_illust.php?illust_id=10000003&mode=medium.", "10000003"),
+            ("https://touch.pixiv.net/artworks/10000004", "10000004"),
+            ("https://touch.pixiv.net/member_illust.php?illust_id=10000005", "10000005"),
+            ("https://phixiv.net/artworks/10000006", "10000006"),
+            ("https://www.phixiv.net/en/artworks/10000007?foo=1", "10000007"),
+            ("https://m.phixiv.net/i/10000008", "10000008"),
+            ("https://www.pixiv.net/artworks/10000009好看", "10000009"),
+        ]
+        for text, expected_id in cases:
+            with self.subTest(text=text):
+                self.assertEqual(extract_post_reference(text), PostReference("pixiv", expected_id))
+
+    def test_extracts_cjk_adjacent_shorthands_and_rejects_invalid_boundaries(self) -> None:
+        self.assertEqual(
+            extract_post_reference("看看x/1234567890"),
+            PostReference("x", "1234567890"),
+        )
+        self.assertEqual(
+            extract_post_reference("pixiv/10000001好看"),
+            PostReference("pixiv", "10000001"),
+        )
+        self.assertEqual(
+            extract_post_reference("看看example_user/status/1000000000000000003好看"),
+            PostReference("x", "1000000000000000003"),
+        )
+        self.assertEqual(
+            extract_post_reference("（i/web/statuses/1000000000000000002）"),
+            PostReference("x", "1000000000000000002"),
+        )
+        for rejected in (
+            "https://other.example/user/status/1000000000000000003",
+            "https://other.example/?next=x/1234567890",
+            "https://other.example/?next=pixiv/10000001",
+            "https://fxtwitter.com/example",
+            "https://www.pixiv.net/users/10000001",
+            "https://www.pixiv.net/member_illust.php?mode=medium",
+            "https://user@x.com/example/status/1000000000000000001",
+            "https://x.com:8443/example/status/1000000000000000001",
+            "https://[invalid-ipv6/status/1234567890",
+            "box/1234567890",
+            "x/1234567890abc",
+            "pixiv/10000001/extra",
+        ):
+            with self.subTest(rejected=rejected):
+                self.assertIsNone(extract_post_reference(rejected))
+
+    def test_extract_post_references_preserves_order_and_deduplicates(self) -> None:
+        text = (
+            "看看x/1000000000000000001 "
+            "https://phixiv.net/artworks/10000002 "
+            "https://fxtwitter.com/user/status/1000000000000000001 "
+            "pixiv/10000003好看"
+        )
+        self.assertEqual(
+            extract_post_references(text),
+            [
+                PostReference("x", "1000000000000000001"),
+                PostReference("pixiv", "10000002"),
+                PostReference("pixiv", "10000003"),
+            ],
         )
 
     def test_original_photo_url_replaces_size(self) -> None:
@@ -276,6 +357,69 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(len(post.media), 2)
         self.assertEqual((post.media[0].width, post.media[0].height), (2048, 2720))
         self.assertEqual(post.media[0].referer, "https://www.pixiv.net/")
+
+    def test_parse_pixiv_post_preserves_artist_url_paragraph_breaks_and_links(self) -> None:
+        post = parse_pixiv_post(
+            "10000001",
+            {
+                "error": False,
+                "body": {
+                    "illustType": 0,
+                    "title": "Artwork Title",
+                    "description": (
+                        "Intro line 1<br />Intro line 2<br /><br /><br />"
+                        'Support: <a href="/jump.php?https%3A%2F%2Fartist.fanbox.cc%2F" target="_blank">FANBOX</a><br />'
+                        'Same: <a href="/jump.php?https%3A%2F%2Fx.com%2Fartist">https://x.com/artist</a><br />'
+                        'Truncated: <a href="/jump.php?https%3A%2F%2Fexample.com%2Fvery%2Flong%2Fpath">https://example.com/very...</a><br />'
+                        'Query: <a href="/jump.php?url=https%3A%2F%2Fexample.com%2F%3Fa%3D1">Site</a><br />'
+                        'Raw: <a href="/jump.php?https://example.com/?a=1&url=keep">Raw</a><br />'
+                        'Next: <a href="/artworks/10000002">illust/10000002</a><br />'
+                        'Unsafe: <a href="javascript:alert(1)">ignore</a>'
+                    ),
+                    "userId": "54321",
+                    "userName": "Example Artist",
+                },
+            },
+            {
+                "error": False,
+                "body": [
+                    {
+                        "urls": {"original": "https://i.pximg.net/original-1.png"},
+                        "width": 1200,
+                        "height": 1600,
+                    }
+                ],
+            },
+        )
+
+        self.assertEqual(post.author_url, "https://www.pixiv.net/users/54321")
+        self.assertEqual(
+            post.text,
+            "Artwork Title\n\n"
+            "Intro line 1\n"
+            "Intro line 2\n\n"
+            "Support: FANBOX (https://artist.fanbox.cc/)\n"
+            "Same: https://x.com/artist\n"
+            "Truncated: https://example.com/very/long/path\n"
+            "Query: Site (https://example.com/?a=1)\n"
+            "Raw: Raw (https://example.com/?a=1&url=keep)\n"
+            "Next: illust/10000002 (https://www.pixiv.net/artworks/10000002)\n"
+            "Unsafe: ignore",
+        )
+
+    def test_parse_pixiv_post_ignores_invalid_user_id(self) -> None:
+        pages = {
+            "error": False,
+            "body": [{"urls": {"original": "https://i.pximg.net/original-1.png"}}],
+        }
+        for bad_user_id in (None, "", "abc", True, 0, -5):
+            with self.subTest(user_id=bad_user_id):
+                post = parse_pixiv_post(
+                    "10000001",
+                    {"error": False, "body": {"illustType": 0, "title": "T", "userId": bad_user_id}},
+                    pages,
+                )
+                self.assertIsNone(post.author_url)
 
     def test_parse_pixiv_post_rejects_ugoira(self) -> None:
         with self.assertRaisesRegex(ExtractError, "ugoira"):

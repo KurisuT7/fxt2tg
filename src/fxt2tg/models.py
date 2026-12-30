@@ -40,6 +40,7 @@ class Post:
     author_handle: str
     media: tuple[MediaAsset, ...]
     article_url: str | None = None
+    author_url: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -54,6 +55,7 @@ class Post:
             author_handle=value["author_handle"],
             media=tuple(MediaAsset.from_dict(item) for item in value["media"]),
             article_url=value.get("article_url"),
+            author_url=value.get("author_url"),
         )
 
 
