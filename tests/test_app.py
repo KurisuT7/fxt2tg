@@ -12,7 +12,9 @@ from telegram.error import BadRequest
 
 from fxt2tg import __version__
 from fxt2tg.app import (
+    MAX_CONCURRENT_INGEST,
     MAX_CONCURRENT_UPDATES,
+    MAX_PENDING_INGEST,
     MAX_PREVIEW_LINKS,
     FxT2TGBot,
     build_application,
@@ -1936,6 +1938,235 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     await service.pixiv.close()
                     await service.telegraph.close()
                     service.storage.close()
+
+    async def test_http_ingest_bounds_concurrency_and_drains_queued_tasks_on_shutdown(self) -> None:
+        self.assertEqual(MAX_CONCURRENT_INGEST, 4)
+        self.assertEqual(MAX_PENDING_INGEST, 64)
+        total_requests = MAX_CONCURRENT_INGEST * 3
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = FxT2TGBot(
+                Config(
+                    bot_token="123:token",
+                    owner_id=42,
+                    channel_username="@channel",
+                    data_dir=Path(temp_dir),
+                    fx_api_base="https://api.fxtwitter.com",
+                    ingest_listen=("127.0.0.1", 0),
+                    ingest_token="secret-ingest-token-1234",
+                )
+            )
+            bot = AsyncMock()
+            active = 0
+            peak_active = 0
+            completed = 0
+            client_open_for_all = True
+            saturated = asyncio.Event()
+            release = asyncio.Event()
+
+            async def fake_get_post(status_id: str) -> Post:
+                nonlocal active, peak_active, completed, client_open_for_all
+                active += 1
+                peak_active = max(peak_active, active)
+                if active == MAX_CONCURRENT_INGEST:
+                    saturated.set()
+                try:
+                    await release.wait()
+                    client_open_for_all = client_open_for_all and not service.media_client.is_closed
+                    completed += 1
+                    return replace(
+                        self.post,
+                        status_id=status_id,
+                        source_url=f"https://x.com/a/status/{status_id}",
+                    )
+                finally:
+                    active -= 1
+
+            try:
+                await service.start_ingest_server(bot)
+                assert service._ingest_server is not None
+                port = service._ingest_server.sockets[0].getsockname()[1]
+
+                with (
+                    patch.object(service.fx, "get_post", AsyncMock(side_effect=fake_get_post)),
+                    patch(
+                        "fxt2tg.app.send_draft",
+                        AsyncMock(return_value=([SimpleNamespace(message_id=501)], self.post.media)),
+                    ),
+                ):
+                    async with httpx.AsyncClient(
+                        base_url=f"http://127.0.0.1:{port}", trust_env=False
+                    ) as client:
+                        responses = await asyncio.gather(
+                            *(
+                                client.post(
+                                    "/ingest",
+                                    headers={"Authorization": "Bearer secret-ingest-token-1234"},
+                                    json={"url": f"https://x.com/a/status/10000000000000000{i:02d}"},
+                                )
+                                for i in range(total_requests)
+                            )
+                        )
+                    self.assertEqual([r.status_code for r in responses], [202] * total_requests)
+                    await asyncio.wait_for(saturated.wait(), timeout=2.0)
+                    await asyncio.sleep(0)
+                    self.assertEqual(peak_active, MAX_CONCURRENT_INGEST)
+                    self.assertEqual(active, MAX_CONCURRENT_INGEST)
+
+                    shutdown_task = asyncio.create_task(service.post_shutdown(SimpleNamespace()))
+                    await asyncio.sleep(0)
+                    self.assertFalse(service.media_client.is_closed)
+                    release.set()
+                    await asyncio.wait_for(shutdown_task, timeout=5.0)
+
+                self.assertEqual(completed, total_requests)
+                self.assertEqual(peak_active, MAX_CONCURRENT_INGEST)
+                self.assertTrue(client_open_for_all)
+                self.assertTrue(service.media_client.is_closed)
+            finally:
+                release.set()
+                if service._ingest_server is not None:
+                    await service.post_shutdown(SimpleNamespace())
+                elif not service.media_client.is_closed:
+                    await service.media_client.aclose()
+                    await service.fx.close()
+                    await service.pixiv.close()
+                    await service.telegraph.close()
+                    service.storage.close()
+
+    async def test_http_ingest_returns_429_when_pending_queue_is_full(self) -> None:
+        queue_cap = MAX_CONCURRENT_INGEST + 2
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = FxT2TGBot(
+                Config(
+                    bot_token="123:token",
+                    owner_id=42,
+                    channel_username="@channel",
+                    data_dir=Path(temp_dir),
+                    fx_api_base="https://api.fxtwitter.com",
+                    ingest_listen=("127.0.0.1", 0),
+                    ingest_token="secret-ingest-token-1234",
+                )
+            )
+            bot = AsyncMock()
+            release = asyncio.Event()
+
+            async def slow_get_post(status_id: str) -> Post:
+                await release.wait()
+                return replace(
+                    self.post,
+                    status_id=status_id,
+                    source_url=f"https://x.com/a/status/{status_id}",
+                )
+
+            try:
+                await service.start_ingest_server(bot)
+                assert service._ingest_server is not None
+                port = service._ingest_server.sockets[0].getsockname()[1]
+
+                with (
+                    patch("fxt2tg.app.MAX_PENDING_INGEST", queue_cap),
+                    patch.object(service.fx, "get_post", AsyncMock(side_effect=slow_get_post)),
+                    patch(
+                        "fxt2tg.app.send_draft",
+                        AsyncMock(return_value=([SimpleNamespace(message_id=501)], self.post.media)),
+                    ),
+                ):
+                    async with httpx.AsyncClient(
+                        base_url=f"http://127.0.0.1:{port}", trust_env=False
+                    ) as client:
+                        headers = {"Authorization": "Bearer secret-ingest-token-1234"}
+                        for i in range(queue_cap):
+                            resp = await client.post(
+                                "/ingest",
+                                headers=headers,
+                                json={"url": f"https://x.com/a/status/20000000000000000{i:02d}"},
+                            )
+                            self.assertEqual(resp.status_code, 202)
+                        self.assertEqual(len(service._ingest_tasks), queue_cap)
+
+                        unauth = await client.post("/ingest", json={"url": self.post.source_url})
+                        self.assertEqual(unauth.status_code, 401)
+
+                        invalid = await client.post("/ingest", headers=headers, content="not-a-link")
+                        self.assertEqual(invalid.status_code, 400)
+
+                        rejected = await client.post(
+                            "/ingest",
+                            headers=headers,
+                            json={"url": "https://x.com/a/status/2000000000000000099"},
+                        )
+                        self.assertEqual(rejected.status_code, 429)
+                        self.assertEqual(rejected.json(), {"ok": False, "error": "too_many_requests"})
+                        self.assertEqual(len(service._ingest_tasks), queue_cap)
+
+                        release.set()
+                        await asyncio.gather(*tuple(service._ingest_tasks))
+                        await asyncio.sleep(0)
+                        self.assertEqual(len(service._ingest_tasks), 0)
+
+                        accepted = await client.post(
+                            "/ingest",
+                            headers=headers,
+                            json={"url": "https://x.com/a/status/2000000000000000100"},
+                        )
+                        self.assertEqual(accepted.status_code, 202)
+                    await service.post_shutdown(SimpleNamespace())
+            finally:
+                release.set()
+                if service._ingest_server is not None:
+                    await service.post_shutdown(SimpleNamespace())
+                elif not service.media_client.is_closed:
+                    await service.media_client.aclose()
+                    await service.fx.close()
+                    await service.pixiv.close()
+                    await service.telegraph.close()
+                    service.storage.close()
+
+    async def test_http_ingest_releases_semaphore_slots_after_errors(self) -> None:
+        from fxt2tg.extractor import PostReference
+
+        bot = AsyncMock()
+        with patch.object(
+            self.service.fx,
+            "get_post",
+            AsyncMock(side_effect=ExtractError("upstream failure")),
+        ):
+            await asyncio.gather(
+                *(
+                    self.service.ingest_to_owner(bot, PostReference("x", f"30000000000000000{i:02d}"))
+                    for i in range(MAX_CONCURRENT_INGEST)
+                )
+            )
+
+        active = 0
+        all_entered = asyncio.Event()
+
+        async def barrier_get_post(status_id: str) -> Post:
+            nonlocal active
+            active += 1
+            if active == MAX_CONCURRENT_INGEST:
+                all_entered.set()
+            await asyncio.wait_for(all_entered.wait(), timeout=2.0)
+            return replace(
+                self.post,
+                status_id=status_id,
+                source_url=f"https://x.com/a/status/{status_id}",
+            )
+
+        with (
+            patch.object(self.service.fx, "get_post", AsyncMock(side_effect=barrier_get_post)),
+            patch(
+                "fxt2tg.app.send_draft",
+                AsyncMock(return_value=([SimpleNamespace(message_id=501)], self.post.media)),
+            ),
+        ):
+            await asyncio.gather(
+                *(
+                    self.service.ingest_to_owner(bot, PostReference("x", f"40000000000000000{i:02d}"))
+                    for i in range(MAX_CONCURRENT_INGEST)
+                )
+            )
+        self.assertTrue(all_entered.is_set())
 
 
 if __name__ == "__main__":
